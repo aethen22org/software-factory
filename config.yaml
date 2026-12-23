@@ -4,6 +4,23 @@ owners:
   org: aethen22org            # every repo + every Projects v2 board in this org
 local_root: "C:/github"       # clones and new repos land here, nowhere else
 
+# Every location the factory scripts use. On a new machine/user this block is the only
+# thing to edit -- nothing under scripts/ holds a machine path.
+# {x} placeholders expand at runtime from already-resolved keys, in dependency order
+# (local_root -> repo_root -> hermes_home -> children); they are not YAML syntax.
+# Precedence per key: env var (FACTORY_REPO, FACTORY_CONFIG, FACTORY_LEDGER,
+# FACTORY_PROGRESS, HERMES_HOME) -> value here -> derived from the script's own location.
+# An empty value means "use the derived default".
+paths:
+  repo_root:       "{local_root}/software-factory"
+  hermes_home:     ""                          # empty = HERMES_HOME env, else LOCALAPPDATA/hermes, else ~/.local/share/hermes
+  config:          "{repo_root}/config.yaml"
+  ledger:          "{repo_root}/state/ledger.json"
+  progress:        "{repo_root}/logs/progress.jsonl"
+  runtime_scripts: "{hermes_home}/scripts"
+  runs:            "{repo_root}/runs"
+  state:           "{repo_root}/state"
+
 projects:
   board: 1                 # "Software Factory" (GraphQL id PVT_kwDOCtu-p84Bw3DL)
   status_field: Status     # Backlog / Triage / Approved / Building / Review / Done
