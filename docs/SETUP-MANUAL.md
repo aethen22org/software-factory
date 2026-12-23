@@ -10,7 +10,10 @@ Two parts: what is already set (verified against GitHub, below), and what only y
 | Org access | `aethen22org` membership **admin**, active | `gh api orgs/aethen22org/memberships/Aethen22` |
 | Watch scope | 6 repos: `Aethen22/discord-activity-rpgvtt`, `Aethen22/fvtt-docker-runner`, `Aethen22/foundryvtt-automated-polymorpher`, `Aethen22/ambientdoors`, `aethen22org/Infra` (private), `aethen22org/sre-challenge` — push permission true on both org repos | `gh repo list`, `gh api orgs/aethen22org/repos` |
 | Labels | 28 factory/type/complexity labels in **all 6 repos** (28/28 each) | `gh api --paginate repos/{repo}/labels` |
-| Control plane | `C:\github\.factory\config.yaml`, `ledger.json`, `pending.json`, `runs\` | on disk |
+| Control plane repo | **`aethen22org/software-factory`** (private) created and pushed: `config.yaml`, `scripts/` (scan, log, daily-review, sync), `skills/software-factory/SKILL.md` + `references/control-plane.md`, `docs/`, `logs/progress.jsonl`, `README.md` | `gh api repos/aethen22org/software-factory/contents` |
+| Runtime sync | repo files installed into `$HERMES_HOME/scripts` and `$HERMES_HOME/skills/software-factory`; `sync-runtime.py --check` reports **DRIFT none** | executed |
+| Job log | `logs/progress.jsonl` schema in place: tick, stage, proposal, sync, merge events; tick and stage lines written in test | `daily-review.py --hours 24` produced a report |
+| Daily review job | `software-factory-daily-review` (id `6eb72e451792`), every day at 9am, runs `daily-review.py`, files ≤3 proposal issues in the repo, commits the log | `cronjob_manage` created |
 | Tick script | `...\hermes\scripts\factory-scan.py`; stdlib-only (no yaml dependency), reports `REPOS 7` with no scan errors; output byte-identical across two runs, so the monitor gate suppresses empty ticks | executed twice |
 | Projects board | `aethen22org` board **#1 "Software Factory"** configured: custom fields **Complexity** (low/medium/high), **Work type** (enhancement/bugfix), **Target repo** (text); Status options `Backlog → Triage → Approved → Building → Review → Done` already matched the pipeline | GraphQL create + read-back |
 | Cron job | `software-factory-tick` (id `bdea959e7355`), every 10 min, monitor-gated, loads skill `software-factory`, delivers to the Hermes Inbox, `catch_up` on | `cronjob_manage` created; one test fire completed **ok** |

@@ -14,15 +14,24 @@ Keep the Hermes gateway running — cron only fires while it is alive, and GitHu
 
 ## 2. Control plane
 
+The control plane is a repository: **`aethen22org/software-factory`**, cloned to `C:\github\software-factory`.
+
 ```
-C:\github\.factory\config.yaml    scope, tag names, comment phrases, limits
-C:\github\.factory\ledger.json    per-item cache: phase, run id, seen comments, review turns
-C:\github\.factory\pending.json   actionable items written by the scan (agent reads this)
-C:\github\.factory\runs\          one file per stage run: prompt + stdout + artifacts
-C:\Users\aethe\AppData\Local\hermes\scripts\factory-scan.py   the tick script (no LLM)
+software-factory/
+  config.yaml                       scope, tag names, comment phrases, limits, board
+  scripts/factory-scan.py           the tick (no LLM) -> synced to $HERMES_HOME/scripts
+  scripts/factory-log.py            appends one JSON line per job event
+  scripts/daily-review.py           chokepoint report from the log
+  scripts/sync-runtime.py           repo -> Hermes runtime (--check reports drift)
+  skills/software-factory/SKILL.md  the pipeline both cron jobs load
+  logs/progress.jsonl               append-only job log, committed daily
+  docs/HOWTO.md, SETUP-MANUAL.md    this file and the human setup list
+  state/, runs/                     gitignored scratch (ledger cache, pending, stage output)
 ```
 
 Scope is derived each tick (`gh repo list aethen22` + `gh api orgs/aethen22org/repos`), so a new repo is watched automatically — no hand-maintained allowlist. Nothing outside those owners is touched, and every clone/new repo lands in `C:\github` only.
+
+Every stage run must log itself (`python scripts/factory-log.py --item … --stage … --status … --duration … --worker …`). The daily job (`software-factory-daily-review`, 9am) runs `daily-review.py` on that log, files up to three improvement issues in this repo with the evidence quoted, commits the log, and pushes. Those issues travel through the same pipeline, so an upgrade needs your approval tags; after a merge the tick runs `sync-runtime.py` so the runtime picks it up.
 
 ## 3. Tag taxonomy
 
@@ -81,7 +90,7 @@ Matching rules: trimmed, case-insensitive, whole comment body must equal the str
 The orchestrator advances **one** step per tick and never runs a stage inline: cron hard-interrupts at 3 minutes. Long stages go to a detached process whose output the next tick collects:
 
 ```bash
-hermes chat -q "<stage prompt>" > C:\github\.factory\runs\<key>-<stage>-<n>.out
+hermes chat -q "<stage prompt>" > C:\github\software-factory\runs\<key>-<stage>-<n>.out
 ```
 
 **Triage** — reads the issue/card plus repo state, emits JSON, posts a readable comment, applies type + complexity + `factory:awaiting-approval`:
@@ -106,13 +115,19 @@ hermes chat -q "<stage prompt>" > C:\github\.factory\runs\<key>-<stage>-<n>.out
 
 ```python
 cronjob_manage(action="create", name="software-factory-tick",
-  schedule="every 10m", script="factory-scan.py", monitor="factory-scan.py",
-  skills=["software-factory"], workdir="C:\\github\\.factory",
-  prompt="Read pending.json. Advance at most one stage per item. Spawn detached runs for long stages. Never merge without an approve-merge signal from aethen22 and green CI.",
+  schedule="every 10m", monitor="factory-scan.py",
+  skills=["software-factory"], workdir="C:\\github\\software-factory",
+  prompt="Read state/pending.json. Advance at most one stage per item. Spawn detached runs for long stages. Log every stage with scripts/factory-log.py. Never merge without an approve-merge signal from Aethen22 and green gh pr checks.",
+  catch_up=True, deliver="inbox")
+
+cronjob_manage(action="create", name="software-factory-daily-review",
+  schedule="every day at 9am", script="daily-review.py",
+  skills=["software-factory"], workdir="C:\\github\\software-factory",
+  prompt="Read the chokepoint report and logs/progress.jsonl. File at most three improvement issues in aethen22org/software-factory with evidence. Commit logs/progress.jsonl and push.",
   catch_up=True, deliver="inbox")
 ```
 
-`catch_up=True` runs once on return after the machine was off, so a backlog created while offline gets picked up by the next scan.
+Both jobs exist: tick `bdea959e7355` (last run ok), daily review `6eb72e451792` (next 09:00 tomorrow). `catch_up=True` runs the tick once on return after the machine was off, so a backlog created while offline gets picked up by the next scan.
 
 ## 8. Dry-run before trusting it
 
