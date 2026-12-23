@@ -23,8 +23,10 @@ A cron tick, webhook or manual request says an issue in `aethen22`/`aethen22org`
 - The cron tick runs `factory-scan.py` (no LLM) with `monitor`, so identical scan output means no agent run. The digest must stay byte-stable — no timestamps, sorted lines — or every tick looks changed and burns tokens.
 - Watch scope comes from `owners:` (`personal` + `org`) in `config.yaml`, resolved per tick, so repos added later are picked up without editing config. Never read the owners from top-level keys.
 - Advance **one** stage per item per tick. Never run a stage inline: cron hard-interrupts at 3 minutes.
-- Long stages run detached: `hermes chat -q "<prompt>" > C:\github\software-factory\runs\<key>-<stage>-<n>.out`, background terminal with `notify=true`. The next tick collects the file.
-- A `factory:working-*` label is a lock. If an item carries one, do nothing — the worker is in flight. Only after `stale_working_minutes` (40) with no run output may you mark `factory:blocked` and ping.
+- Long stages run detached: write the prompt to `state/<key>-<stage>-<n>.prompt` and run `hermes chat --query-file C:/github/software-factory/state/<key>-<stage>-<n>.prompt --oneshot -s software-factory --run-budget 420 > C:/github/software-factory/runs/<key>-<stage>-<n>.out` as a background terminal with **`persist_on_release=true`** — without it Hermes reaps the child when the tick session ends, and the stage dies mid-tool-call holding its lock label (that produced attempts 2/3/4 orphans). FORWARD-SLASH paths only: git-bash strips backslashes, so `C:\github\...` in a spawn command becomes one mangled literal name — the worker exits 2 with "cannot read --query-file" and no `runs/` file ever appears. Confirm the output file exists and grows before ending the tick. A cron tick cannot get `notify=true` (one-shot runner) — completion is collected by the NEXT tick from the output file.
+- Record `run_started_at` (UTC ISO) in `state/ledger.json` for the item the moment you spawn. Without it the scan emits `stale-orphan-in-flight` instead of aging the lock, and a dead worker keeps its lock forever. Unspawned worker (pid gone, output ends mid-tool-call) = orphan: log `--status fail`, re-spawn the same stage as attempt `<n+1>`, keep the `factory:working-*` lock.
+- Detached workers run unattended: `execute_code` is blocked there. Stage prompts must say so and cap analysis (~8 tool calls), or the worker burns its budget thinking and never runs the GitHub steps.
+- A `factory:working-*` label is a lock **and a recorded pid**. If the pid is alive, do nothing — the worker is in flight. If `os.kill(pid, 0)` fails, the scan emits `orphan-<stage>->respawn` and you respawn the same stage as attempt `<n+1>` right away; only when the pid is missing entirely or the run exceeds `stale_working_minutes` (40) do you mark `factory:blocked` and ping.
 - Compare GitHub logins case-folded: the API returns `Aethen22` while config says `aethen22`, so an exact match silently drops your own gate signals.
 - Phase labels are authoritative; if `state/ledger.json` disagrees with the labels, follow the labels and repair the ledger.
 
@@ -49,6 +51,8 @@ Kick-off is asymmetric: an issue opened by `aethen22` starts triage on the next 
 Tags: `factory:approve-triage`, `factory:revise-triage`, `factory:approve-spec`, `factory:revise-spec`, `factory:approve-merge`, `factory:abort`. A label carries no author on the issue object — verify it with `gh api repos/{repo}/issues/{n}/events` and accept only `labeled` events whose `actor.login` is `aethen22`. Tags from anyone else are ignored.
 
 Comments (exact, trimmed, case-insensitive, author must be `aethen22`): `I accept this, software factory start working`, `factory: approve triage`, `factory: approve spec`, `factory: approve merge`, `factory: abort`, `factory: revise triage: <notes>`, `factory: revise spec: <notes>`. A `revise` without notes is a question back to the user, not a rerun. Newest signal wins when a tag and a comment disagree.
+
+Only the **first non-empty line** of a comment can be a command, and **every comment the pipeline posts must end with `<!-- factory-bot -->`** — gh comments are authored with the owner's own token, so without the marker a bot comment quoting a gate phrase would read as your approval.
 
 ## Stages
 
