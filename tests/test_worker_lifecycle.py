@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Worker lifecycle tests for scripts/factory-scan.py (issue #2).
+
+Covers: per-stage attempt keys (<stage>_attempt), worker self-identity in the spawn
+prompt, and the deliverable self-check on the collect path. No network and no detached
+children: run(), subprocess.Popen and the gate helpers are stubbed.
+"""
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_spec = importlib.util.spec_from_file_location("factory_scan",
+                                              os.path.join(ROOT, "scripts", "factory-scan.py"))
+scan = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(scan)
+
+CFG = {"gate_owner": "aethen22", "approve_comments": {}, "approve_labels": {},
+       "stale_working_minutes": 40, "revise_prefix": "factory: revise"}
+REPO = "aethen22org/software-factory"
+KEY = f"{REPO}#1"
+GATE_WORDS = ("approve", "accept", "revise", "abort")
+
+
+def issue_item(num, labels):
+    return {"number": num, "labels": [{"name": l} for l in labels],
+            "user": {"login": "Aethen22"}}
+
+
+class FakeProc:
+    pid = 4242
+
+
+class LifecycleTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="factory-lifecycle-")
+        self.orig = {"STATE": scan.STATE, "RUNS": scan.RUNS, "PROGRESS": scan.PROGRESS,
+                     "run": scan.run, "gate_comment": scan.gate_comment,
+                     "issue_events_actor_label": scan.issue_events_actor_label,
+                     "add_label": scan.add_label, "log_progress": scan.log_progress,
+                     "Popen": scan.subprocess.Popen, "main": scan.main,
+                     "scan_issues": scan.scan_issues, "scan_projects": scan.scan_projects,
+                     "resolve_locations": scan.resolve_locations, "repo_list": scan.repo_list,
+                     "load_ledger": scan.load_ledger, "save_ledger": scan.save_ledger}
+        scan.STATE = os.path.join(self.tmp, "state")
+        scan.RUNS = os.path.join(self.tmp, "runs")
+        scan.PROGRESS = os.path.join(self.tmp, "progress.jsonl")
+        scan.subprocess.Popen = lambda *a, **k: FakeProc()
+        scan.log_progress = lambda ev: self.logs.append(ev)
+        self.logs, self.gh_calls = [], []
+        self.stub_gh([issue_item(1, ["factory:working-coding"])])
+
+    def tearDown(self):
+        for name, value in self.orig.items():
+            if name == "Popen":
+                scan.subprocess.Popen = value
+            else:
+                setattr(scan, name, value)
+
+    def stub_gh(self, issues=None, comments=None, prs=None):
+        def fake_run(args, timeout=60):
+            self.gh_calls.append(list(args))
+            joined = " ".join(args)
+            if "/comments" in joined:
+                return True, (comments or [])
+            if "pr list" in joined:
+                return True, (prs or [])
+            if "/issues" in joined:
+                return True, (issues or [])
+            return True, ""
+        scan.run = fake_run
+        scan.gate_comment = lambda *a, **k: None
+        scan.issue_events_actor_label = lambda *a, **k: False
+        scan.add_label = lambda *a, **k: (True, "")
+        return fake_run
+
+    def entry(self, **over):
+        e = {"phase": "coding-in-flight", "lock": "factory:working-coding", "stage": "coding",
+             "pid": 999999, "run_started_at": "2026-12-23T12:00:00+00:00",
+             "branch": "factory-software-factory-1"}
+        e.update(over)
+        return e
+
+    def footer_file(self, name):
+        path = os.path.join(scan.RUNS, name)
+        os.makedirs(scan.RUNS, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("worker output\n\nResume this session\nSession: proc_test\n")
+        return path
+
+    # 1. per-stage counter: a spent spec never caps coding
+    def test_legacy_run_attempt_does_not_cap_other_stages(self):
+        led = {KEY: self.entry(spec_attempt=5, run_attempt=2, stage="review")}
+        lines, work = scan.scan_issues(CFG, [REPO], led)
+        self.assertEqual(lines, [f"{KEY} coding-in-flight orphan-coding->respawn"])
+        ok, msg = scan.spawn_stage_worker(CFG, work[0], led)
+        self.assertTrue(ok, msg)
+        self.assertEqual(msg, "spawned coding attempt 1 pid 4242")
+        self.assertEqual(led[KEY]["coding_attempt"], 1)
+        self.assertEqual(led[KEY]["stage"], "coding")
+        self.assertEqual(scan.next_attempt(led[KEY], "spec"), 6)
+
+    # 2. the cap still applies inside its own stage
+    def test_cap_enforced_within_stage(self):
+        led = {KEY: self.entry(coding_attempt=5)}
+        lines, work = scan.scan_issues(CFG, [REPO], led)
+        self.assertEqual(lines, [f"{KEY} coding-in-flight cap-coding->factory:blocked"])
+        ok, msg = scan.spawn_stage_worker(CFG, {"key": KEY, "repo": REPO, "number": 1,
+                                                "action": "orphan-coding->respawn",
+                                                "signal": None}, led)
+        self.assertFalse(ok)
+        self.assertEqual(msg, "attempt cap reached (6)")
+
+    # 3. the prompt names the worker itself and carries no gate phrase
+    def test_spawn_prompt_states_worker_identity(self):
+        led = {KEY: self.entry()}
+        ok, msg = scan.spawn_stage_worker(CFG, {"key": KEY, "repo": REPO, "number": 1,
+                                                "action": "orphan-coding->respawn",
+                                                "signal": None}, led)
+        self.assertTrue(ok, msg)
+        prompt = os.path.join(scan.STATE, "aethen22org-software-factory-1-coding-1.prompt")
+        body = open(prompt, encoding="utf-8").read()
+        first = body.splitlines()[0]
+        self.assertIn("You are attempt 1 for stage coding", first)
+        self.assertIn("describes YOU", first)
+        self.assertIn("not an in-flight competitor", first)
+        for w in GATE_WORDS:
+            self.assertNotIn(w, first.lower())
+        self.assertNotIn("<!-- factory-bot -->", first)
+
+    # 4. collect checks the deliverable on GitHub, not the footer alone
+    def test_footer_without_deliverable_respawns(self):
+        led = {KEY: self.entry(run_out=self.footer_file("aethen22org-software-factory-1-coding-1.out"))}
+        lines, work = scan.scan_issues(CFG, [REPO], led)
+        self.assertEqual(lines, [f"{KEY} coding-in-flight empty-coding->respawn"])
+        self.stub_gh([issue_item(1, ["factory:working-coding"])],
+                     prs=[{"headRefName": "factory-software-factory-1"}])
+        lines, _ = scan.scan_issues(CFG, [REPO], led)
+        self.assertEqual(lines, [f"{KEY} coding-in-flight collect-coding"])
+
+    def test_spec_deliverable_is_a_bot_comment_after_the_run(self):
+        led = {KEY: self.entry(stage="spec", lock="factory:working-spec", phase="spec-in-flight",
+                               run_out=self.footer_file("s.out"))}
+        self.stub_gh([issue_item(1, ["factory:working-spec"])],
+                     comments=[{"body": "spec\n<!-- factory-bot -->", "created_at": "2026-12-23T11:00:00Z"}])
+        lines, _ = scan.scan_issues(CFG, [REPO], led)
+        self.assertEqual(lines, [f"{KEY} spec-in-flight empty-spec->respawn"])
+        self.stub_gh([issue_item(1, ["factory:working-spec"])],
+                     comments=[{"body": "spec\n<!-- factory-bot -->", "created_at": "2026-12-23T13:00:00Z"}])
+        lines, _ = scan.scan_issues(CFG, [REPO], led)
+        self.assertEqual(lines, [f"{KEY} spec-in-flight collect-spec"])
+
+    def test_triage_deliverable_is_the_approval_label(self):
+        led = {KEY: self.entry(stage="triage", lock="factory:working-triage",
+                               phase="triage-in-flight",
+                               run_out=self.footer_file("t.out"))}
+        self.stub_gh([issue_item(1, ["factory:working-triage"])])
+        lines, _ = scan.scan_issues(CFG, [REPO], led)
+        self.assertEqual(lines, [f"{KEY} triage-in-flight empty-triage->respawn"])
+        self.stub_gh([issue_item(1, ["factory:working-triage", "factory:awaiting-approval"])])
+        lines, _ = scan.scan_issues(CFG, [REPO], led)
+        self.assertEqual(lines, [f"{KEY} triage-in-flight collect-triage"])
+
+    def test_review_never_respawned_from_deliverable_check(self):
+        led = {KEY: self.entry(stage="review", lock="factory:working-review",
+                               phase="review-in-flight", run_out=self.footer_file("r.out"))}
+        self.stub_gh([issue_item(1, ["factory:working-review"])])
+        lines, _ = scan.scan_issues(CFG, [REPO], led)
+        self.assertEqual(lines, [f"{KEY} review-in-flight collect-review"])
+
+    # 5. digest stays byte-stable
+    def test_digest_bytes_identical(self):
+        led = {KEY: self.entry()}
+        a, _ = scan.scan_issues(CFG, [REPO], led)
+        b, _ = scan.scan_issues(CFG, [REPO], led)
+        self.assertEqual("\n".join(sorted(a)), "\n".join(sorted(b)))
+        self.assertNotIn("attempt", "\n".join(a))
+
+    # 6. gates untouched: no label writes, no comment writes from these paths
+    def test_no_mutating_github_calls(self):
+        led = {KEY: self.entry()}
+        scan.scan_issues(CFG, [REPO], led)
+        scan.spawn_stage_worker(CFG, {"key": KEY, "repo": REPO, "number": 1,
+                                      "action": "orphan-coding->respawn", "signal": None}, led)
+        for call in self.gh_calls:
+            for verb in ("edit", "comment", "close", "create", "label"):
+                self.assertNotIn(verb, call, f"mutating gh call: {call}")
+
+    # 7. empty-collect logs a respawn with the per-stage attempt, then spawns it
+    def test_empty_action_logs_respawn_and_spawns_next_attempt(self):
+        led = self.entry(coding_attempt=1)   # attempt 1 finished with a footer but delivered nothing
+        scan.resolve_locations = lambda: (CFG, [])
+        scan.repo_list = lambda cfg: ([REPO], [])
+        scan.load_ledger = lambda: {KEY: led}
+        saved = {}
+        scan.save_ledger = lambda value: saved.update(value)
+        scan.scan_issues = lambda cfg, repos, state: (
+            [f"{KEY} coding-in-flight empty-coding->respawn"],
+            [{"key": KEY, "repo": REPO, "number": 1, "phase": "coding-in-flight",
+              "action": "empty-coding->respawn", "approved": {}, "signal": None}])
+        scan.scan_projects = lambda cfg, state: ([], [])
+        scan.main()
+        respawn = [l for l in self.logs if l.get("kind") == "respawn"]
+        self.assertEqual(len(respawn), 1)
+        self.assertEqual(respawn[0]["attempt"], 2)
+        self.assertEqual(respawn[0]["error"], "footer present, deliverable missing")
+        spawn = [l for l in self.logs if l.get("kind") == "spawn"]
+        self.assertEqual(spawn[0]["attempt"], 2)
+        self.assertEqual(saved[KEY]["coding_attempt"], 2)
+
+    def test_factory_log_records_attempt_only_when_given(self):
+        scan.subprocess.Popen = self.orig["Popen"]   # real child: this test runs the CLI
+        prog = os.path.join(self.tmp, "cli-progress.jsonl")
+        env = dict(os.environ, FACTORY_PROGRESS=prog)
+        base = [sys.executable, os.path.join(ROOT, "scripts", "factory-log.py"),
+                "--item", KEY, "--stage", "coding", "--status", "ok",
+                "--duration", "12", "--worker", "strata"]
+        subprocess.run(base + ["--attempt", "3"], env=env, check=True, capture_output=True)
+        subprocess.run(base, env=env, check=True, capture_output=True)
+        events = [json.loads(l) for l in open(prog, encoding="utf-8") if l.strip()]
+        self.assertEqual(events[0]["attempt"], 3)
+        self.assertNotIn("attempt", events[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -377,17 +377,29 @@ def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
         body = c.get("body") or ""
         if BOT_MARKER in body:
             continue                                   # written by the pipeline itself
-        first = ""
+        first_raw = ""
         for line in body.splitlines():
             if line.strip():
-                first = line.strip().lower()
+                first_raw = line.strip()
                 break
-        if not first:
+        if not first_raw:
             continue
+        first = first_raw.lower()
         if approve_comments.get("kickoff", "").lower() == first:
             signals.append(("kickoff", c.get("id")))
-        elif first.startswith(revise_prefix.lower() + ":"):
-            notes = body.split("\n", 1)[1].strip() if "\n" in body else first[len(revise_prefix) + 1:]
+        elif revise_prefix and first.startswith(revise_prefix.lower()) \
+                and ":" in first[len(revise_prefix):]:
+            # phrases are "factory: revise <stage>: <notes>" or "factory: revise: <notes>";
+            # notes are the rest of the command line plus any continuation lines.
+            rest = first_raw[len(revise_prefix):].strip()
+            if rest.startswith(":"):
+                rest = rest[1:].strip()
+            else:
+                head, sep, tail = rest.partition(":")
+                if head.strip().lower() in ("triage", "spec"):
+                    rest = tail.strip()
+            cont = body.split("\n", 1)[1].strip() if "\n" in body else ""
+            notes = " ".join(x for x in (rest, cont) if x)
             signals.append(("revise:" + notes, c.get("id")))
         else:
             for name, text in approve_comments.items():
@@ -508,7 +520,9 @@ def _candidate_pids(entry, stage):
     """Every pid recorded for this key/stage: the current pid plus per-attempt pids."""
     cands = []
     pid = entry.get("pid")
-    att = int(entry.get("run_attempt", 1))
+    # main's per-stage attempt API; a legacy entry's run_attempt still describes THIS pid,
+    # so it stays the ordering weight when no <stage>_attempt/stage key was recorded.
+    att = stage_attempt(entry, stage) or int(entry.get("run_attempt") or 1)
     if pid is not None:
         cands.append((att, pid))
     for k, v in (entry.get("attempt_pids") or {}).items():
@@ -660,8 +674,10 @@ def scan_issues(cfg, repos, led):
                 started = entry.get("run_started_at")
                 if dead:
                     if run_finished(entry):
-                        action = f"collect-{stage}"     # worker exited normally; agent reads its output
-                    elif int(entry.get("run_attempt", 1)) + 1 > MAX_STAGE_ATTEMPTS:
+                        # A footer is not a deliverable. Check GitHub truth before advancing.
+                        delivered = stage_delivered(cfg, repo, num, stage, labels, entry)
+                        action = f"collect-{stage}" if delivered else f"empty-{stage}->respawn"
+                    elif next_attempt(entry, stage) > MAX_STAGE_ATTEMPTS:
                         action = f"cap-{stage}->{BLOCKED}"
                     else:
                         action = f"orphan-{stage}->respawn"
@@ -779,6 +795,66 @@ def run_finished(entry):
 MAX_STAGE_ATTEMPTS = 5
 
 
+def stage_attempt(entry, stage):
+    """Attempts spent on THIS stage. New key <stage>_attempt; a legacy entry's run_attempt
+    counts only for the stage the entry itself recorded, so a messy spec never caps coding."""
+    per = entry.get(f"{stage}_attempt")
+    if per is not None:
+        return int(per)
+    legacy = entry.get("run_attempt")
+    if legacy is None:
+        return 0
+    entry_stage = entry.get("stage") or (entry.get("lock") or "").replace("factory:working-", "")
+    return int(legacy) if entry_stage == stage else 0
+
+
+def next_attempt(entry, stage):
+    return stage_attempt(entry, stage) + 1
+
+
+def _utc(ts):
+    """Parse an ISO timestamp into an aware datetime; None when unusable."""
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def stage_delivered(cfg, repo, num, stage, labels, entry):
+    """Did the finished worker actually deliver the artifact? Read-only GitHub checks, never
+    inferred from the run output text. review/adversary/merge count as delivered: their findings
+    are PR review threads and a false respawn would double-post them. A gh failure never respawns."""
+    if stage in ("review", "adversary", "merge"):
+        return True
+    if stage == "triage":
+        return "factory:awaiting-approval" in labels
+    if stage == "spec":
+        started = _utc(entry.get("run_started_at"))
+        if started is None:
+            return True
+        ok, comments = run(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments",
+                            "--jq", '[.[] | select(.body | contains("<!-- factory-bot -->"))]'])
+        if not ok:
+            return True
+        if not isinstance(comments, list):
+            return True
+        for c in comments:
+            created = _utc(c.get("created_at"))
+            if created is not None and created >= started:
+                return True
+        return False
+    if stage == "coding":
+        branch = entry.get("branch") or f"factory-{repo.rsplit('/', 1)[-1]}-{num}"
+        ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "open",
+                       "--json", "headRefName"])
+        if not ok:
+            return True
+        return isinstance(prs, list) and any(p.get("headRefName") == branch for p in prs)
+    return True
+
+
 def spawn_stage_worker(cfg, item, led):
     """Launch a detached stage worker that survives the tick.
 
@@ -787,12 +863,13 @@ def spawn_stage_worker(cfg, item, led):
     session ends, which left locks pointing at dead pids. start_new_session + breakaway
     puts the child outside the gateway's process group.
     """
-    stage = item["action"].split("-")[1] if item["action"].startswith("orphan-") else None
+    stage = (item["action"].split("-")[1]
+             if item["action"].startswith(("orphan-", "empty-")) else None)
     if not stage:
         return False, "no stage"
     key = item["key"]
     entry = led.get(key, {})
-    attempt = int(entry.get("run_attempt", 1)) + 1
+    attempt = next_attempt(entry, stage)
     if attempt > MAX_STAGE_ATTEMPTS:
         return False, f"attempt cap reached ({attempt})"
     safe = key.replace("/", "-").replace("#", "-")
@@ -808,16 +885,21 @@ def spawn_stage_worker(cfg, item, led):
                                cfg.get("gate_owner", "aethen22"))
     if ctx:
         notes += f"\nLatest owner comment on the issue (guidance, not a command):\n{ctx}"
-    body = item.get("prompt") or (
+    identity = (
+        f"You are attempt {attempt} for stage {stage} for {key}. The ledger entry under "
+        f"state/ledger.json[\"{key}\"] describes YOU, including its pid - it is not an in-flight "
+        f"competitor. Do the stage work; never log \"skipped\" because of that entry.\n")
+    base = (
         f"Software Factory stage: {stage} for {key}.\n"
         f"Read the issue with gh (labels and comments are the state), produce the stage output, "
         f"post comments ending with <!-- factory-bot -->, update labels, then log the stage:\n"
-        f"python scripts/factory-log.py --item {key} --stage {stage} --status ok --duration <s> --worker strata\n"
+        f"python scripts/factory-log.py --item {key} --stage {stage} --status ok --duration <s> --worker strata --attempt {attempt}\n"
         f"Work only inside {REPO_ROOT}. Never push to a default branch. execute_code is blocked "
         f"in unattended runs - use terminal and file tools.{notes}")
     ok, msg = reverify_before_spawn(cfg, key, led, stage)   # scan->spawn is not atomic
     if not ok:
         return False, msg                                   # no prompt file written yet
+    body = identity + (item.get("prompt") or base)
     with open(prompt_path, "w", encoding="utf-8") as fh:
         fh.write(body)
     try:
@@ -831,12 +913,14 @@ def spawn_stage_worker(cfg, item, led):
     attempt_pids = dict(entry.get("attempt_pids") or {})
     attempt_pids[f"{stage}-{attempt}"] = proc.pid
     entry.update({"phase": f"{stage}-in-flight", "lock": f"factory:working-{stage}",
-                  "run_attempt": attempt, "pid": proc.pid, "run_out": out_path,
+                  f"{stage}_attempt": attempt, "stage": stage,
+                  "pid": proc.pid, "run_out": out_path,
                   "attempt_pids": attempt_pids,
                   "run_started_at": datetime.now(timezone.utc).isoformat()})
     led[key] = entry
     log_progress({"kind": "spawn", "item": key, "stage": stage, "status": "ok",
-                  "worker": "strata", "note": f"detached attempt {attempt}, pid {proc.pid}"})
+                  "worker": "strata", "attempt": attempt,
+                  "note": f"detached attempt {attempt}, pid {proc.pid}"})
     return True, f"spawned {stage} attempt {attempt} pid {proc.pid}"
 
 
@@ -854,14 +938,32 @@ def main():
     spawned = []
     capped = []
     for item in work:
-        if item["action"].startswith("orphan-"):
+        if item["action"].startswith(("orphan-", "empty-")):
             stage = item["action"].split("-")[1]
-            rok, rmsg = reverify_before_spawn(cfg, item["key"], led, stage)
-            if not rok:
-                spawned.append({"key": item["key"], "ok": False, "msg": rmsg})
-                continue
+            if item["action"].startswith("empty-"):
+                log_progress({"kind": "respawn", "item": item["key"], "stage": stage,
+                              "status": "fail", "worker": "none",
+                              "error": "footer present, deliverable missing",
+                              "attempt": next_attempt(led.get(item["key"], {}), stage)})
+            else:
+                # scan->spawn is not atomic: re-probe before respawning an orphan.
+                rok, rmsg = reverify_before_spawn(cfg, item["key"], led, stage)
+                if not rok:
+                    spawned.append({"key": item["key"], "ok": False, "msg": rmsg})
+                    continue
             ok, msg = spawn_stage_worker(cfg, item, led)
             spawned.append({"key": item["key"], "ok": ok, "msg": msg})
+        elif item["action"].startswith("stale"):
+            stage = item["phase"].split("-")[0]
+            reason = ("lock label with no run_started_at and no live pid"
+                      if item["action"].startswith("stale-orphan-")
+                      else "run exceeded stale_working_minutes")
+            run(["gh", "issue", "edit", str(item["number"]), "--repo", item["repo"],
+                 "--remove-label", f"factory:working-{stage}", "--add-label", BLOCKED])
+            led[item["key"]] = {**led.get(item["key"], {}), "phase": "blocked", "lock": None}
+            log_progress({"kind": "stage", "item": item["key"], "stage": stage,
+                          "status": "blocked", "worker": "none", "error": reason})
+            capped.append(item["key"])
         elif item["action"].startswith("cap-"):
             stage = item["action"].split("-")[1]
             run(["gh", "issue", "edit", str(item["number"]), "--repo", item["repo"],
