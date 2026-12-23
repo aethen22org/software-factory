@@ -17,6 +17,7 @@ Locations resolve at runtime (env var -> config.yaml `paths:` -> this script's o
 directory). Source carries no machine path: config.yaml is the only file to edit on a new
 host, and resolved paths appear only in failure messages, never in the digest.
 """
+import errno
 import hashlib
 import json
 import os
@@ -144,6 +145,17 @@ ESCALATED = "factory:escalated"
 BOT_MARKER = "<!-- factory-bot -->"     # comments the pipeline posts must carry this
 
 ALL_FACTORY_PREFIX = "factory:"
+
+PROBE_ALIVE, PROBE_DEAD, PROBE_UNKNOWN = "alive", "dead", "unknown"
+# winnt.h defines STILL_ACTIVE as 259: GetExitCodeProcess returns it for a RUNNING process,
+# and 259 is also a legitimate exit code, so it never decides a verdict on its own.
+STILL_ACTIVE_RUNNING = 259
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_SYNCHRONIZE = 0x0010
+WAIT_OBJECT_0, WAIT_TIMEOUT, WAIT_FAILED = 0, 258, 0xFFFFFFFF
+ERROR_INVALID_PARAMETER, ERROR_ACCESS_DENIED = 87, 5
+
+_LIVENESS_CHANGED = []   # keys whose pid_state changed this tick (stderr + ledger only)
 
 
 def _projects_token():
@@ -365,17 +377,29 @@ def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
         body = c.get("body") or ""
         if BOT_MARKER in body:
             continue                                   # written by the pipeline itself
-        first = ""
+        first_raw = ""
         for line in body.splitlines():
             if line.strip():
-                first = line.strip().lower()
+                first_raw = line.strip()
                 break
-        if not first:
+        if not first_raw:
             continue
+        first = first_raw.lower()
         if approve_comments.get("kickoff", "").lower() == first:
             signals.append(("kickoff", c.get("id")))
-        elif first.startswith(revise_prefix.lower() + ":"):
-            notes = body.split("\n", 1)[1].strip() if "\n" in body else first[len(revise_prefix) + 1:]
+        elif revise_prefix and first.startswith(revise_prefix.lower()) \
+                and ":" in first[len(revise_prefix):]:
+            # phrases are "factory: revise <stage>: <notes>" or "factory: revise: <notes>";
+            # notes are the rest of the command line plus any continuation lines.
+            rest = first_raw[len(revise_prefix):].strip()
+            if rest.startswith(":"):
+                rest = rest[1:].strip()
+            else:
+                head, sep, tail = rest.partition(":")
+                if head.strip().lower() in ("triage", "spec"):
+                    rest = tail.strip()
+            cont = body.split("\n", 1)[1].strip() if "\n" in body else ""
+            notes = " ".join(x for x in (rest, cont) if x)
             signals.append(("revise:" + notes, c.get("id")))
         else:
             for name, text in approve_comments.items():
@@ -384,6 +408,188 @@ def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
     if not signals:
         return None
     return signals[-1]                                # newest wins
+
+
+def probe_pid(pid):
+    """Platform-safe liveness check -> (state, reason). Sends no signal, kills nothing.
+
+    Hard rule: a probe FAILURE is never PROBE_DEAD. Only an explicit not-found
+    (win32 error 87, POSIX ESRCH) or an explicit terminated state counts as dead;
+    everything else is PROBE_UNKNOWN, which the scan treats as alive and bounds with
+    the stale_working_minutes age backstop. On Windows the verdict comes from
+    WaitForSingleObject on a PROCESS_SYNCHRONIZE handle whenever one can be obtained:
+    WAIT_TIMEOUT = running, WAIT_OBJECT_0 = terminated. When the wait fails (observed
+    WAIT_FAILED winerr 5 on this host for QUERY_LIMITED|SYNCHRONIZE AND for SYNCHRONIZE
+    alone) GetExitCodeProcess is the only evidence left, and exit code 259 - winnt.h
+    STILL_ACTIVE, which is also a legitimate exit code - is PROBE_UNKNOWN, never
+    PROBE_ALIVE; any other code it returns is an explicit terminated state. The scan
+    collects a finished run via run_finished() when the verdict is UNKNOWN. An exit
+    code is never read as a positive alive verdict.
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return PROBE_UNKNOWN, "malformed pid"
+    if pid <= 0:
+        return PROBE_UNKNOWN, "non-positive pid"
+
+    if sys.platform.startswith("win"):
+        import ctypes                                    # stdlib; POSIX runs never touch kernel32
+        from ctypes import wintypes                      # DWORD / BOOL / HANDLE
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            handle = k32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, False, pid)
+        except Exception as e:                           # noqa: BLE001
+            return PROBE_UNKNOWN, f"{type(e).__name__}"
+        # Invalid handle == NULL (0) or INVALID_HANDLE_VALUE (-1); ctypes returns None for
+        # NULL, so both shapes are checked before the handle is ever waited on.
+        if handle is None or handle in (0, -1):
+            err = ctypes.get_last_error()
+            if err == ERROR_INVALID_PARAMETER:
+                return PROBE_DEAD, "no such process"
+            return PROBE_UNKNOWN, f"OpenProcess failed: winerr {err}"
+        def verdict(hnd, wait):
+            """Wait-state verdict; the first item is None when the wait gave no evidence."""
+            werr = ctypes.get_last_error()          # read BEFORE GetExitCodeProcess clobbers it
+            if wait == WAIT_TIMEOUT:
+                return PROBE_ALIVE, "wait timeout"
+            if wait == WAIT_OBJECT_0:
+                code = wintypes.DWORD()
+                if k32.GetExitCodeProcess(hnd, ctypes.byref(code)):
+                    return PROBE_DEAD, f"exited code {code.value}"
+                return PROBE_UNKNOWN, "exit code unreadable"
+            return None, f"WaitForSingleObject failed: winerr {werr}"
+
+        try:
+            v = verdict(handle, k32.WaitForSingleObject(handle, 0))
+            if v[0] is not None:
+                return v
+            # The combined mask can still lack SYNCHRONIZE, so ask for SYNCHRONIZE alone.
+            alt = k32.OpenProcess(PROCESS_SYNCHRONIZE, False, pid)
+            if alt is not None and alt not in (0, -1):
+                try:
+                    v2 = verdict(alt, k32.WaitForSingleObject(alt, 0))
+                    if v2[0] is not None:
+                        return v2
+                finally:
+                    try:
+                        k32.CloseHandle(alt)
+                    except Exception:                    # noqa: BLE001
+                        pass
+            # No wait-state available: exit code is the only evidence, and 259 is ambiguous
+            # (running process AND a legitimate exit code) -> UNKNOWN, never alive. Any other
+            # code GetExitCodeProcess returns is an explicit terminated state. An API failure
+            # here is UNKNOWN, never dead.
+            code = wintypes.DWORD()
+            if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                if code.value == STILL_ACTIVE_RUNNING:
+                    return PROBE_UNKNOWN, f"{v[1]}, exit code 259 ambiguous (running or exited-259)"
+                return PROBE_DEAD, f"exited code {code.value}"
+            return PROBE_UNKNOWN, v[1]
+        except Exception as e:                           # noqa: BLE001
+            return PROBE_UNKNOWN, f"{type(e).__name__}"
+        finally:
+            try:
+                k32.CloseHandle(handle)
+            except Exception:                            # noqa: BLE001
+                pass
+
+    try:
+        os.kill(pid, 0)                                  # POSIX-only, and errno 0 never signals
+    except OSError as e:
+        if e.errno == errno.ESRCH:
+            return PROBE_DEAD, "no such process"
+        if e.errno == errno.EPERM:
+            return PROBE_UNKNOWN, "operation not permitted"
+        return PROBE_UNKNOWN, f"{type(e).__name__}"
+    except Exception as e:                               # noqa: BLE001
+        return PROBE_UNKNOWN, f"{type(e).__name__}"
+    return PROBE_ALIVE, "signal 0 ok"
+
+
+def _candidate_pids(entry, stage):
+    """Every pid recorded for this key/stage: the current pid plus per-attempt pids."""
+    cands = []
+    pid = entry.get("pid")
+    # main's per-stage attempt API; a legacy entry's run_attempt still describes THIS pid,
+    # so it stays the ordering weight when no <stage>_attempt/stage key was recorded.
+    att = stage_attempt(entry, stage) or int(entry.get("run_attempt") or 1)
+    if pid is not None:
+        cands.append((att, pid))
+    for k, v in (entry.get("attempt_pids") or {}).items():
+        if k.startswith(f"{stage}-") and v is not None:
+            try:
+                cands.append((int(k.split("-")[1]), v))
+            except (IndexError, ValueError):
+                cands.append((0, v))
+    cands.sort(key=lambda t: t[0])
+    return [p for _n, p in cands]
+
+
+def _escalate_label(key, label):
+    """Labels only (porcelain add_label) - never approve tags, never a raw REST call.
+    Project card keys have no issue to label; the progress.jsonl line covers those."""
+    repo, _, num = key.partition("#")
+    if not repo or not num.isdigit():
+        return False, "not an issue key"
+    return add_label(repo, num, label)
+
+
+def _record_duplicate(key, stage, newest, older, entry, cfg):
+    """Record a duplicate live worker. The scan never kills it. First occurrence is logged
+    to progress.jsonl (read by daily-review); a repeat applies factory:escalated so the
+    gate owner decides, matching spec S5."""
+    cnt = int(entry.get("duplicate_count", 0)) + 1
+    entry["duplicate_count"] = cnt
+    entry["duplicate_pid"] = older
+    entry["duplicate_stage"] = stage
+    log_progress({"kind": "duplicate", "item": key, "stage": stage, "pid": newest,
+                  "duplicate_pid": older, "count": cnt})
+    if cnt >= 2:
+        ok, err = _escalate_label(key, ESCALATED)
+        detail = "escalated: factory:escalated applied" if ok else f"escalation failed: {err}"
+    else:
+        detail = "logged to progress.jsonl for the daily review"
+    print(f"DUPLICATE {key} {stage} newest {newest} older live pid {older} "
+          f"(not killed; {detail})", file=sys.stderr)
+
+
+def reverify_before_spawn(cfg, key, led, stage=None):
+    """Re-check liveness before spawning: a live worker holding factory:working-* is
+    never double-spawned. Returns (ok, msg). ok=False means suppress, and nothing
+    here kills a process or touches labels or run_attempt."""
+    entry = led.get(key, {})
+    if stage is None:
+        phase = entry.get("phase") or ""
+        stage = phase.split("-")[0] if phase.endswith("-in-flight") else ""
+    cands = _candidate_pids(entry, stage)
+    if not cands:
+        return True, "no recorded worker"
+    probed = [(p, probe_pid(p)) for p in cands]
+    not_dead = [(p, st) for p, (st, _r) in probed if st != PROBE_DEAD]
+    if not not_dead:
+        return True, "all recorded workers dead"
+    alive = [p for p, st in not_dead if st == PROBE_ALIVE]
+    survivors = [p for p, _st in not_dead]
+    if len(survivors) >= 2:
+        # Two pids recorded for one key and both survived the probe. UNKNOWN counts: on
+        # this host no wait-state is obtainable, so ALIVE is never reported for a running
+        # process. Dead pids are excluded, so this cannot invent a duplicate.
+        newest, older = survivors[-1], survivors[0]
+        _record_duplicate(key, stage, newest, older, entry, cfg)
+        led[key] = entry
+        return False, f"duplicate live worker pid {older}; spawn suppressed"
+    p, st = not_dead[0]
+    return False, f"worker pid {p} live/unknown; spawn suppressed"
 
 
 def scan_issues(cfg, repos, led):
@@ -444,21 +650,41 @@ def scan_issues(cfg, repos, led):
             # in-flight: verify the worker process is actually alive, not just the label
             if phase.endswith("-in-flight"):
                 stage = phase.split("-")[0]
-                pid = entry.get("pid")
-                dead = False
-                if pid:
-                    try:
-                        os.kill(int(pid), 0)
-                    except (OSError, ValueError):
-                        dead = True
+                # Probe every recorded pid for this stage, not just the current one:
+                # duplicate live pids from earlier attempts must be visible while in flight.
+                cands = _candidate_pids(entry, stage)
+                probed = [(p, probe_pid(p)) for p in cands]
+                pid = entry.get("pid") or (cands[-1] if cands else None)
+                if not probed:
+                    state, reason = PROBE_ALIVE, "no pid recorded"
+                else:
+                    states = dict(probed)
+                    state, reason = states.get(pid, (PROBE_UNKNOWN, "pid not probed"))
+                    alive = [p for p, (st, _r) in probed if st != PROBE_DEAD]
+                    if len(alive) >= 2:
+                        _record_duplicate(key, stage, alive[-1], alive[0], entry, cfg)
+                # UNKNOWN is treated as alive, never dead; a dead item needs every pid dead.
+                dead = bool(probed) and all(st == PROBE_DEAD for _p, (st, _r) in probed)
+                if state != entry.get("pid_state"):
+                    entry["pid_state"] = state
+                    _LIVENESS_CHANGED.append(key)
+                    log_progress({"kind": "liveness", "item": key, "stage": stage,
+                                  "pid": pid, "state": state, "reason": reason})
+                    print(f"LIVENESS {key} {stage} pid {pid} {state}: {reason}", file=sys.stderr)
                 started = entry.get("run_started_at")
                 if dead:
                     if run_finished(entry):
-                        action = f"collect-{stage}"     # worker exited normally; agent reads its output
-                    elif int(entry.get("run_attempt", 1)) + 1 > MAX_STAGE_ATTEMPTS:
+                        # A footer is not a deliverable. Check GitHub truth before advancing.
+                        delivered = stage_delivered(cfg, repo, num, stage, labels, entry)
+                        action = f"collect-{stage}" if delivered else f"empty-{stage}->respawn"
+                    elif next_attempt(entry, stage) > MAX_STAGE_ATTEMPTS:
                         action = f"cap-{stage}->{BLOCKED}"
                     else:
                         action = f"orphan-{stage}->respawn"
+                elif state == PROBE_UNKNOWN and started and run_finished(entry):
+                    # No wait-state verdict on this host: the session footer is the evidence
+                    # that the worker finished, so the run is collected instead of blocking.
+                    action = f"collect-{stage}"
                 elif not started:
                     action = f"stale-orphan-{stage}"
                 else:
@@ -467,6 +693,7 @@ def scan_issues(cfg, repos, led):
                     limit = int(cfg.get("stale_working_minutes", 40))
                     if age > limit:
                         action = f"stale-{stage}->{BLOCKED}"
+                led[key] = entry          # pid_state cached; never affects the digest
             lines.append(f"{key} {phase} {action}")
             if action != "none":
                 work.append({"key": key, "repo": repo, "number": num, "phase": phase,
@@ -568,6 +795,66 @@ def run_finished(entry):
 MAX_STAGE_ATTEMPTS = 5
 
 
+def stage_attempt(entry, stage):
+    """Attempts spent on THIS stage. New key <stage>_attempt; a legacy entry's run_attempt
+    counts only for the stage the entry itself recorded, so a messy spec never caps coding."""
+    per = entry.get(f"{stage}_attempt")
+    if per is not None:
+        return int(per)
+    legacy = entry.get("run_attempt")
+    if legacy is None:
+        return 0
+    entry_stage = entry.get("stage") or (entry.get("lock") or "").replace("factory:working-", "")
+    return int(legacy) if entry_stage == stage else 0
+
+
+def next_attempt(entry, stage):
+    return stage_attempt(entry, stage) + 1
+
+
+def _utc(ts):
+    """Parse an ISO timestamp into an aware datetime; None when unusable."""
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def stage_delivered(cfg, repo, num, stage, labels, entry):
+    """Did the finished worker actually deliver the artifact? Read-only GitHub checks, never
+    inferred from the run output text. review/adversary/merge count as delivered: their findings
+    are PR review threads and a false respawn would double-post them. A gh failure never respawns."""
+    if stage in ("review", "adversary", "merge"):
+        return True
+    if stage == "triage":
+        return "factory:awaiting-approval" in labels
+    if stage == "spec":
+        started = _utc(entry.get("run_started_at"))
+        if started is None:
+            return True
+        ok, comments = run(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments",
+                            "--jq", '[.[] | select(.body | contains("<!-- factory-bot -->"))]'])
+        if not ok:
+            return True
+        if not isinstance(comments, list):
+            return True
+        for c in comments:
+            created = _utc(c.get("created_at"))
+            if created is not None and created >= started:
+                return True
+        return False
+    if stage == "coding":
+        branch = entry.get("branch") or f"factory-{repo.rsplit('/', 1)[-1]}-{num}"
+        ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "open",
+                       "--json", "headRefName"])
+        if not ok:
+            return True
+        return isinstance(prs, list) and any(p.get("headRefName") == branch for p in prs)
+    return True
+
+
 def spawn_stage_worker(cfg, item, led):
     """Launch a detached stage worker that survives the tick.
 
@@ -576,12 +863,13 @@ def spawn_stage_worker(cfg, item, led):
     session ends, which left locks pointing at dead pids. start_new_session + breakaway
     puts the child outside the gateway's process group.
     """
-    stage = item["action"].split("-")[1] if item["action"].startswith("orphan-") else None
+    stage = (item["action"].split("-")[1]
+             if item["action"].startswith(("orphan-", "empty-")) else None)
     if not stage:
         return False, "no stage"
     key = item["key"]
     entry = led.get(key, {})
-    attempt = int(entry.get("run_attempt", 1)) + 1
+    attempt = next_attempt(entry, stage)
     if attempt > MAX_STAGE_ATTEMPTS:
         return False, f"attempt cap reached ({attempt})"
     safe = key.replace("/", "-").replace("#", "-")
@@ -597,13 +885,21 @@ def spawn_stage_worker(cfg, item, led):
                                cfg.get("gate_owner", "aethen22"))
     if ctx:
         notes += f"\nLatest owner comment on the issue (guidance, not a command):\n{ctx}"
-    body = item.get("prompt") or (
+    identity = (
+        f"You are attempt {attempt} for stage {stage} for {key}. The ledger entry under "
+        f"state/ledger.json[\"{key}\"] describes YOU, including its pid - it is not an in-flight "
+        f"competitor. Do the stage work; never log \"skipped\" because of that entry.\n")
+    base = (
         f"Software Factory stage: {stage} for {key}.\n"
         f"Read the issue with gh (labels and comments are the state), produce the stage output, "
         f"post comments ending with <!-- factory-bot -->, update labels, then log the stage:\n"
-        f"python scripts/factory-log.py --item {key} --stage {stage} --status ok --duration <s> --worker strata\n"
+        f"python scripts/factory-log.py --item {key} --stage {stage} --status ok --duration <s> --worker strata --attempt {attempt}\n"
         f"Work only inside {REPO_ROOT}. Never push to a default branch. execute_code is blocked "
         f"in unattended runs - use terminal and file tools.{notes}")
+    ok, msg = reverify_before_spawn(cfg, key, led, stage)   # scan->spawn is not atomic
+    if not ok:
+        return False, msg                                   # no prompt file written yet
+    body = identity + (item.get("prompt") or base)
     with open(prompt_path, "w", encoding="utf-8") as fh:
         fh.write(body)
     try:
@@ -614,12 +910,17 @@ def spawn_stage_worker(cfg, item, led):
             stdin=subprocess.DEVNULL, start_new_session=True, cwd=REPO_ROOT)
     except Exception as e:                                  # noqa: BLE001
         return False, f"{type(e).__name__}: {e}"
+    attempt_pids = dict(entry.get("attempt_pids") or {})
+    attempt_pids[f"{stage}-{attempt}"] = proc.pid
     entry.update({"phase": f"{stage}-in-flight", "lock": f"factory:working-{stage}",
-                  "run_attempt": attempt, "pid": proc.pid, "run_out": out_path,
+                  f"{stage}_attempt": attempt, "stage": stage,
+                  "pid": proc.pid, "run_out": out_path,
+                  "attempt_pids": attempt_pids,
                   "run_started_at": datetime.now(timezone.utc).isoformat()})
     led[key] = entry
     log_progress({"kind": "spawn", "item": key, "stage": stage, "status": "ok",
-                  "worker": "strata", "note": f"detached attempt {attempt}, pid {proc.pid}"})
+                  "worker": "strata", "attempt": attempt,
+                  "note": f"detached attempt {attempt}, pid {proc.pid}"})
     return True, f"spawned {stage} attempt {attempt} pid {proc.pid}"
 
 
@@ -637,9 +938,32 @@ def main():
     spawned = []
     capped = []
     for item in work:
-        if item["action"].startswith("orphan-"):
+        if item["action"].startswith(("orphan-", "empty-")):
+            stage = item["action"].split("-")[1]
+            if item["action"].startswith("empty-"):
+                log_progress({"kind": "respawn", "item": item["key"], "stage": stage,
+                              "status": "fail", "worker": "none",
+                              "error": "footer present, deliverable missing",
+                              "attempt": next_attempt(led.get(item["key"], {}), stage)})
+            else:
+                # scan->spawn is not atomic: re-probe before respawning an orphan.
+                rok, rmsg = reverify_before_spawn(cfg, item["key"], led, stage)
+                if not rok:
+                    spawned.append({"key": item["key"], "ok": False, "msg": rmsg})
+                    continue
             ok, msg = spawn_stage_worker(cfg, item, led)
             spawned.append({"key": item["key"], "ok": ok, "msg": msg})
+        elif item["action"].startswith("stale"):
+            stage = item["phase"].split("-")[0]
+            reason = ("lock label with no run_started_at and no live pid"
+                      if item["action"].startswith("stale-orphan-")
+                      else "run exceeded stale_working_minutes")
+            run(["gh", "issue", "edit", str(item["number"]), "--repo", item["repo"],
+                 "--remove-label", f"factory:working-{stage}", "--add-label", BLOCKED])
+            led[item["key"]] = {**led.get(item["key"], {}), "phase": "blocked", "lock": None}
+            log_progress({"kind": "stage", "item": item["key"], "stage": stage,
+                          "status": "blocked", "worker": "none", "error": reason})
+            capped.append(item["key"])
         elif item["action"].startswith("cap-"):
             stage = item["action"].split("-")[1]
             run(["gh", "issue", "edit", str(item["number"]), "--repo", item["repo"],
@@ -649,7 +973,7 @@ def main():
                           "status": "blocked", "worker": "none",
                           "error": "attempt cap reached, needs you"})
             capped.append(item["key"])
-    if spawned or capped:
+    if spawned or capped or _LIVENESS_CHANGED:
         save_ledger(led)
     pending["spawned"] = spawned
     pending["capped"] = capped
