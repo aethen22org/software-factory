@@ -795,6 +795,77 @@ def run_finished(entry):
 MAX_STAGE_ATTEMPTS = 5
 
 
+# --- per-item worker worktrees -----------------------------------------------------------
+# A stage worker must never edit the control-plane checkout that sync-runtime.py reads, so
+# each item gets runs/wt-<safe>, created from the merged default branch before Popen. Worktree
+# paths, pids and shas live in the ledger and progress.jsonl only, never in the digest lines.
+
+
+def default_ref(cfg, repo_root):
+    """Worktree start point: config default_branch, else origin/HEAD, else 'main'. Never raises."""
+    name = (cfg or {}).get("default_branch")
+    if name:
+        return str(name)
+    try:
+        p = subprocess.run(["git", "-C", repo_root, "symbolic-ref", "refs/remotes/origin/HEAD"],
+                           capture_output=True, text=True, timeout=30)
+    except Exception as e:                               # noqa: BLE001
+        return "main"
+    ref = (p.stdout or "").strip()
+    if p.returncode == 0 and ref.startswith("refs/remotes/"):
+        return ref[len("refs/remotes/"):]
+    return "main"
+
+
+def worker_worktree(key):
+    """runs/wt-<safe>, using the same slug as the prompt and output files."""
+    safe = key.replace("/", "-").replace("#", "-")
+    return os.path.join(RUNS, f"wt-{safe}") if RUNS else ""
+
+
+def ensure_worker_worktree(cfg, wt_path):
+    """Create the worker's worktree before Popen. Reuses an existing one: a stale or orphan
+    lock keeps it, because deleting would throw away the worker's uncommitted edits.
+    Returns (ok, msg); never raises, and a failure falls back to REPO_ROOT for cwd."""
+    if not wt_path:
+        return False, "no RUNS location resolved"
+    if os.path.isdir(wt_path):
+        return True, "reused existing worktree"
+    if not REPO_ROOT:
+        return False, "no repo root resolved"
+    ref = default_ref(cfg, REPO_ROOT)
+    try:
+        p = subprocess.run(["git", "-C", REPO_ROOT, "worktree", "add", "--detach",
+                            wt_path, ref], capture_output=True, text=True, timeout=60)
+    except Exception as e:                               # noqa: BLE001
+        return False, f"{type(e).__name__}: {e}"
+    if p.returncode != 0:
+        return False, (p.stderr or p.stdout).strip()[:300] or "git worktree add failed"
+    return True, ref
+
+
+def remove_worker_worktree(cfg, key, entry, abort=False):
+    """Remove a worktree only when the worker is finished (run_finished) or the owner aborted.
+    Never while in flight. Failures are reported for the caller to log; nothing raises."""
+    wt = (entry or {}).get("worktree")
+    if not wt:
+        return True, "no worktree recorded"
+    if not os.path.exists(wt):
+        return True, "worktree already gone"
+    if not abort and not run_finished(entry):
+        return True, "worker in flight: worktree kept"
+    if not REPO_ROOT:
+        return False, "no repo root resolved"
+    try:
+        p = subprocess.run(["git", "-C", REPO_ROOT, "worktree", "remove", "--force", wt],
+                           capture_output=True, text=True, timeout=60)
+    except Exception as e:                               # noqa: BLE001
+        return False, f"{type(e).__name__}: {e}"
+    if p.returncode != 0:
+        return False, (p.stderr or p.stdout).strip()[:300] or "git worktree remove failed"
+    return True, "removed"
+
+
 def stage_attempt(entry, stage):
     """Attempts spent on THIS stage. New key <stage>_attempt; a legacy entry's run_attempt
     counts only for the stage the entry itself recorded, so a messy spec never caps coding."""
@@ -877,6 +948,7 @@ def spawn_stage_worker(cfg, item, led):
     out_path = os.path.join(RUNS, f"{safe}-{stage}-{attempt}.out")
     os.makedirs(STATE, exist_ok=True)
     os.makedirs(RUNS, exist_ok=True)
+    wt_path = worker_worktree(key)
     notes = ""
     sig = item.get("signal") or []
     if sig and str(sig[0]).startswith("revise:"):
@@ -889,16 +961,21 @@ def spawn_stage_worker(cfg, item, led):
         f"You are attempt {attempt} for stage {stage} for {key}. The ledger entry under "
         f"state/ledger.json[\"{key}\"] describes YOU, including its pid - it is not an in-flight "
         f"competitor. Do the stage work; never log \"skipped\" because of that entry.\n")
+    ok, msg = reverify_before_spawn(cfg, key, led, stage)   # scan->spawn is not atomic
+    if not ok:
+        return False, msg                                   # no prompt file written yet
+    wt_ok, wt_msg = ensure_worker_worktree(cfg, wt_path)
+    if not wt_ok:
+        log_progress({"kind": "worktree", "item": key, "stage": stage, "status": "fail",
+                      "worker": "none", "error": wt_msg})
+    work_dir = wt_path if wt_ok else REPO_ROOT
     base = (
         f"Software Factory stage: {stage} for {key}.\n"
         f"Read the issue with gh (labels and comments are the state), produce the stage output, "
         f"post comments ending with <!-- factory-bot -->, update labels, then log the stage:\n"
         f"python scripts/factory-log.py --item {key} --stage {stage} --status ok --duration <s> --worker strata --attempt {attempt}\n"
-        f"Work only inside {REPO_ROOT}. Never push to a default branch. execute_code is blocked "
+        f"Work only inside {work_dir}. Never push to a default branch. execute_code is blocked "
         f"in unattended runs - use terminal and file tools.{notes}")
-    ok, msg = reverify_before_spawn(cfg, key, led, stage)   # scan->spawn is not atomic
-    if not ok:
-        return False, msg                                   # no prompt file written yet
     body = identity + (item.get("prompt") or base)
     with open(prompt_path, "w", encoding="utf-8") as fh:
         fh.write(body)
@@ -907,7 +984,7 @@ def spawn_stage_worker(cfg, item, led):
             ["hermes", "chat", "--query-file", prompt_path.replace("\\", "/"),
              "--oneshot", "-s", "software-factory", "--run-budget", "420"],
             stdout=open(out_path, "w", encoding="utf-8"), stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL, start_new_session=True, cwd=REPO_ROOT)
+            stdin=subprocess.DEVNULL, start_new_session=True, cwd=work_dir)
     except Exception as e:                                  # noqa: BLE001
         return False, f"{type(e).__name__}: {e}"
     attempt_pids = dict(entry.get("attempt_pids") or {})
@@ -916,10 +993,12 @@ def spawn_stage_worker(cfg, item, led):
                   f"{stage}_attempt": attempt, "stage": stage,
                   "pid": proc.pid, "run_out": out_path,
                   "attempt_pids": attempt_pids,
+                  "worktree": wt_path if wt_ok else entry.get("worktree"),
                   "run_started_at": datetime.now(timezone.utc).isoformat()})
     led[key] = entry
     log_progress({"kind": "spawn", "item": key, "stage": stage, "status": "ok",
                   "worker": "strata", "attempt": attempt,
+                  "worktree": wt_path if wt_ok else None,
                   "note": f"detached attempt {attempt}, pid {proc.pid}"})
     return True, f"spawned {stage} attempt {attempt} pid {proc.pid}"
 
@@ -937,6 +1016,7 @@ def main():
     pending = {"work": work + proj_work}
     spawned = []
     capped = []
+    cleaned = []
     for item in work:
         if item["action"].startswith(("orphan-", "empty-")):
             stage = item["action"].split("-")[1]
@@ -973,10 +1053,26 @@ def main():
                           "status": "blocked", "worker": "none",
                           "error": "attempt cap reached, needs you"})
             capped.append(item["key"])
+        elif item["action"].startswith("collect-") or item["action"] == "abort":
+            # Cleanup only for a worker that finished (session footer) or an owner abort.
+            # An orphan/empty respawn keeps its worktree: the worker's edits may still be there.
+            stage = (item["action"].split("-")[1] if item["action"].startswith("collect-")
+                     else (item.get("phase") or "").split("-")[0])
+            ent = led.get(item["key"], {})
+            wok, wmsg = remove_worker_worktree(cfg, item["key"], ent,
+                                               abort=item["action"] == "abort")
+            if not wok:
+                log_progress({"kind": "worktree", "item": item["key"], "stage": stage,
+                              "status": "fail", "worker": "none", "error": wmsg})
+                print(f"WORKTREE-FAIL {item['key']} {stage} {wmsg}", file=sys.stderr)
+            elif ent.get("worktree") and not os.path.exists(ent["worktree"]):
+                led[item["key"]] = {**ent, "worktree": None}
+                cleaned.append(item["key"])
     if spawned or capped or _LIVENESS_CHANGED:
         save_ledger(led)
     pending["spawned"] = spawned
     pending["capped"] = capped
+    pending["worktree_cleaned"] = cleaned
     os.makedirs(STATE, exist_ok=True)
     json.dump(pending, open(os.path.join(STATE, "pending.json"), "w",
                             encoding="utf-8"), indent=2)

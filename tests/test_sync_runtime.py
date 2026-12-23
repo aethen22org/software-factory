@@ -1,0 +1,339 @@
+"""Tests for issue #6: sync reads merged default-branch blobs, and stage workers run in
+per-item git worktrees (runs/wt-<safe>) that are removed only after the run finished.
+
+No network and no writes to the real Hermes runtime: every case points FACTORY_REPO,
+HERMES_HOME, FACTORY_CONFIG and FACTORY_PROGRESS at a throwaway fixture repo.
+
+Run from the repo root: python -m unittest discover -s tests
+"""
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+sync_mod = _load("sync_runtime", os.path.join(ROOT, "scripts", "sync-runtime.py"))
+scan = _load("factory_scan", os.path.join(ROOT, "scripts", "factory-scan.py"))
+
+SYNC_SCRIPT = os.path.join(ROOT, "scripts", "sync-runtime.py")
+REPO = "aethen22org/software-factory"
+KEY = f"{REPO}#1"
+CFG = {"gate_owner": "aethen22", "default_branch": "main", "approve_comments": {},
+       "approve_labels": {}, "revise_prefix": "factory: revise", "stale_working_minutes": 40}
+
+
+def git(repo, *args):
+    p = subprocess.run(["git", "-C", repo, *args], capture_output=True)
+    if p.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed: "
+                             f"{(p.stderr or p.stdout).decode('utf-8', 'replace')}")
+    return (p.stdout or b"").decode("utf-8", "replace").strip()
+
+
+def make_repo(tmp):
+    """Throwaway repo: branch main pushed to a bare origin, origin/HEAD wired up."""
+    repo = os.path.join(tmp, "repo")
+    os.makedirs(os.path.join(repo, "scripts"))
+    os.makedirs(os.path.join(repo, "skills", "software-factory"))
+    for path, blob in [("scripts/alpha.py", b"merged alpha\n"),
+                       ("scripts/beta.py", b"merged beta\n"),
+                       ("skills/software-factory/SKILL.md", b"# merged skill\n")]:
+        with open(os.path.join(repo, *path.split("/")), "wb") as fh:
+            fh.write(blob)
+    with open(os.path.join(repo, "config.yaml"), "w", encoding="utf-8") as fh:
+        fh.write("default_branch: main\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "base")
+    bare = os.path.join(tmp, "origin.git")
+    subprocess.run(["git", "init", "-q", "--bare", bare], capture_output=True)
+    git(repo, "remote", "add", "origin", bare)
+    git(repo, "push", "-q", "origin", "main:main")
+    # update-ref resolves the value to a commit and writes a HARD ref, which symbolic-ref
+    # then rejects; origin/HEAD must be an actual symref, as a real clone has.
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    return repo
+
+
+def sync_env(repo, tmp):
+    return dict(os.environ, FACTORY_REPO=repo, HERMES_HOME=os.path.join(tmp, "hermes"),
+                FACTORY_CONFIG=os.path.join(repo, "config.yaml"),
+                FACTORY_PROGRESS=os.path.join(tmp, "progress.jsonl"))
+
+
+def run_sync(repo, tmp, args=()):
+    p = subprocess.run([sys.executable, SYNC_SCRIPT, *args], env=sync_env(repo, tmp),
+                       capture_output=True)
+    return p, sync_env(repo, tmp)
+
+
+def dec(b):
+    return (b or b"").decode("utf-8", "replace")
+
+
+class SyncFromDefaultBranchTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fsf-sync6-")
+        self.repo = make_repo(self.tmp)
+        self.rt = os.path.join(self.tmp, "hermes", "scripts")
+        self.skill = os.path.join(self.tmp, "hermes", "skills", "software-factory")
+
+    def test_refused_off_default_branch_copies_nothing(self):
+        git(self.repo, "checkout", "-q", "-b", "factory-software-factory-1")
+        with open(os.path.join(self.repo, "scripts", "alpha.py"), "wb") as fh:
+            fh.write(b"unmerged stage work\n")
+        p, env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 1)
+        err = dec(p.stderr)
+        self.assertIn("SYNC-FAILED SyncRefusedError", err)
+        self.assertIn("HEAD is on factory-software-factory-1", err)
+        self.assertIn("origin/main", err)
+        self.assertIn("refusing to sync", err)
+        self.assertFalse(os.path.exists(os.path.join(env["HERMES_HOME"], "scripts")))
+        self.assertFalse(os.path.exists(os.path.join(env["HERMES_HOME"], "skills")))
+        self.assertFalse(os.path.exists(env["FACTORY_PROGRESS"]))    # zero progress lines
+
+    def test_dirty_tree_installs_merged_blobs(self):
+        with open(os.path.join(self.repo, "scripts", "alpha.py"), "wb") as fh:
+            fh.write(b"dirty unmerged\n")
+        p, _env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        self.assertEqual(open(os.path.join(self.rt, "alpha.py"), "rb").read(), b"merged alpha\n")
+        self.assertEqual(open(os.path.join(self.rt, "beta.py"), "rb").read(), b"merged beta\n")
+        self.assertEqual(open(os.path.join(self.skill, "SKILL.md"), "rb").read(), b"# merged skill\n")
+        # the checkout itself is untouched by the sync
+        self.assertEqual(open(os.path.join(self.repo, "scripts", "alpha.py"), "rb").read(),
+                         b"dirty unmerged\n")
+
+    def test_check_drift_is_vs_blobs_not_working_tree(self):
+        with open(os.path.join(self.repo, "scripts", "alpha.py"), "wb") as fh:
+            fh.write(b"dirty unmerged\n")
+        p, _env = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p.returncode, 0)
+        out = dec(p.stdout)
+        self.assertIn("DRIFT scripts/alpha.py scripts/beta.py skills/software-factory/SKILL.md",
+                      out)                     # runtime empty -> everything is drift
+        self.assertNotIn("DRIFT none", out)
+        run_sync(self.repo, self.tmp)          # sync from blobs
+        p2, _env2 = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p2.returncode, 0)
+        self.assertEqual(dec(p2.stdout).strip(), "DRIFT none")   # dirty tree reports no drift
+
+    def test_check_on_non_default_head_reports_and_does_not_exit_1(self):
+        git(self.repo, "checkout", "-q", "-b", "factory-software-factory-1")
+        p, _env = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p.returncode, 0)
+        out = dec(p.stdout)
+        self.assertIn("HEAD factory-software-factory-1 != origin/main", out)
+        self.assertIn("DRIFT", out)
+
+    def test_missing_in_default_is_drift_not_a_skip(self):
+        with open(os.path.join(self.repo, "scripts", "unmerged.py"), "wb") as fh:
+            fh.write(b"never merged\n")
+        p, _env = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("MISSING-IN-DEFAULT scripts/unmerged.py", dec(p.stdout))
+        p2, env2 = run_sync(self.repo, self.tmp)
+        self.assertEqual(p2.returncode, 1)
+        self.assertIn("MISSING-IN-DEFAULT scripts/unmerged.py", dec(p2.stderr))
+        self.assertFalse(os.path.exists(os.path.join(env2["HERMES_HOME"], "scripts")))
+
+    def test_stray_runtime_is_drift(self):
+        os.makedirs(self.rt, exist_ok=True)
+        with open(os.path.join(self.rt, "ghost.py"), "wb") as fh:
+            fh.write(b"runtime ahead of main\n")
+        p, _env = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("STRAY-RUNTIME scripts/ghost.py", dec(p.stdout))
+
+    def test_progress_line_carries_kind_sync_and_source_sha(self):
+        sha = git(self.repo, "rev-parse", "origin/main")
+        with open(os.path.join(self.repo, "scripts", "alpha.py"), "wb") as fh:
+            fh.write(b"dirty\n")
+        p, env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        rows = [json.loads(l) for l in open(env["FACTORY_PROGRESS"], encoding="utf-8") if l.strip()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kind"], "sync")
+        self.assertTrue(rows[0]["note"].startswith("copied "))
+        self.assertEqual(rows[0]["note"], f"copied scripts/alpha.py scripts/beta.py "
+                                          f"skills/software-factory/SKILL.md from {sha}")
+        run_sync(self.repo, self.tmp)          # nothing to copy now
+        rows2 = [json.loads(l) for l in open(env["FACTORY_PROGRESS"], encoding="utf-8") if l.strip()]
+        self.assertEqual(rows2[1]["note"], f"unchanged from {sha}")
+        self.assertEqual(rows2[1]["kind"], "sync")
+
+
+class FakeProc:
+    pid = 4242
+
+
+class _StubSubprocess:
+    """Namespace whose Popen is captured while run() stays the real one. Patching the stdlib
+    subprocess.Popen attribute (as scan.subprocess.Popen = ...) would also break the scan's
+    own git worktree calls and the fixture's git commands."""
+
+    def __init__(self, real, calls):
+        self.real, self.calls = real, calls
+
+    def run(self, *a, **k):
+        return self.real.run(*a, **k)
+    # Constants the scan passes to Popen (stdout=..., stderr=..., stdin=...).
+    STDOUT = subprocess.STDOUT
+    DEVNULL = subprocess.DEVNULL
+
+    def Popen(self, *a, **k):
+        self.calls.append((a, k))
+        return FakeProc()
+
+
+class WorkerWorktreeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fsf-wt6-")
+        self.repo = make_repo(self.tmp)
+        self.orig = {"REPO_ROOT": scan.REPO_ROOT, "STATE": scan.STATE, "RUNS": scan.RUNS,
+                     "PROGRESS": scan.PROGRESS, "subprocess": scan.subprocess,
+                     "run": scan.run, "log_progress": scan.log_progress,
+                     "gate_comment": scan.gate_comment,
+                     "issue_events_actor_label": scan.issue_events_actor_label,
+                     "latest_owner_comment": scan.latest_owner_comment,
+                     "resolve_locations": scan.resolve_locations,
+                     "repo_list": scan.repo_list, "load_ledger": scan.load_ledger,
+                     "save_ledger": scan.save_ledger}
+        scan.REPO_ROOT = self.repo
+        scan.STATE = os.path.join(self.tmp, "state")
+        scan.RUNS = os.path.join(self.tmp, "runs")
+        scan.PROGRESS = os.path.join(self.tmp, "progress.jsonl")
+        self.logs, self.popen_calls = [], []
+        scan.subprocess = _StubSubprocess(subprocess, self.popen_calls)
+        scan.log_progress = lambda ev: self.logs.append(ev)
+        scan.gate_comment = lambda *a, **k: None
+        scan.issue_events_actor_label = lambda *a, **k: False
+        scan.latest_owner_comment = lambda *a, **k: ""
+        scan.run = lambda args, timeout=60: (True, [])
+
+    def tearDown(self):
+        for name, value in self.orig.items():
+            if name == "subprocess":
+                scan.subprocess = value
+            else:
+                setattr(scan, name, value)
+
+    def _spawn(self, led):
+        return scan.spawn_stage_worker(CFG, {"key": KEY, "repo": REPO, "number": 1,
+                                             "action": "orphan-coding->respawn",
+                                             "signal": None}, led)
+
+    def test_spawn_runs_in_per_item_worktree(self):
+        led = {}
+        ok, msg = self._spawn(led)
+        self.assertTrue(ok, msg)
+        self.assertEqual(msg, "spawned coding attempt 1 pid 4242")
+        wt = os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1")
+        self.assertEqual(self.popen_calls[0][1]["cwd"], wt)
+        self.assertEqual(led[KEY]["worktree"], wt)
+        self.assertTrue(os.path.isdir(os.path.join(wt, "scripts")))      # real checkout
+        self.assertTrue(os.path.isfile(os.path.join(wt, "scripts", "alpha.py")))
+        body = open(os.path.join(scan.STATE, "aethen22org-software-factory-1-coding-1.prompt"),
+                    encoding="utf-8").read()
+        self.assertIn(f"Work only inside {wt}", body)
+        self.assertNotIn(f"Work only inside {self.repo}", body)
+
+    def test_control_plane_checkout_stays_clean(self):
+        ok, _msg = self._spawn({})
+        self.assertTrue(ok)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(git(self.repo, "rev-parse", "--abbrev-ref", "HEAD"), "main")
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "runs")))
+
+    def test_worktree_reused_for_a_stale_orphan_lock(self):
+        wt = os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1")
+        os.makedirs(wt, exist_ok=True)
+        with open(os.path.join(wt, "keep-me.txt"), "w", encoding="utf-8") as fh:
+            fh.write("uncommitted worker edit\n")
+        ok, msg = self._spawn({})
+        self.assertTrue(ok, msg)
+        self.assertEqual(open(os.path.join(wt, "keep-me.txt"), encoding="utf-8").read(),
+                         "uncommitted worker edit\n")
+
+    def test_digest_bytes_stable_with_worktree_and_pid(self):
+        led = {KEY: {"pid": 4242, "phase": "coding-in-flight", "stage": "coding",
+                     "worktree": os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1"),
+                     "run_started_at": "2026-12-23T12:00:00+00:00"}}
+
+        def fake_run(args, timeout=60):
+            if any("/issues" in a for a in args):
+                return True, [{"number": 1, "pull_request": None,
+                               "labels": [{"name": "factory:working-coding"}],
+                               "user": {"login": "aethen22"}}]
+            return True, None
+        scan.run = fake_run
+        a, _w = scan.scan_issues(CFG, [REPO], led)
+        b, _w2 = scan.scan_issues(CFG, [REPO], led)
+        joined = "\n".join(a)
+        self.assertEqual("\n".join(sorted(a)), "\n".join(sorted(b)))
+        self.assertNotIn("wt-", joined)
+        self.assertNotIn("4242", joined)
+        self.assertNotIn(self.repo.replace("/", "-"), joined.replace(KEY, ""))
+
+    def test_removal_gated_on_run_finished(self):
+        wt = os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1")
+        ok, _msg = scan.ensure_worker_worktree(CFG, wt)
+        self.assertTrue(ok)
+        self.assertTrue(os.path.isdir(wt))
+        no_footer = os.path.join(self.tmp, "runs", "coding-1.out")
+        with open(no_footer, "w", encoding="utf-8") as fh:
+            fh.write("killed mid tool call\n")
+        kept = scan.remove_worker_worktree(CFG, KEY, {"worktree": wt, "run_out": no_footer})
+        self.assertTrue(kept[0])
+        self.assertIn("in flight", kept[1])
+        self.assertTrue(os.path.isdir(wt))                  # never deleted while in flight
+        footer = os.path.join(self.tmp, "runs", "coding-2.out")
+        with open(footer, "w", encoding="utf-8") as fh:
+            fh.write("done\n\nResume this session\nSession: x\n")
+        removed = scan.remove_worker_worktree(CFG, KEY, {"worktree": wt, "run_out": footer})
+        self.assertTrue(removed[0], removed[1])
+        self.assertFalse(os.path.isdir(wt))
+        aborted = scan.remove_worker_worktree(CFG, KEY, {"worktree": wt, "run_out": no_footer},
+                                             abort=True)
+        self.assertTrue(aborted[0], aborted[1])
+
+    def test_cleanup_failure_logs_and_never_aborts_the_scan(self):
+        wt = os.path.join(self.tmp, "not-a-worktree")
+        os.makedirs(wt, exist_ok=True)
+        footer = os.path.join(self.tmp, "finished.out")
+        with open(footer, "w", encoding="utf-8") as fh:
+            fh.write("done\n\nResume this session\n")
+        scan.REPO_ROOT = self.tmp          # not a git repo, so git worktree remove must fail
+        scan.resolve_locations = lambda: (CFG, [])
+        scan.repo_list = lambda cfg: ([REPO], [])
+        scan.load_ledger = lambda: {KEY: {"worktree": wt, "phase": "coding-in-flight",
+                                          "run_out": footer}}
+        saved = {}
+        scan.save_ledger = lambda value: saved.update(value)
+        scan.scan_issues = lambda cfg, repos, state: (
+            [f"{KEY} coding-in-flight collect-coding"],
+            [{"key": KEY, "repo": REPO, "number": 1, "phase": "coding-in-flight",
+              "action": "collect-coding", "approved": {}, "signal": None}])
+        scan.scan_projects = lambda cfg, state: ([], [])
+        scan.main()                                          # must not raise
+        fails = [l for l in self.logs if l.get("kind") == "worktree"]
+        self.assertEqual(len(fails), 1)
+        self.assertEqual(fails[0]["status"], "fail")
+        self.assertTrue(os.path.isdir(wt))                 # failure logged, scan kept going
+
+
+if __name__ == "__main__":
+    unittest.main()
