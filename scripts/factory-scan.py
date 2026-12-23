@@ -365,17 +365,29 @@ def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
         body = c.get("body") or ""
         if BOT_MARKER in body:
             continue                                   # written by the pipeline itself
-        first = ""
+        first_raw = ""
         for line in body.splitlines():
             if line.strip():
-                first = line.strip().lower()
+                first_raw = line.strip()
                 break
-        if not first:
+        if not first_raw:
             continue
+        first = first_raw.lower()
         if approve_comments.get("kickoff", "").lower() == first:
             signals.append(("kickoff", c.get("id")))
-        elif first.startswith(revise_prefix.lower() + ":"):
-            notes = body.split("\n", 1)[1].strip() if "\n" in body else first[len(revise_prefix) + 1:]
+        elif revise_prefix and first.startswith(revise_prefix.lower()) \
+                and ":" in first[len(revise_prefix):]:
+            # phrases are "factory: revise <stage>: <notes>" or "factory: revise: <notes>";
+            # notes are the rest of the command line plus any continuation lines.
+            rest = first_raw[len(revise_prefix):].strip()
+            if rest.startswith(":"):
+                rest = rest[1:].strip()
+            else:
+                head, sep, tail = rest.partition(":")
+                if head.strip().lower() in ("triage", "spec"):
+                    rest = tail.strip()
+            cont = body.split("\n", 1)[1].strip() if "\n" in body else ""
+            notes = " ".join(x for x in (rest, cont) if x)
             signals.append(("revise:" + notes, c.get("id")))
         else:
             for name, text in approve_comments.items():
@@ -716,6 +728,17 @@ def main():
                               "attempt": next_attempt(led.get(item["key"], {}), stage)})
             ok, msg = spawn_stage_worker(cfg, item, led)
             spawned.append({"key": item["key"], "ok": ok, "msg": msg})
+        elif item["action"].startswith("stale"):
+            stage = item["phase"].split("-")[0]
+            reason = ("lock label with no run_started_at and no live pid"
+                      if item["action"].startswith("stale-orphan-")
+                      else "run exceeded stale_working_minutes")
+            run(["gh", "issue", "edit", str(item["number"]), "--repo", item["repo"],
+                 "--remove-label", f"factory:working-{stage}", "--add-label", BLOCKED])
+            led[item["key"]] = {**led.get(item["key"], {}), "phase": "blocked", "lock": None}
+            log_progress({"kind": "stage", "item": item["key"], "stage": stage,
+                          "status": "blocked", "worker": "none", "error": reason})
+            capped.append(item["key"])
         elif item["action"].startswith("cap-"):
             stage = item["action"].split("-")[1]
             run(["gh", "issue", "edit", str(item["number"]), "--repo", item["repo"],
