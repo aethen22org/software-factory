@@ -38,18 +38,28 @@ class FakeProc:
 class LifecycleTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="factory-lifecycle-")
-        self.old_state, self.old_runs = scan.STATE, scan.RUNS
-        self.old_progress = scan.PROGRESS
-        self.logs, self.gh_calls = [], []
+        self.orig = {"STATE": scan.STATE, "RUNS": scan.RUNS, "PROGRESS": scan.PROGRESS,
+                     "run": scan.run, "gate_comment": scan.gate_comment,
+                     "issue_events_actor_label": scan.issue_events_actor_label,
+                     "add_label": scan.add_label, "log_progress": scan.log_progress,
+                     "Popen": scan.subprocess.Popen, "main": scan.main,
+                     "scan_issues": scan.scan_issues, "scan_projects": scan.scan_projects,
+                     "resolve_locations": scan.resolve_locations, "repo_list": scan.repo_list,
+                     "load_ledger": scan.load_ledger, "save_ledger": scan.save_ledger}
         scan.STATE = os.path.join(self.tmp, "state")
         scan.RUNS = os.path.join(self.tmp, "runs")
         scan.PROGRESS = os.path.join(self.tmp, "progress.jsonl")
         scan.subprocess.Popen = lambda *a, **k: FakeProc()
         scan.log_progress = lambda ev: self.logs.append(ev)
+        self.logs, self.gh_calls = [], []
         self.stub_gh([issue_item(1, ["factory:working-coding"])])
 
     def tearDown(self):
-        scan.STATE, scan.RUNS, scan.PROGRESS = self.old_state, self.old_runs, self.old_progress
+        for name, value in self.orig.items():
+            if name == "Popen":
+                scan.subprocess.Popen = value
+            else:
+                setattr(scan, name, value)
 
     def stub_gh(self, issues=None, comments=None, prs=None):
         def fake_run(args, timeout=60):
@@ -99,7 +109,9 @@ class LifecycleTest(unittest.TestCase):
         led = {KEY: self.entry(coding_attempt=5)}
         lines, work = scan.scan_issues(CFG, [REPO], led)
         self.assertEqual(lines, [f"{KEY} coding-in-flight cap-coding->factory:blocked"])
-        ok, msg = scan.spawn_stage_worker(CFG, work[0], led)
+        ok, msg = scan.spawn_stage_worker(CFG, {"key": KEY, "repo": REPO, "number": 1,
+                                                "action": "orphan-coding->respawn",
+                                                "signal": None}, led)
         self.assertFalse(ok)
         self.assertEqual(msg, "attempt cap reached (6)")
 
@@ -180,7 +192,7 @@ class LifecycleTest(unittest.TestCase):
 
     # 7. empty-collect logs a respawn with the per-stage attempt, then spawns it
     def test_empty_action_logs_respawn_and_spawns_next_attempt(self):
-        led = self.entry()
+        led = self.entry(coding_attempt=1)   # attempt 1 finished with a footer but delivered nothing
         scan.resolve_locations = lambda: (CFG, [])
         scan.repo_list = lambda cfg: ([REPO], [])
         scan.load_ledger = lambda: {KEY: led}
@@ -201,6 +213,7 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(saved[KEY]["coding_attempt"], 2)
 
     def test_factory_log_records_attempt_only_when_given(self):
+        scan.subprocess.Popen = self.orig["Popen"]   # real child: this test runs the CLI
         prog = os.path.join(self.tmp, "cli-progress.jsonl")
         env = dict(os.environ, FACTORY_PROGRESS=prog)
         base = [sys.executable, os.path.join(ROOT, "scripts", "factory-log.py"),
