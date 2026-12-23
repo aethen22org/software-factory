@@ -41,6 +41,35 @@ def _exit_child(code):
     return subprocess.Popen([sys.executable, "-c", f"import sys; sys.exit({code})"])
 
 
+# tasklist writes OEM code-page bytes, not UTF-8: on this Spanish host the
+# "no tasks match" INFO line is b"INFORMACI\xe0N..." (CP850), where byte 0xe0 is
+# invalid UTF-8. With text=True under PYTHONUTF8=1 (what cron sets) the reader
+# thread raises UnicodeDecodeError and stdout comes back None, so the packaged
+# failsafe test errored in cron while passing under an ANSI locale.
+TASKLIST_OEM_NO_MATCH = (
+    b"INFORMACI\xe0N: no hay tareas ejecut\xa0ndose que coincidan con los\r\n"
+    b"criterios especificados.\r\n"
+)
+
+
+def _tasklist_pids(raw, image="hermes.exe"):
+    """Parse raw tasklist bytes -> pids for `image`; locale-safe, never raises.
+
+    tasklist columns: IMAGE NAME, PID, SESSION NAME, SESSION #, MEM USAGE.
+    Only field 1 is the pid - the Session # column is a bare integer too.
+    """
+    text = (raw or b"").decode("cp850", errors="replace")
+    pids = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) > 1 and parts[0].lower() == image:
+            try:
+                pids.append(int(parts[1]))
+            except ValueError:
+                pass
+    return pids
+
+
 def _fake_working_spec_run(args, timeout=60):
     """gh stub: one issue carrying factory:working-spec, authored by the gate owner."""
     if len(args) > 2 and args[1] == "api" and any("/issues" in a for a in args):
@@ -97,22 +126,26 @@ class ProbeTest(unittest.TestCase):
     @unittest.skipUnless(_IS_WIN, "Win32: packaged hermes.exe was misread as dead")
     def test_packaged_worker_failsafe(self):
         p = subprocess.run(["tasklist", "/FI", "IMAGENAME eq hermes.exe", "/NH"],
-                           capture_output=True, text=True)
-        # tasklist columns: IMAGE NAME, PID, SESSION NAME, SESSION #, MEM USAGE.
-        # Only field 1 is the pid - the Session # column is a bare integer too.
-        pids = []
-        for line in p.stdout.splitlines():
-            parts = line.split()
-            if len(parts) > 1 and parts[0].lower() == "hermes.exe":
-                try:
-                    pids.append(int(parts[1]))
-                except ValueError:
-                    pass
+                           capture_output=True)          # bytes: tasklist is OEM-encoded
+        pids = _tasklist_pids(p.stdout)
         if not pids:
             self.skipTest("no packaged hermes.exe running")
         for pid in pids:
             state, reason = fs.probe_pid(pid)
             self.assertNotEqual(state, fs.PROBE_DEAD, f"pid {pid}: {reason}")
+
+    def test_tasklist_parse_survives_oem_codepage(self):
+        """Regression: localized tasklist output must not crash the failsafe parse."""
+        self.assertEqual(_tasklist_pids(TASKLIST_OEM_NO_MATCH), [])
+        self.assertEqual(_tasklist_pids(None), [])
+        table = (b"hermes.exe                   26640 Console                    6"
+                 b"     4.592 KB\r\n"
+                 b"hermes.exe                    512 Console                    6"
+                 b"     1.000 KB\r\n")
+        self.assertEqual(_tasklist_pids(table), [26640, 512])
+        # Session # is a bare integer too - never read as the pid.
+        other = b"python.exe                   3000 Console                    6"
+        self.assertEqual(_tasklist_pids(other), [])
 
     def test_malformed_pid_is_unknown(self):
         for bad in ("not-a-pid", 0, -1, None):
