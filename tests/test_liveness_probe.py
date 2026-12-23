@@ -1,0 +1,203 @@
+"""Tests for probe_pid() / reverify_before_spawn() in scripts/factory-scan.py (issue #5).
+
+Run from the repo root: python -m unittest discover -s tests
+Win32-specific cases skip on POSIX (cases 3 and 4).
+"""
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+
+_IS_WIN = sys.platform.startswith("win")
+
+
+def _load_scan():
+    """Load scripts/factory-scan.py by path (scripts/ has no package __init__)."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(root, "scripts", "factory-scan.py")
+    spec = importlib.util.spec_from_file_location("factory_scan", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+fs = _load_scan()
+
+CFG = {"gate_owner": "aethen22", "approve_comments": {}, "approve_labels": {},
+       "revise_prefix": "factory: revise spec", "stale_working_minutes": 40}
+KEY = "aethen22org/software-factory#5"
+
+
+def _sleep_child():
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+
+
+def _exit_child(code):
+    return subprocess.Popen([sys.executable, "-c", f"import sys; sys.exit({code})"])
+
+
+class ProbeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fsf-probe-")
+        self.progress = os.path.join(self.tmp, "progress.jsonl")
+        fs.PROGRESS = self.progress          # log_progress needs a writable path
+        fs._LIVENESS_CHANGED.clear()
+
+    def tearDown(self):
+        fs.PROGRESS = None
+
+    def _dup_lines(self):
+        if not os.path.isfile(self.progress):
+            return []
+        return [json.loads(l) for l in open(self.progress, encoding="utf-8")
+                if l.strip() and json.loads(l).get("kind") == "duplicate"]
+
+    def test_live_child_survives_the_probe(self):
+        """Regression: os.kill(pid, 0) on Windows terminated children we own."""
+        proc = _sleep_child()
+        try:
+            state, reason = fs.probe_pid(proc.pid)
+            self.assertIn(state, (fs.PROBE_ALIVE, fs.PROBE_UNKNOWN))
+            self.assertNotEqual(state, fs.PROBE_DEAD)
+            self.assertIsNone(proc.poll())            # still running: probe killed nothing
+            self.assertTrue(reason)
+        finally:
+            proc.terminate()
+            proc.wait()
+
+    def test_exited_pid_is_dead(self):
+        proc = _exit_child(0)
+        proc.wait()
+        state, _reason = fs.probe_pid(proc.pid)
+        self.assertEqual(state, fs.PROBE_DEAD)
+
+    @unittest.skipUnless(_IS_WIN, "Win32: GetExitCodeProcess ambiguity (STILL_ACTIVE == 1)")
+    def test_exit_code_1_is_dead_not_alive(self):
+        proc = _exit_child(1)
+        proc.wait()
+        state, reason = fs.probe_pid(proc.pid)
+        self.assertEqual(state, fs.PROBE_DEAD)        # verdict from the wait/fall-back state
+        self.assertIn("exited code 1", reason)        # exit code is diagnostics only
+
+    @unittest.skipUnless(_IS_WIN, "Win32: packaged hermes.exe was misread as dead")
+    def test_packaged_worker_failsafe(self):
+        p = subprocess.run(["tasklist", "/FI", "IMAGENAME eq hermes.exe", "/NH"],
+                           capture_output=True, text=True)
+        pids = [int(tok) for line in p.stdout.splitlines()
+                for tok in line.split() if tok.isdigit()]
+        if not pids:
+            self.skipTest("no packaged hermes.exe running")
+        for pid in pids:
+            state, reason = fs.probe_pid(pid)
+            self.assertNotEqual(state, fs.PROBE_DEAD, f"pid {pid}: {reason}")
+
+    def test_malformed_pid_is_unknown(self):
+        for bad in ("not-a-pid", 0, -1, None):
+            state, reason = fs.probe_pid(bad)
+            self.assertEqual(state, fs.PROBE_UNKNOWN)
+            self.assertTrue(reason)
+
+    def test_scan_live_pid_is_not_orphan(self):
+        proc = _sleep_child()
+        try:
+            led = {KEY: {"pid": proc.pid, "phase": "spec-in-flight",
+                         "run_started_at": datetime.now(timezone.utc).isoformat()}}
+            def fake_run(args, timeout=60):
+                if len(args) > 2 and args[1] == "api" and any("/issues" in a for a in args):
+                    return True, [{"number": 5, "pull_request": None,
+                                   "labels": [{"name": "factory:working-spec"}],
+                                   "user": {"login": "aethen22"}}]
+                return True, None
+            old_run = fs.run
+            fs.run = fake_run
+            try:
+                lines, work = fs.scan_issues(CFG, ["aethen22org/software-factory"], led)
+            finally:
+                fs.run = old_run
+            self.assertEqual(lines, [f"{KEY} spec-in-flight none"])   # digest shape unchanged
+            self.assertEqual(work, [])
+            self.assertNotIn("orphan-spec->respawn", "\n".join(lines))
+        finally:
+            proc.terminate()
+            proc.wait()
+
+    def test_scan_unknown_never_respawns(self):
+        spawned = []
+        old_run, old_probe, old_spawn = fs.run, fs.probe_pid, fs.spawn_stage_worker
+        def fake_run(args, timeout=60):
+            if len(args) > 2 and args[1] == "api" and any("/issues" in a for a in args):
+                return True, [{"number": 5, "pull_request": None,
+                               "labels": [{"name": "factory:working-spec"}],
+                               "user": {"login": "aethen22"}}]
+            return True, None
+        fs.run = fake_run
+        fs.probe_pid = lambda pid: (fs.PROBE_UNKNOWN, "forced")
+        fs.spawn_stage_worker = lambda cfg, item, led: spawned.append(item["action"]) or (True, "x")
+        try:
+            started = datetime.now(timezone.utc).isoformat()
+            lines, _work = fs.scan_issues(CFG, ["aethen22org/software-factory"],
+                                          {KEY: {"pid": 999999, "run_started_at": started}})
+            self.assertEqual(lines, [f"{KEY} spec-in-flight none"])   # UNKNOWN == alive
+            old = (datetime.now(timezone.utc) - timedelta(minutes=41)).isoformat()
+            lines2, _work2 = fs.scan_issues(CFG, ["aethen22org/software-factory"],
+                                            {KEY: {"pid": 999999, "run_started_at": old}})
+            self.assertIn(f"stale-spec->{fs.BLOCKED}", lines2[0])    # age backstop only
+            self.assertNotIn("respawn", "\n".join(lines + lines2))
+            self.assertEqual(spawned, [])                             # never respawns
+        finally:
+            fs.run, fs.probe_pid, fs.spawn_stage_worker = old_run, old_probe, old_spawn
+
+    def test_pre_spawn_reverify_suppresses(self):
+        proc = _sleep_child()
+        try:
+            led = {KEY: {"pid": proc.pid, "run_attempt": 2, "phase": "coding-in-flight"}}
+            ok, msg = fs.reverify_before_spawn(CFG, KEY, led, "coding")
+            self.assertFalse(ok)
+            self.assertIn(str(proc.pid), msg)
+            self.assertEqual(led[KEY]["run_attempt"], 2)              # cap untouched
+        finally:
+            proc.terminate()
+            proc.wait()
+
+    def test_duplicate_pid_recorded(self):
+        a, b = _sleep_child(), _sleep_child()
+        try:
+            led = {KEY: {"pid": b.pid, "run_attempt": 3, "phase": "coding-in-flight",
+                         "attempt_pids": {"coding-2": a.pid, "coding-3": b.pid}}}
+            ok, msg = fs.reverify_before_spawn(CFG, KEY, led, "coding")
+            self.assertFalse(ok)
+            self.assertEqual(led[KEY]["duplicate_pid"], a.pid)        # older pid kept in ledger
+            self.assertEqual(led[KEY]["duplicate_stage"], "coding")
+            dup = self._dup_lines()
+            self.assertEqual(len(dup), 1)                             # exactly one duplicate line
+            self.assertEqual(dup[0]["pid"], b.pid)
+        finally:
+            for p in (a, b):
+                p.terminate()
+                p.wait()
+
+    def test_run_finished_still_reads_mixed_separators(self):
+        out = os.path.join(self.tmp, "run.out")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("work\n\nResume this session\n")
+        entry = {"run_out": out.replace("/", "\\")}
+        self.assertTrue(fs.run_finished(entry))
+
+    def test_no_kill_probe_outside_probe_pid(self):
+        """os.kill(pid, 0) must live only inside probe_pid's POSIX branch."""
+        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "scripts", "factory-scan.py"), encoding="utf-8").read()
+        idx = src.find("def probe_pid")
+        before = src[:idx].count("os.kill(")
+        after = src[idx:].count("os.kill(")
+        self.assertEqual(before, 0)
+        self.assertLessEqual(after, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

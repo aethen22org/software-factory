@@ -17,6 +17,7 @@ Locations resolve at runtime (env var -> config.yaml `paths:` -> this script's o
 directory). Source carries no machine path: config.yaml is the only file to edit on a new
 host, and resolved paths appear only in failure messages, never in the digest.
 """
+import errno
 import hashlib
 import json
 import os
@@ -144,6 +145,17 @@ ESCALATED = "factory:escalated"
 BOT_MARKER = "<!-- factory-bot -->"     # comments the pipeline posts must carry this
 
 ALL_FACTORY_PREFIX = "factory:"
+
+PROBE_ALIVE, PROBE_DEAD, PROBE_UNKNOWN = "alive", "dead", "unknown"
+STILL_ACTIVE = 259    # winnt.h: GetExitCodeProcess returns this for a RUNNING process
+                      # (spec text said 1; 1 is a legitimate exit code, so the wait
+                      #  handle decides the verdict and 259 is only the fallback sentinel)
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_SYNCHRONIZE = 0x0010
+WAIT_OBJECT_0, WAIT_TIMEOUT, WAIT_FAILED = 0, 258, 0xFFFFFFFF
+ERROR_INVALID_PARAMETER, ERROR_ACCESS_DENIED = 87, 5
+
+_LIVENESS_CHANGED = []   # keys whose pid_state changed this tick (stderr + ledger only)
 
 
 def _projects_token():
@@ -386,6 +398,128 @@ def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
     return signals[-1]                                # newest wins
 
 
+def probe_pid(pid):
+    """Platform-safe liveness check -> (state, reason). Sends no signal, kills nothing.
+
+    Hard rule: a probe FAILURE is never PROBE_DEAD. Only an explicit not-found
+    (win32 error 87, POSIX ESRCH) or an explicit terminated state counts as dead;
+    everything else is PROBE_UNKNOWN, which the scan treats as alive and bounds with
+    the stale_working_minutes age backstop. On Windows the verdict comes from
+    WaitForSingleObject on a PROCESS_SYNCHRONIZE handle, NOT from GetExitCodeProcess:
+    STILL_ACTIVE (1) is the value for a running process and also a legitimate exit
+    code 1, so the exit code is read after WAIT_OBJECT_0 for diagnostics only.
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return PROBE_UNKNOWN, "malformed pid"
+    if pid <= 0:
+        return PROBE_UNKNOWN, "non-positive pid"
+
+    if sys.platform.startswith("win"):
+        import ctypes                                    # stdlib; POSIX runs never touch kernel32
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
+            k32.WaitForSingleObject.restype = ctypes.c_ulong
+            k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            k32.GetExitCodeProcess.restype = ctypes.c_bool
+            k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            handle = k32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, False, pid)
+        except Exception as e:                           # noqa: BLE001
+            return PROBE_UNKNOWN, f"{type(e).__name__}"
+        if not handle:
+            err = ctypes.get_last_error()
+            if err == ERROR_INVALID_PARAMETER:
+                return PROBE_DEAD, "no such process"
+            return PROBE_UNKNOWN, f"OpenProcess failed: winerr {err}"
+        try:
+            wait = k32.WaitForSingleObject(handle, 0)
+            if wait == WAIT_TIMEOUT:
+                return PROBE_ALIVE, "wait timeout"
+            if wait == WAIT_OBJECT_0:
+                code = ctypes.c_ulong()
+                if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return PROBE_DEAD, f"exited code {code.value}"
+                return PROBE_UNKNOWN, "exit code unreadable"
+            # WAIT_FAILED (observed ERROR_ACCESS_DENIED 5: the handle may not carry
+            # SYNCHRONIZE). Fall back to the exit code rather than declaring death.
+            code = ctypes.c_ulong()
+            if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                if code.value == STILL_ACTIVE:
+                    return PROBE_ALIVE, f"wait failed winerr {ctypes.get_last_error()}, still-active"
+                return PROBE_DEAD, f"exited code {code.value} (wait failed)"
+            return PROBE_UNKNOWN, "WaitForSingleObject failed"
+        except Exception as e:                           # noqa: BLE001
+            return PROBE_UNKNOWN, f"{type(e).__name__}"
+        finally:
+            try:
+                k32.CloseHandle(handle)
+            except Exception:                            # noqa: BLE001
+                pass
+
+    try:
+        os.kill(pid, 0)                                  # POSIX-only, and errno 0 never signals
+    except OSError as e:
+        if e.errno == errno.ESRCH:
+            return PROBE_DEAD, "no such process"
+        if e.errno == errno.EPERM:
+            return PROBE_UNKNOWN, "operation not permitted"
+        return PROBE_UNKNOWN, f"{type(e).__name__}"
+    except Exception as e:                               # noqa: BLE001
+        return PROBE_UNKNOWN, f"{type(e).__name__}"
+    return PROBE_ALIVE, "signal 0 ok"
+
+
+def _candidate_pids(entry, stage):
+    """Every pid recorded for this key/stage: the current pid plus per-attempt pids."""
+    cands = []
+    pid = entry.get("pid")
+    att = int(entry.get("run_attempt", 1))
+    if pid is not None:
+        cands.append((att, pid))
+    for k, v in (entry.get("attempt_pids") or {}).items():
+        if k.startswith(f"{stage}-") and v is not None:
+            try:
+                cands.append((int(k.split("-")[1]), v))
+            except (IndexError, ValueError):
+                cands.append((0, v))
+    cands.sort(key=lambda t: t[0])
+    return [p for _n, p in cands]
+
+
+def reverify_before_spawn(cfg, key, led, stage=None):
+    """Re-check liveness before spawning: a live worker holding factory:working-* is
+    never double-spawned. Returns (ok, msg). ok=False means suppress, and nothing
+    here kills a process or touches labels or run_attempt."""
+    entry = led.get(key, {})
+    if stage is None:
+        phase = entry.get("phase") or ""
+        stage = phase.split("-")[0] if phase.endswith("-in-flight") else ""
+    cands = _candidate_pids(entry, stage)
+    if not cands:
+        return True, "no recorded worker"
+    probed = [(p, probe_pid(p)) for p in cands]
+    not_dead = [(p, st) for p, (st, _r) in probed if st != PROBE_DEAD]
+    if not not_dead:
+        return True, "all recorded workers dead"
+    alive = [p for p, st in not_dead if st == PROBE_ALIVE]
+    if len(alive) >= 2:
+        newest, older = alive[-1], alive[0]
+        entry["duplicate_pid"] = older
+        entry["duplicate_stage"] = stage
+        led[key] = entry
+        log_progress({"kind": "duplicate", "item": key, "stage": stage,
+                      "pid": newest, "duplicate_pid": older})
+        print(f"DUPLICATE {key} {stage} newest {newest} older live pid {older} "
+              f"(not killed; escalated to the gate owner)", file=sys.stderr)
+        return False, f"duplicate live worker pid {older}; spawn suppressed"
+    p, st = not_dead[0]
+    return False, f"worker pid {p} live/unknown; spawn suppressed"
+
+
 def scan_issues(cfg, repos, led):
     lines, work = [], []
     gate_owner = cfg.get("gate_owner", "aethen22")
@@ -445,12 +579,14 @@ def scan_issues(cfg, repos, led):
             if phase.endswith("-in-flight"):
                 stage = phase.split("-")[0]
                 pid = entry.get("pid")
-                dead = False
-                if pid:
-                    try:
-                        os.kill(int(pid), 0)
-                    except (OSError, ValueError):
-                        dead = True
+                state, reason = (PROBE_ALIVE, "no pid recorded") if not pid else probe_pid(pid)
+                dead = (state == PROBE_DEAD)      # UNKNOWN is treated as alive, never dead
+                if state != entry.get("pid_state"):
+                    entry["pid_state"] = state
+                    _LIVENESS_CHANGED.append(key)
+                    log_progress({"kind": "liveness", "item": key, "stage": stage,
+                                  "pid": pid, "state": state, "reason": reason})
+                    print(f"LIVENESS {key} {stage} pid {pid} {state}: {reason}", file=sys.stderr)
                 started = entry.get("run_started_at")
                 if dead:
                     if run_finished(entry):
@@ -467,6 +603,7 @@ def scan_issues(cfg, repos, led):
                     limit = int(cfg.get("stale_working_minutes", 40))
                     if age > limit:
                         action = f"stale-{stage}->{BLOCKED}"
+                led[key] = entry          # pid_state cached; never affects the digest
             lines.append(f"{key} {phase} {action}")
             if action != "none":
                 work.append({"key": key, "repo": repo, "number": num, "phase": phase,
@@ -606,6 +743,9 @@ def spawn_stage_worker(cfg, item, led):
         f"in unattended runs - use terminal and file tools.{notes}")
     with open(prompt_path, "w", encoding="utf-8") as fh:
         fh.write(body)
+    ok, msg = reverify_before_spawn(cfg, key, led, stage)   # scan->spawn is not atomic
+    if not ok:
+        return False, msg
     try:
         proc = subprocess.Popen(
             ["hermes", "chat", "--query-file", prompt_path.replace("\\", "/"),
@@ -614,8 +754,11 @@ def spawn_stage_worker(cfg, item, led):
             stdin=subprocess.DEVNULL, start_new_session=True, cwd=REPO_ROOT)
     except Exception as e:                                  # noqa: BLE001
         return False, f"{type(e).__name__}: {e}"
+    attempt_pids = dict(entry.get("attempt_pids") or {})
+    attempt_pids[f"{stage}-{attempt}"] = proc.pid
     entry.update({"phase": f"{stage}-in-flight", "lock": f"factory:working-{stage}",
                   "run_attempt": attempt, "pid": proc.pid, "run_out": out_path,
+                  "attempt_pids": attempt_pids,
                   "run_started_at": datetime.now(timezone.utc).isoformat()})
     led[key] = entry
     log_progress({"kind": "spawn", "item": key, "stage": stage, "status": "ok",
@@ -638,6 +781,11 @@ def main():
     capped = []
     for item in work:
         if item["action"].startswith("orphan-"):
+            stage = item["action"].split("-")[1]
+            rok, rmsg = reverify_before_spawn(cfg, item["key"], led, stage)
+            if not rok:
+                spawned.append({"key": item["key"], "ok": False, "msg": rmsg})
+                continue
             ok, msg = spawn_stage_worker(cfg, item, led)
             spawned.append({"key": item["key"], "ok": ok, "msg": msg})
         elif item["action"].startswith("cap-"):
@@ -649,7 +797,7 @@ def main():
                           "status": "blocked", "worker": "none",
                           "error": "attempt cap reached, needs you"})
             capped.append(item["key"])
-    if spawned or capped:
+    if spawned or capped or _LIVENESS_CHANGED:
         save_ledger(led)
     pending["spawned"] = spawned
     pending["capped"] = capped
