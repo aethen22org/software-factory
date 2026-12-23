@@ -41,6 +41,15 @@ def _exit_child(code):
     return subprocess.Popen([sys.executable, "-c", f"import sys; sys.exit({code})"])
 
 
+def _fake_working_spec_run(args, timeout=60):
+    """gh stub: one issue carrying factory:working-spec, authored by the gate owner."""
+    if len(args) > 2 and args[1] == "api" and any("/issues" in a for a in args):
+        return True, [{"number": 5, "pull_request": None,
+                       "labels": [{"name": "factory:working-spec"}],
+                       "user": {"login": "aethen22"}}]
+    return True, None
+
+
 class ProbeTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="fsf-probe-")
@@ -54,8 +63,9 @@ class ProbeTest(unittest.TestCase):
     def _dup_lines(self):
         if not os.path.isfile(self.progress):
             return []
-        return [json.loads(l) for l in open(self.progress, encoding="utf-8")
-                if l.strip() and json.loads(l).get("kind") == "duplicate"]
+        with open(self.progress, encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        return [r for r in rows if r.get("kind") == "duplicate"]
 
     def test_live_child_survives_the_probe(self):
         """Regression: os.kill(pid, 0) on Windows terminated children we own."""
@@ -88,8 +98,16 @@ class ProbeTest(unittest.TestCase):
     def test_packaged_worker_failsafe(self):
         p = subprocess.run(["tasklist", "/FI", "IMAGENAME eq hermes.exe", "/NH"],
                            capture_output=True, text=True)
-        pids = [int(tok) for line in p.stdout.splitlines()
-                for tok in line.split() if tok.isdigit()]
+        # tasklist columns: IMAGE NAME, PID, SESSION NAME, SESSION #, MEM USAGE.
+        # Only field 1 is the pid - the Session # column is a bare integer too.
+        pids = []
+        for line in p.stdout.splitlines():
+            parts = line.split()
+            if len(parts) > 1 and parts[0].lower() == "hermes.exe":
+                try:
+                    pids.append(int(parts[1]))
+                except ValueError:
+                    pass
         if not pids:
             self.skipTest("no packaged hermes.exe running")
         for pid in pids:
@@ -181,6 +199,57 @@ class ProbeTest(unittest.TestCase):
                 p.terminate()
                 p.wait()
 
+    @unittest.skipUnless(_IS_WIN, "Win32: exit code 259 is STILL_ACTIVE and a real exit code")
+    def test_exit_code_259_is_never_alive(self):
+        """A worker that legitimately exits 259 must not read as alive forever."""
+        proc = _exit_child(259)
+        proc.wait()
+        state, reason = fs.probe_pid(proc.pid)
+        self.assertNotEqual(state, fs.PROBE_ALIVE)      # dead or unknown, never alive
+        self.assertTrue(reason)
+
+    def test_scan_unknown_with_finished_run_collects(self):
+        """No wait-state verdict (this host): the session footer decides collect."""
+        out = os.path.join(self.tmp, "spec-1.out")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("stage done\n\nResume this session\n")
+        old_run, old_probe = fs.run, fs.probe_pid
+        fs.run = _fake_working_spec_run
+        fs.probe_pid = lambda pid: (fs.PROBE_UNKNOWN, "no synchronizable handle")
+        try:
+            led = {KEY: {"pid": 999999, "run_started_at": datetime.now(timezone.utc).isoformat(),
+                         "run_out": out}}
+            lines, work = fs.scan_issues(CFG, ["aethen22org/software-factory"], led)
+            self.assertEqual(lines, [f"{KEY} spec-in-flight collect-spec"])
+            self.assertEqual([w["action"] for w in work], ["collect-spec"])
+            self.assertNotIn("respawn", lines[0])
+        finally:
+            fs.run, fs.probe_pid = old_run, old_probe
+
+    def test_scan_inflight_duplicate_candidates(self):
+        """Duplicate live pids from earlier attempts are visible while in flight."""
+        a, b = _sleep_child(), _sleep_child()
+        try:
+            led = {KEY: {"pid": b.pid, "run_attempt": 3,
+                         "run_started_at": datetime.now(timezone.utc).isoformat(),
+                         "attempt_pids": {"spec-2": a.pid, "spec-3": b.pid}}}
+            old_run = fs.run
+            fs.run = _fake_working_spec_run
+            try:
+                lines, _work = fs.scan_issues(CFG, ["aethen22org/software-factory"], led)
+            finally:
+                fs.run = old_run
+            self.assertEqual(led[KEY]["duplicate_pid"], a.pid)     # older pid recorded
+            self.assertEqual(led[KEY]["duplicate_stage"], "spec")
+            dup = self._dup_lines()
+            self.assertEqual(len(dup), 1)                          # one duplicate line
+            self.assertEqual(dup[0]["pid"], b.pid)
+            self.assertEqual(lines, [f"{KEY} spec-in-flight none"])   # digest shape unchanged
+        finally:
+            for p in (a, b):
+                p.terminate()
+                p.wait()
+
     def test_run_finished_still_reads_mixed_separators(self):
         out = os.path.join(self.tmp, "run.out")
         with open(out, "w", encoding="utf-8") as fh:
@@ -190,8 +259,10 @@ class ProbeTest(unittest.TestCase):
 
     def test_no_kill_probe_outside_probe_pid(self):
         """os.kill(pid, 0) must live only inside probe_pid's POSIX branch."""
-        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                "scripts", "factory-scan.py"), encoding="utf-8").read()
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "scripts", "factory-scan.py")
+        with open(path, encoding="utf-8") as fh:
+            src = fh.read()
         idx = src.find("def probe_pid")
         before = src[:idx].count("os.kill(")
         after = src[idx:].count("os.kill(")

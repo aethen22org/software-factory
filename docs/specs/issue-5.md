@@ -22,7 +22,7 @@ Module constants, next to the label constants (lines 139-146):
 
 ```
 PROBE_ALIVE, PROBE_DEAD, PROBE_UNKNOWN = "alive", "dead", "unknown"
-STILL_ACTIVE                     = 1      # GetExitCodeProcess sentinel, also a real exit code
+STILL_ACTIVE_RUNNING     = 259     # winnt.h STILL_ACTIVE: running-process value AND a real exit code
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_SYNCHRONIZE              = 0x0010
 WAIT_OBJECT_0, WAIT_TIMEOUT, WAIT_FAILED = 0, 258, 0xFFFFFFFF
@@ -38,7 +38,7 @@ ERROR_INVALID_PARAMETER, ERROR_ACCESS_DENIED = 87, 5
   2. `WaitForSingleObject(handle, 0)` — this is the decision, not the exit code (see §3).
      `WAIT_TIMEOUT` -> `(PROBE_ALIVE, "wait timeout")`.
      `WAIT_OBJECT_0` -> terminated: `GetExitCodeProcess(handle, byref(code))` for diagnostics, `(PROBE_DEAD, f"exited code {code}")`; if `GetExitCodeProcess` itself fails -> `(PROBE_UNKNOWN, "exit code unreadable")`.
-     `WAIT_FAILED` -> `(PROBE_UNKNOWN, "WaitForSingleObject failed")`.
+     `WAIT_FAILED` -> retry `OpenProcess(PROCESS_SYNCHRONIZE)` once; if that wait also fails (observed on this host: winerr 5 ERROR_ACCESS_DENIED for both masks), there is no wait-state. Then `GetExitCodeProcess` is the only evidence: exit code **259** -> `(PROBE_UNKNOWN, ...ambiguous...)`, never `PROBE_ALIVE`; any other code -> `(PROBE_DEAD, f"exited code {code}")`; if that call fails -> `(PROBE_UNKNOWN, "WaitForSingleObject failed: winerr N")`.
   3. `CloseHandle(handle)` in a `finally` for every path.
 - POSIX: `os.kill(pid, 0)` success -> `(PROBE_ALIVE, "signal 0 ok")`; `OSError` with `errno == ESRCH` -> `(PROBE_DEAD, "no such process")`; `errno == EPERM` -> `(PROBE_UNKNOWN, "operation not permitted")`; any other `OSError` -> `(PROBE_UNKNOWN, f"{type(e).__name__}")`.
 
@@ -56,6 +56,8 @@ Hard rule: a probe failure is never `PROBE_DEAD`. Only an explicit not-found (`E
 
 - Lines 449-453 become `state, reason = probe_pid(pid)` and `dead = (state == PROBE_DEAD)`.
 - `PROBE_ALIVE` and `PROBE_UNKNOWN` fall through to the existing else-branch, lines 462-469: no `run_started_at` -> `stale-orphan-<stage>`; age > `stale_working_minutes` (40, `config.yaml:64`) -> `stale-<stage>->factory:blocked`. So UNKNOWN is bounded by the age backstop and can never respawn.
+- UNKNOWN + a run output carrying the session footer -> `collect-<stage>`: on a host where no wait-state is obtainable, `run_finished()` is the evidence the worker completed, so the run is collected instead of blocking at 40 minutes. ALIVE never collects (a live worker holding the lock is left alone).
+- The in-flight branch probes `_candidate_pids(entry, stage)` — the current pid plus every recorded per-attempt pid for that stage — so a duplicate live worker from an earlier attempt is visible while in flight, not only on the respawn path. `dead` requires every candidate to be dead.
 - Digest stays byte-stable: line 470 keeps `{key} {phase} {action}` verbatim. Probe detail goes to `stderr` only (same convention as `PATH-INFO` at line 514), and to the ledger as `pid_state` — written only when the value changes, so the ledger never churns the digest.
 - Liveness log, once per change: `log_progress({"kind": "liveness", "item": key, "stage": stage, "pid": pid, "state": state, "reason": reason})` when `state != entry.get("pid_state")`.
 
@@ -65,7 +67,7 @@ New `reverify_before_spawn(cfg, key, led) -> (ok, msg)`, called at `main()` line
 
 - Candidates: `entry.get("pid")` plus every value in `entry.get("attempt_pids", {})` for that stage.
 - If any candidate probes `PROBE_ALIVE` or `PROBE_UNKNOWN` -> return `(False, f"worker pid {p} live/unknown; spawn suppressed")`. `run_attempt` is not incremented, labels are untouched, nothing is spawned.
-- If two or more candidates for one key probe `PROBE_ALIVE`: keep the newest (`attempt_pids[f"{stage}-{attempt}"]`), set `entry["duplicate_pid"] = older_live_pid` and `entry["duplicate_stage"] = stage`, log `{"kind": "duplicate", "item": key, "stage": stage, "pid": newest, "duplicate_pid": older}`, and suppress the spawn. The scan must never kill the duplicate — killing from the scan is exactly how the current probe destroys live children. Repeated duplicates are escalated to `factory:escalated` for a gate-owner decision, not resolved here.
+- If two or more candidates for one key survive the probe (`PROBE_ALIVE` or `PROBE_UNKNOWN`; dead candidates are excluded, so this cannot invent a duplicate): keep the newest (`attempt_pids[f"{stage}-{attempt}"]`), set `entry["duplicate_pid"] = older_survivor` and `entry["duplicate_stage"] = stage`, log `{"kind": "duplicate", "item": key, "stage": stage, "pid": newest, "duplicate_pid": older, "count": n}`, and suppress the spawn. The scan must never kill the duplicate — killing from the scan is exactly how the current probe destroys live children. The first occurrence is logged to `progress.jsonl` for the daily review; a repeat applies `factory:escalated` (labels only, never approve tags) for a gate-owner decision, not resolved here.
 - `spawn_stage_worker()` records `entry["attempt_pids"][f"{stage}-{attempt}"] = proc.pid` alongside the existing update at lines 617-619 (additive keys only). Suppressed spawns still appear in `pending["spawned"]` with `ok=False` and the suppression message, so the orchestrator reads "suppressed", not "spawned".
 
 ## 6. Tests — new `tests/test_liveness_probe.py`
@@ -104,7 +106,7 @@ The repo has no tests directory and no manifest in merged main, so this adds an 
 
 1. No `os.kill(pid, 0)` remains anywhere in `scripts/factory-scan.py`.
 2. `probe_pid()` returns `alive`/`dead`/`unknown` with the exact error mapping in §2; `unknown` never produces `orphan-*->respawn`.
-3. The Windows verdict comes from `WaitForSingleObject`, not `GetExitCodeProcess`; a child that exits 1 is reported dead.
+3. The Windows verdict comes from `WaitForSingleObject` whenever a synchronizable handle can be obtained; on a host where it cannot (winerr 5 for both masks), exit code 259 is `unknown` and never `alive`. A child that exits 1 is reported dead.
 4. `reverify_before_spawn()` runs at `main()` and again before the `Popen`; a live worker holding `factory:working-*` is never double-spawned.
 5. `attempt_pids` is recorded on spawn; a second live pid for one key sets `duplicate_pid` and logs `kind=duplicate`; the scan never kills a process.
 6. `tests/test_liveness_probe.py` passes on Windows (all 10 cases) and on POSIX (cases 1, 2, 5, 6, 7, 8, 9, 10; 3 and 4 skipped).
