@@ -21,6 +21,7 @@ import errno
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -802,19 +803,18 @@ MAX_STAGE_ATTEMPTS = 5
 
 
 def default_ref(cfg, repo_root):
-    """Worktree start point: config default_branch, else origin/HEAD, else 'main'. Never raises."""
-    name = (cfg or {}).get("default_branch")
-    if name:
-        return str(name)
+    """Worktree start point: origin/HEAD, else config default_branch, else 'main'. Never
+    raises. Same precedence as sync-runtime.resolve_default_branch, so the scan's worker
+    worktrees and the sync can never disagree about which branch is canonical (review F4)."""
     try:
         p = subprocess.run(["git", "-C", repo_root, "symbolic-ref", "refs/remotes/origin/HEAD"],
                            capture_output=True, text=True, timeout=30)
+        if p.returncode == 0 and (p.stdout or "").strip().startswith("refs/remotes/"):
+            return (p.stdout or "").strip()[len("refs/remotes/"):]
     except Exception as e:                               # noqa: BLE001
-        return "main"
-    ref = (p.stdout or "").strip()
-    if p.returncode == 0 and ref.startswith("refs/remotes/"):
-        return ref[len("refs/remotes/"):]
-    return "main"
+        pass
+    name = (cfg or {}).get("default_branch")
+    return str(name) if name else "main"
 
 
 def worker_worktree(key):
@@ -823,16 +823,42 @@ def worker_worktree(key):
     return os.path.join(RUNS, f"wt-{safe}") if RUNS else ""
 
 
+def _registered_worktree(repo_root, wt_path):
+    """Is wt_path a git worktree of repo_root? git worktree list --porcelain is the only
+    trustworthy answer: os.path.isdir passes for a half-created directory whose git metadata
+    was pruned, and spawning into that would silently run outside the isolation #6 adds."""
+    try:
+        p = subprocess.run(["git", "-C", repo_root, "worktree", "list", "--porcelain"],
+                           capture_output=True, text=True, timeout=60)
+    except Exception as e:                               # noqa: BLE001
+        return False
+    if p.returncode != 0:
+        return False
+    want = os.path.normcase(os.path.normpath(wt_path))
+    for line in (p.stdout or "").splitlines():
+        if line.startswith("worktree "):
+            if os.path.normcase(os.path.normpath(line[len("worktree "):])) == want:
+                return True
+    return False
+
+
 def ensure_worker_worktree(cfg, wt_path):
-    """Create the worker's worktree before Popen. Reuses an existing one: a stale or orphan
-    lock keeps it, because deleting would throw away the worker's uncommitted edits.
-    Returns (ok, msg); never raises, and a failure falls back to REPO_ROOT for cwd."""
+    """Create the worker's worktree before Popen. Reuse only a directory git registers as a
+    worktree: a stale/orphan lock keeps it, because deleting would throw away the worker's
+    uncommitted edits. A directory git does not register holds no resumable work, so it is
+    replaced rather than reused. Returns (ok, msg); never raises. ok == False means DO NOT
+    spawn - falling back to the control-plane checkout is exactly the defect #6 fixes."""
     if not wt_path:
         return False, "no RUNS location resolved"
-    if os.path.isdir(wt_path):
-        return True, "reused existing worktree"
     if not REPO_ROOT:
         return False, "no repo root resolved"
+    if os.path.isdir(wt_path):
+        if _registered_worktree(REPO_ROOT, wt_path):
+            return True, "reused existing worktree"
+        try:
+            shutil.rmtree(wt_path)
+        except OSError as e:
+            return False, f"stale worktree dir not removable: {e}"
     ref = default_ref(cfg, REPO_ROOT)
     try:
         p = subprocess.run(["git", "-C", REPO_ROOT, "worktree", "add", "--detach",
@@ -966,15 +992,19 @@ def spawn_stage_worker(cfg, item, led):
         return False, msg                                   # no prompt file written yet
     wt_ok, wt_msg = ensure_worker_worktree(cfg, wt_path)
     if not wt_ok:
+        # No worktree -> no spawn. Running in the control-plane checkout is the defect #6
+        # fixes; the item keeps its state and the next tick retries, like reverify_before_spawn.
         log_progress({"kind": "worktree", "item": key, "stage": stage, "status": "fail",
                       "worker": "none", "error": wt_msg})
-    work_dir = wt_path if wt_ok else REPO_ROOT
+        return False, f"worktree unavailable: {wt_msg}"
+    work_dir = wt_path
+    prompt_dir = work_dir.replace("\\", "/")   # git-bash mangles backslashes in prompt text
     base = (
         f"Software Factory stage: {stage} for {key}.\n"
         f"Read the issue with gh (labels and comments are the state), produce the stage output, "
         f"post comments ending with <!-- factory-bot -->, update labels, then log the stage:\n"
         f"python scripts/factory-log.py --item {key} --stage {stage} --status ok --duration <s> --worker strata --attempt {attempt}\n"
-        f"Work only inside {work_dir}. Never push to a default branch. execute_code is blocked "
+        f"Work only inside {prompt_dir}. Never push to a default branch. execute_code is blocked "
         f"in unattended runs - use terminal and file tools.{notes}")
     body = identity + (item.get("prompt") or base)
     with open(prompt_path, "w", encoding="utf-8") as fh:
@@ -993,12 +1023,12 @@ def spawn_stage_worker(cfg, item, led):
                   f"{stage}_attempt": attempt, "stage": stage,
                   "pid": proc.pid, "run_out": out_path,
                   "attempt_pids": attempt_pids,
-                  "worktree": wt_path if wt_ok else entry.get("worktree"),
+                  "worktree": wt_path,
                   "run_started_at": datetime.now(timezone.utc).isoformat()})
     led[key] = entry
     log_progress({"kind": "spawn", "item": key, "stage": stage, "status": "ok",
                   "worker": "strata", "attempt": attempt,
-                  "worktree": wt_path if wt_ok else None,
+                  "worktree": wt_path,
                   "note": f"detached attempt {attempt}, pid {proc.pid}"})
     return True, f"spawned {stage} attempt {attempt} pid {proc.pid}"
 
@@ -1065,10 +1095,17 @@ def main():
                 log_progress({"kind": "worktree", "item": item["key"], "stage": stage,
                               "status": "fail", "worker": "none", "error": wmsg})
                 print(f"WORKTREE-FAIL {item['key']} {stage} {wmsg}", file=sys.stderr)
-            elif ent.get("worktree") and not os.path.exists(ent["worktree"]):
-                led[item["key"]] = {**ent, "worktree": None}
-                cleaned.append(item["key"])
-    if spawned or capped or _LIVENESS_CHANGED:
+            elif ent.get("worktree"):
+                gone = not os.path.exists(ent["worktree"])
+                # Every cleanup decision is auditable, not just the failures (review F5).
+                log_progress({"kind": "worktree", "item": item["key"], "stage": stage,
+                              "status": "ok", "worker": "none",
+                              "note": (f"removed {ent['worktree']}" if gone
+                                       else f"kept in flight {ent['worktree']}")})
+                if gone:
+                    led[item["key"]] = {**ent, "worktree": None}
+                    cleaned.append(item["key"])
+    if spawned or capped or cleaned or _LIVENESS_CHANGED:
         save_ledger(led)
     pending["spawned"] = spawned
     pending["capped"] = capped

@@ -176,16 +176,26 @@ def _bare(ref):
 
 
 def resolve_default_branch(repo_root, cfg_default=""):
-    """origin/HEAD when the remote is wired up, else config.yaml default_branch, else error."""
-    tried = []
+    """origin/HEAD -> config.yaml default_branch -> literal "main". Never raises.
+
+    Same precedence as factory-scan.default_ref, so the sync and the worker worktrees can
+    never disagree about which branch is canonical (review F4).
+    """
     ok, ref = _git_text(repo_root, ["symbolic-ref", "refs/remotes/origin/HEAD"])
     if ok and ref.startswith("refs/remotes/"):
         return ref[len("refs/remotes/"):]
-    tried.append("git -C <repo> symbolic-ref refs/remotes/origin/HEAD")
     if cfg_default:
-        return cfg_default
-    tried.append("config.yaml default_branch")
-    raise FileNotFoundError("default branch not found: " + "; ".join(tried))
+        return str(cfg_default)
+    return "main"
+
+
+def remote_backed(repo_root, default):
+    """True when <default> has a remote counterpart. A ref that exists only as a local branch
+    was never merged, so syncing from it would install unmerged code."""
+    if default.startswith("refs/remotes/") or default.startswith("origin/"):
+        return True
+    ok, _out = _git_text(repo_root, ["rev-parse", "--verify", "refs/remotes/origin/" + default])
+    return ok
 
 
 def default_sha(repo_root, default):
@@ -231,12 +241,41 @@ def _walk_paths(base):
     return out
 
 
+def _tracked_paths(repo_root):
+    """Checkout files git TRACKS under SOURCE_DIRS (git ls-files), forward slashes.
+
+    Drift is judged against tracked content only: an untracked local artifact
+    (__pycache__/*.pyc, a scratch probe) can never be installed, because the sync reads
+    blobs from the default branch, so treating it as drift blocks sync forever (review F1).
+    """
+    out = []
+    for prefix, _dst in SOURCE_DIRS:
+        ok, txt = _git_text(repo_root, ["ls-files", "--", prefix])
+        if not ok:
+            raise GitError(f"cannot list tracked files: git ls-files -- {prefix} failed ({txt})")
+        out += [line for line in txt.splitlines() if line.strip()]
+    return out
+
+
+def _runtime_only(path, default_dirs):
+    """Runtime files outside the installed inventory: byte-code caches, the runtime's own
+    config, other skills' subdirectories (whatsapp-bridge/). Informational, never a sync
+    blocker. A .py/.md in a directory the default branch actually has is real drift."""
+    if not (path.endswith(".py") or path.endswith(".md")):
+        return True
+    d = os.path.dirname(path)
+    return bool(d) and d not in default_dirs
+
+
 def sync(check_only=False):
     """Copy default-branch blobs into the runtime; report drift against those blobs.
 
-    Returns {changed, missing_in_default, stray_runtime, sha, default, head, refused}.
-    Refusal (off-default HEAD, or content that is in the checkout but never merged) happens
-    BEFORE any copy, so a refused run touches zero files and logs zero progress lines.
+    Returns {changed, missing_in_default, stray_runtime, ignored_runtime, sha, default,
+    head, refused, local_ref}. Refusal (off-default HEAD, tracked content that is not in
+    <default>, a runtime .py/.md ahead of what was merged, or a default with no remote
+    counterpart) happens BEFORE any copy, so a refused run touches zero files and logs zero
+    progress lines. Untracked checkout artifacts and runtime-only files are reported, never
+    refused.
     """
     paths = resolve_locations()
     repo_root = paths["repo_root"]
@@ -245,31 +284,32 @@ def sync(check_only=False):
     refused = _bare(head) != _bare(default)
     if refused and not check_only:
         raise SyncRefusedError(f"HEAD is on {head}, not {default}; refusing to sync")
+    local_ref = not remote_backed(repo_root, default)
+    if local_ref and not check_only:
+        raise SyncRefusedError(f"{default} has no remote counterpart; refusing to sync")
 
     sha = default_sha(repo_root, default)
     names = default_files(repo_root, default)
     dest_of = {prefix: paths[key] for prefix, key in SOURCE_DIRS}
     default_set = set(names)
+    default_dirs = {os.path.dirname(n).replace("\\", "/") for n in names}
 
-    # Two drift buckets, never silent skips.
-    missing_in_default = []
-    for prefix, _dst in SOURCE_DIRS:
-        src = os.path.join(repo_root, prefix)
-        if not os.path.isdir(src):
-            continue
-        for rel in _walk_paths(src):
-            path = f"{prefix}/{rel}"
-            if path not in default_set:
-                missing_in_default.append(path)
-    stray_runtime = []
+    # Two blocking buckets, plus an informational one. Never silent skips.
+    missing_in_default = sorted(p for p in _tracked_paths(repo_root) if p not in default_set)
+    stray_runtime, ignored_runtime = [], []
     for prefix, dst in dest_of.items():
         if not os.path.isdir(dst):
             continue
         for rel in _walk_paths(dst):
             path = f"{prefix}/{rel}"
-            if path not in default_set:
+            if path in default_set:
+                continue
+            if _runtime_only(path, default_dirs):
+                ignored_runtime.append(path)
+            else:
                 stray_runtime.append(path)
-    missing_in_default, stray_runtime = sorted(missing_in_default), sorted(stray_runtime)
+    stray_runtime = sorted(stray_runtime)
+    ignored_runtime = sorted(ignored_runtime)
     if not check_only and (missing_in_default or stray_runtime):
         detail = (" ".join(f"MISSING-IN-DEFAULT {p}" for p in missing_in_default)
                   + " " + " ".join(f"STRAY-RUNTIME {p}" for p in stray_runtime)).strip()
@@ -293,8 +333,9 @@ def sync(check_only=False):
             with open(dst, "wb") as fh:
                 fh.write(blob)
     return {"changed": changed, "missing_in_default": missing_in_default,
-            "stray_runtime": stray_runtime, "sha": sha, "default": default,
-            "head": head, "refused": refused}
+            "stray_runtime": stray_runtime, "ignored_runtime": ignored_runtime,
+            "sha": sha, "default": default, "head": head,
+            "refused": refused, "local_ref": local_ref}
 
 
 def json_line(d):
@@ -310,6 +351,10 @@ def main():
             print(f"MISSING-IN-DEFAULT {rel}")
         for rel in result["stray_runtime"]:
             print(f"STRAY-RUNTIME {rel}")
+        for rel in result["ignored_runtime"]:
+            print(f"IGNORED-RUNTIME {rel}")   # informational: never blocks a sync
+        if result["local_ref"]:
+            print(f"LOCAL-REF {result['default']} has no remote counterpart: sync would refuse")
         if result["refused"]:
             print(f"HEAD {result['head']} != {result['default']}")
         return

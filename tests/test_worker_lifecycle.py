@@ -35,10 +35,39 @@ class FakeProc:
     pid = 4242
 
 
+class _StubSubprocess:
+    """Namespace whose Popen is captured while run() stays real. Patching the stdlib
+    subprocess.Popen attribute would break the scan's own git calls (and every other
+    module in the process): subprocess.run uses Popen internally."""
+
+    def __init__(self, real, calls):
+        self.real, self.calls = real, calls
+
+    def run(self, *a, **k):
+        return self.real.run(*a, **k)
+    STDOUT = subprocess.STDOUT
+    DEVNULL = subprocess.DEVNULL
+
+    def Popen(self, *a, **k):
+        self.calls.append((a, k))
+        return FakeProc()
+
+
 class LifecycleTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="factory-lifecycle-")
-        self.orig = {"STATE": scan.STATE, "RUNS": scan.RUNS, "PROGRESS": scan.PROGRESS,
+        # A real repo fixture: workers now refuse to spawn without a worktree, so the scan
+        # needs a git repo to build one from (issue #6).
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(self.repo, "scripts"))
+        with open(os.path.join(self.repo, "scripts", "alpha.py"), "w", encoding="utf-8") as fh:
+            fh.write("merged\n")
+        for args in (["init", "-q", "-b", "main"], ["add", "-A"],
+                     ["-c", "user.email=t@example.com", "-c", "user.name=t",
+                      "commit", "-q", "-m", "base"]):
+            subprocess.run(["git", "-C", self.repo, *args], capture_output=True)
+        self.orig = {"REPO_ROOT": scan.REPO_ROOT, "STATE": scan.STATE, "RUNS": scan.RUNS,
+                     "PROGRESS": scan.PROGRESS, "subprocess": scan.subprocess,
                      "run": scan.run, "gate_comment": scan.gate_comment,
                      "issue_events_actor_label": scan.issue_events_actor_label,
                      "add_label": scan.add_label, "log_progress": scan.log_progress,
@@ -46,18 +75,19 @@ class LifecycleTest(unittest.TestCase):
                      "scan_issues": scan.scan_issues, "scan_projects": scan.scan_projects,
                      "resolve_locations": scan.resolve_locations, "repo_list": scan.repo_list,
                      "load_ledger": scan.load_ledger, "save_ledger": scan.save_ledger}
+        scan.REPO_ROOT = self.repo
         scan.STATE = os.path.join(self.tmp, "state")
         scan.RUNS = os.path.join(self.tmp, "runs")
         scan.PROGRESS = os.path.join(self.tmp, "progress.jsonl")
-        scan.subprocess.Popen = lambda *a, **k: FakeProc()
+        self.logs, self.gh_calls, self.popen_calls = [], [], []
+        scan.subprocess = _StubSubprocess(subprocess, self.popen_calls)
         scan.log_progress = lambda ev: self.logs.append(ev)
-        self.logs, self.gh_calls = [], []
         self.stub_gh([issue_item(1, ["factory:working-coding"])])
 
     def tearDown(self):
         for name, value in self.orig.items():
-            if name == "Popen":
-                scan.subprocess.Popen = value
+            if name == "subprocess":
+                scan.subprocess = value
             else:
                 setattr(scan, name, value)
 
@@ -213,7 +243,7 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(saved[KEY]["coding_attempt"], 2)
 
     def test_factory_log_records_attempt_only_when_given(self):
-        scan.subprocess.Popen = self.orig["Popen"]   # real child: this test runs the CLI
+        scan.subprocess = subprocess   # real child: this test runs the CLI
         prog = os.path.join(self.tmp, "cli-progress.jsonl")
         env = dict(os.environ, FACTORY_PROGRESS=prog)
         base = [sys.executable, os.path.join(ROOT, "scripts", "factory-log.py"),
@@ -224,6 +254,45 @@ class LifecycleTest(unittest.TestCase):
         events = [json.loads(l) for l in open(prog, encoding="utf-8") if l.strip()]
         self.assertEqual(events[0]["attempt"], 3)
         self.assertNotIn("attempt", events[1])
+
+
+    # 8. no worktree -> no spawn: the control-plane checkout is never the fallback (issue #6 F2)
+    def test_spawn_refuses_when_worktree_cannot_be_created(self):
+        scan.REPO_ROOT = self.tmp          # not a git repo -> git worktree add fails
+        led = {KEY: self.entry()}
+        ok, msg = scan.spawn_stage_worker(CFG, {"key": KEY, "repo": REPO, "number": 1,
+                                                "action": "orphan-coding->respawn",
+                                                "signal": None}, led)
+        self.assertFalse(ok)
+        self.assertIn("worktree unavailable", msg)
+        self.assertEqual(self.popen_calls, [])
+        self.assertIsNone(led[KEY].get("coding_attempt"))
+        fails = [l for l in self.logs if l.get("kind") == "worktree"]
+        self.assertEqual(len(fails), 1)
+        self.assertEqual(fails[0]["status"], "fail")
+
+    # 9. every cleanup decision is auditable, successes included (issue #6 F5)
+    def test_worktree_cleanup_logs_ok(self):
+        wt = os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1")
+        self.assertTrue(scan.ensure_worker_worktree(CFG, wt)[0])
+        out = self.footer_file("aethen22org-software-factory-1-coding-1.out")
+        scan.resolve_locations = lambda: (CFG, [])
+        scan.repo_list = lambda cfg: ([REPO], [])
+        scan.load_ledger = lambda: {KEY: self.entry(worktree=wt, run_out=out)}
+        saved = {}
+        scan.save_ledger = lambda value: saved.update(value)
+        scan.scan_issues = lambda cfg, repos, state: (
+            [f"{KEY} coding-in-flight collect-coding"],
+            [{"key": KEY, "repo": REPO, "number": 1, "phase": "coding-in-flight",
+              "action": "collect-coding", "approved": {}, "signal": None}])
+        scan.scan_projects = lambda cfg, state: ([], [])
+        scan.main()
+        oks = [l for l in self.logs if l.get("kind") == "worktree"]
+        self.assertEqual(len(oks), 1)
+        self.assertEqual(oks[0]["status"], "ok")
+        self.assertTrue(oks[0]["note"].startswith("removed "))
+        self.assertFalse(os.path.exists(wt))
+        self.assertIsNone(saved[KEY].get("worktree"))
 
 
 if __name__ == "__main__":

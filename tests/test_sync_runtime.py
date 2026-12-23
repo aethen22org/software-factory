@@ -140,8 +140,10 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         self.assertIn("DRIFT", out)
 
     def test_missing_in_default_is_drift_not_a_skip(self):
+        # Tracked (staged) but never merged -> real drift, sync refuses.
         with open(os.path.join(self.repo, "scripts", "unmerged.py"), "wb") as fh:
             fh.write(b"never merged\n")
+        git(self.repo, "add", "scripts/unmerged.py")
         p, _env = run_sync(self.repo, self.tmp, ["--check"])
         self.assertEqual(p.returncode, 0)
         self.assertIn("MISSING-IN-DEFAULT scripts/unmerged.py", dec(p.stdout))
@@ -150,6 +152,21 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         self.assertIn("MISSING-IN-DEFAULT scripts/unmerged.py", dec(p2.stderr))
         self.assertFalse(os.path.exists(os.path.join(env2["HERMES_HOME"], "scripts")))
 
+    def test_untracked_checkout_artifact_does_not_block_sync(self):
+        """F1: __pycache__ and scratch files in the checkout are local artifacts. The sync
+        reads blobs, so they can never be installed and must not fail the sync forever."""
+        pyc = os.path.join(self.repo, "scripts", "__pycache__")
+        os.makedirs(pyc, exist_ok=True)
+        with open(os.path.join(pyc, "alpha.pyc"), "wb") as fh:
+            fh.write(b"\x00cached\x00")
+        with open(os.path.join(self.repo, "scripts", "scratch_probe.py"), "wb") as fh:
+            fh.write(b"probe\n")
+        p, _env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        p2, _env2 = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p2.returncode, 0, dec(p2.stderr))
+        self.assertEqual(dec(p2.stdout).strip(), "DRIFT none")
+
     def test_stray_runtime_is_drift(self):
         os.makedirs(self.rt, exist_ok=True)
         with open(os.path.join(self.rt, "ghost.py"), "wb") as fh:
@@ -157,6 +174,28 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         p, _env = run_sync(self.repo, self.tmp, ["--check"])
         self.assertEqual(p.returncode, 0)
         self.assertIn("STRAY-RUNTIME scripts/ghost.py", dec(p.stdout))
+
+    def test_runtime_only_files_are_ignored_not_blocking(self):
+        """F1: the runtime's own config, byte-code caches and other skills' subdirectories
+        are reported as IGNORED-RUNTIME and never block a sync."""
+        os.makedirs(os.path.join(self.rt, "__pycache__"), exist_ok=True)
+        os.makedirs(os.path.join(self.rt, "whatsapp-bridge"), exist_ok=True)
+        for path, blob in [("factory-config.yaml", b"default_branch: main\n"),
+                           ("__pycache__/alpha.pyc", b"\x00cached\x00"),
+                           ("whatsapp-bridge/bridge.py", b"not factory\n")]:
+            with open(os.path.join(self.rt, *path.split("/")), "wb") as fh:
+                fh.write(blob)
+        p, env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        self.assertEqual(open(os.path.join(self.rt, "alpha.py"), "rb").read(), b"merged alpha\n")
+        self.assertTrue(os.path.isfile(os.path.join(self.rt, "factory-config.yaml")))
+        p2, _env2 = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p2.returncode, 0)
+        out = dec(p2.stdout)
+        self.assertIn("DRIFT none", out)
+        self.assertIn("IGNORED-RUNTIME scripts/factory-config.yaml", out)
+        self.assertIn("IGNORED-RUNTIME scripts/whatsapp-bridge/bridge.py", out)
+        self.assertNotIn("STRAY-RUNTIME", out)
 
     def test_progress_line_carries_kind_sync_and_source_sha(self):
         sha = git(self.repo, "rev-parse", "origin/main")
@@ -174,6 +213,36 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         rows2 = [json.loads(l) for l in open(env["FACTORY_PROGRESS"], encoding="utf-8") if l.strip()]
         self.assertEqual(rows2[1]["note"], f"unchanged from {sha}")
         self.assertEqual(rows2[1]["kind"], "sync")
+
+
+    def test_origin_head_absent_resolves_config_then_never_raises(self):
+        """F4: sync-runtime and factory-scan must agree on precedence. With origin/HEAD
+        deleted the config key wins; with neither, literal main - and sync never raises."""
+        git(self.repo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        p, _env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 0, dec(p.stderr))     # config.yaml default_branch: main
+        self.assertEqual(sync_mod.resolve_default_branch(self.repo, ""), "main")
+        self.assertEqual(sync_mod.resolve_default_branch(self.repo, "main"), "main")
+        self.assertEqual(scan.default_ref({"default_branch": "main"}, self.repo), "main")
+
+    def test_local_only_default_is_refused(self):
+        """F4: a default_branch that exists only as a local branch was never merged, so
+        installing from it would ship unmerged code."""
+        git(self.repo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        git(self.repo, "checkout", "-q", "-b", "local-only")
+        with open(os.path.join(self.repo, "scripts", "alpha.py"), "wb") as fh:
+            fh.write(b"unmerged local branch\n")
+        git(self.repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-q", "-am", "local")
+        with open(os.path.join(self.repo, "config.yaml"), "w", encoding="utf-8") as fh:
+            fh.write("default_branch: local-only\n")
+        p, env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("no remote counterpart", dec(p.stderr))
+        self.assertFalse(os.path.exists(os.path.join(env["HERMES_HOME"], "scripts")))
+        p2, _env2 = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p2.returncode, 0, dec(p2.stderr))
+        self.assertIn("LOCAL-REF local-only", dec(p2.stdout))
 
 
 class FakeProc:
@@ -248,8 +317,10 @@ class WorkerWorktreeTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(wt, "scripts", "alpha.py")))
         body = open(os.path.join(scan.STATE, "aethen22org-software-factory-1-coding-1.prompt"),
                     encoding="utf-8").read()
-        self.assertIn(f"Work only inside {wt}", body)
+        self.assertIn(f"Work only inside {wt.replace(chr(92), '/')}", body)   # F3 forward slashes
+        self.assertNotIn("\\", body)
         self.assertNotIn(f"Work only inside {self.repo}", body)
+        self.assertEqual(self.popen_calls[0][1]["cwd"], wt)                   # cwd stays native
 
     def test_control_plane_checkout_stays_clean(self):
         ok, _msg = self._spawn({})
@@ -260,13 +331,40 @@ class WorkerWorktreeTest(unittest.TestCase):
 
     def test_worktree_reused_for_a_stale_orphan_lock(self):
         wt = os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1")
-        os.makedirs(wt, exist_ok=True)
+        self.assertTrue(scan.ensure_worker_worktree(CFG, wt)[0])
         with open(os.path.join(wt, "keep-me.txt"), "w", encoding="utf-8") as fh:
             fh.write("uncommitted worker edit\n")
         ok, msg = self._spawn({})
         self.assertTrue(ok, msg)
         self.assertEqual(open(os.path.join(wt, "keep-me.txt"), encoding="utf-8").read(),
                          "uncommitted worker edit\n")
+
+    def test_stale_non_worktree_directory_is_replaced(self):
+        """F2: isdir() is not a worktree. A directory git does not register holds no
+        resumable worker edits, so it is rebuilt from the default branch."""
+        wt = os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1")
+        os.makedirs(wt, exist_ok=True)
+        with open(os.path.join(wt, "junk.txt"), "w", encoding="utf-8") as fh:
+            fh.write("not a worktree\n")
+        ok, msg = scan.ensure_worker_worktree(CFG, wt)
+        self.assertTrue(ok, msg)
+        self.assertTrue(os.path.isfile(os.path.join(wt, "scripts", "alpha.py")))
+        self.assertFalse(os.path.exists(os.path.join(wt, "junk.txt")))
+
+    def test_spawn_refuses_without_a_worktree(self):
+        """F2: a worktree failure must never fall back to the control-plane checkout."""
+        scan.REPO_ROOT = self.tmp          # not a git repo -> git worktree add fails
+        led = {}
+        ok, msg = self._spawn(led)
+        self.assertFalse(ok)
+        self.assertIn("worktree unavailable", msg)
+        self.assertEqual(self.popen_calls, [])
+        self.assertNotIn("worktree", led.get(KEY, {}))
+        self.assertFalse(os.path.exists(os.path.join(scan.STATE,
+                                                     "aethen22org-software-factory-1-coding-1.prompt")))
+        fails = [l for l in self.logs if l.get("kind") == "worktree"]
+        self.assertEqual(len(fails), 1)
+        self.assertEqual(fails[0]["status"], "fail")
 
     def test_digest_bytes_stable_with_worktree_and_pid(self):
         led = {KEY: {"pid": 4242, "phase": "coding-in-flight", "stage": "coding",
