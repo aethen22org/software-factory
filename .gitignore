@@ -1,0 +1,4 @@
+# Runtime state is rebuilt from GitHub labels; it is not history.
+state/
+runs/
+*.tmp

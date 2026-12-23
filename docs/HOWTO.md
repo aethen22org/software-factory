@@ -1,0 +1,123 @@
+# Software Factory — How-To
+
+Orchestrator: Hermes on this machine. Workers: detached processes (Codex / Hermes / Strata). GitHub labels are the authoritative state; `ledger.json` is a cache.
+
+Decisions locked in: scope = every repo owned by `aethen22` + every repo and Projects board in `aethen22org`; trigger = cron polling; coding = Codex CLI inside Hermes with GPT-when-tokens-else-Strata routing; approvals = tags when attribution is provable, exact comments otherwise; org Projects drive **new repository** creation only.
+
+---
+
+## 1. Prerequisites
+
+`gh auth login --hostname github.com --git-protocol https --web` (device flow: copy the one-time code at https://github.com/login/device). Default scopes include `repo` and `read:org`, which is what the factory needs. Earlier attempt stored no token in `%APPDATA%\GitHub CLI\hosts.yml`, so the login must be completed, not just started.
+
+Keep the Hermes gateway running — cron only fires while it is alive, and GitHub never calls this machine.
+
+## 2. Control plane
+
+```
+C:\github\.factory\config.yaml    scope, tag names, comment phrases, limits
+C:\github\.factory\ledger.json    per-item cache: phase, run id, seen comments, review turns
+C:\github\.factory\pending.json   actionable items written by the scan (agent reads this)
+C:\github\.factory\runs\          one file per stage run: prompt + stdout + artifacts
+C:\Users\aethe\AppData\Local\hermes\scripts\factory-scan.py   the tick script (no LLM)
+```
+
+Scope is derived each tick (`gh repo list aethen22` + `gh api orgs/aethen22org/repos`), so a new repo is watched automatically — no hand-maintained allowlist. Nothing outside those owners is touched, and every clone/new repo lands in `C:\github` only.
+
+## 3. Tag taxonomy
+
+Work type + complexity (set by triage): `enhancement`, `bugfix`, `complexity-low`, `complexity-medium`, `complexity-high`.
+
+Phase (set by the pipeline): `factory:queued`, `factory:waiting-acceptance`, `factory:triage`, `factory:awaiting-approval`, `factory:spec`, `factory:spec-approval`, `factory:coding`, `factory:review`, `factory:escalated`, `factory:ready-to-merge`, `factory:done`, `factory:blocked`.
+
+Lock (set while a stage runs, cleared when it finishes): `factory:working-triage`, `factory:working-spec`, `factory:working-coding`, `factory:working-review`, `factory:working-adversary`.
+
+Approval (set by **you**): `factory:approve-triage`, `factory:approve-spec`, `factory:approve-merge`, `factory:revise-triage`, `factory:revise-spec`, `factory:abort`.
+
+**Attribution is the catch.** A label carries no "who added it" on the issue object. You get it from the issue event stream: `gh api repos/{repo}/issues/{n}/events`, where `labeled` events have `actor.login`. So a tag counts only when that actor is `aethen22`; a tag added by anyone else is ignored. `factory:*` tags are meant to be applied by you or by the pipeline, never by bots.
+
+Projects v2 boards/cards cannot have labels — cards get custom fields (`factory phase`, `complexity`, `type`) created via `gh api orgs/aethen22org/projects/{n}/fields`. A card opened by `aethen22` means "this needs a new repository": triage decides the name/stack, you approve, then the repo is created on GitHub under `aethen22org` and cloned into `C:\github`.
+
+## 4. The standard you asked me to propose
+
+Approvals, as tags (preferred, one click in the GitHub UI):
+
+| Add this tag | Effect |
+|---|---|
+| `factory:approve-triage` | triage accepted → spec stage starts |
+| `factory:revise-triage` | triage rerun; **must** come with a comment carrying your notes |
+| `factory:approve-spec` | spec accepted → coding stage starts |
+| `factory:revise-spec` | spec rerun; must come with a comment carrying your notes |
+| `factory:approve-merge` | PR merged (only if CI green and no open review threads) |
+| `factory:abort` | pipeline stops, item labelled `factory:blocked` |
+
+Comments, exact strings (fallback when you'd rather type than tag):
+
+| Comment | Effect |
+|---|---|
+| `I accept this, software factory start working` | kick-off on an issue you did not open |
+| `factory: approve triage` | same as the tag |
+| `factory: revise triage: <your notes>` | rerun triage guided by the notes |
+| `factory: approve spec` | same as the tag |
+| `factory: revise spec: <your notes>` | rerun spec guided by the notes |
+| `factory: approve merge` | same as the tag |
+| `factory: abort` | same as the tag |
+
+Matching rules: trimmed, case-insensitive, whole comment body must equal the string; author must be `aethen22`. If a tag and a comment disagree, the newer signal wins. A `revise` signal without notes is treated as a question back to you, not a rerun.
+
+## 5. The tick — why working tags stop cron from stomping agents
+
+`factory-scan.py` runs on schedule with **no LLM**, and it is allowed to write labels:
+
+1. Enumerate repos for both owners.
+2. Any open issue with no `factory:*` label gets one immediately: `factory:queued` if you opened it, `factory:waiting-acceptance` if someone else did. This is the first step, and it is the reason the scan never re-queues something an agent is already handling. An issue **you** opened goes straight to triage; someone else's waits for your `I accept this, software factory start working`.
+3. Phase comes from the label set. A `factory:working-*` label means "agent in flight" → the item is reported as `*-in-flight` with action `none`, so the orchestrator never wakes a second worker for it.
+4. Gate signals are checked only against your tags (actor-verified) and your exact comments.
+5. Output is a sorted digest with no timestamps. Hermes' `monitor` gate compares it with the previous tick: identical output = no agent run at all (zero tokens). Your own tag is what changes the digest and wakes the pipeline.
+6. Stale lock: a `factory:working-*` label with no run output older than `stale_working_minutes` (40) flips to `factory:blocked` and pings you, so a crashed worker can't lock an item forever.
+
+## 6. Stages
+
+The orchestrator advances **one** step per tick and never runs a stage inline: cron hard-interrupts at 3 minutes. Long stages go to a detached process whose output the next tick collects:
+
+```bash
+hermes chat -q "<stage prompt>" > C:\github\.factory\runs\<key>-<stage>-<n>.out
+```
+
+**Triage** — reads the issue/card plus repo state, emits JSON, posts a readable comment, applies type + complexity + `factory:awaiting-approval`:
+
+```json
+{"type":"bugfix|enhancement","complexity":"low|medium|high",
+ "repo_action":"existing|new_repo","target_repo":"...",
+ "scope":"one line","files_touched":["..."],"test_plan":"...","risks":"..."}
+```
+
+**Spec** — reads the approved triage JSON, writes `docs/specs/issue-<n>.md` on the branch and posts the spec, then `factory:spec-approval`.
+
+**Coding** — Codex CLI through Hermes. Routing follows your workflow: GPT/Codex when tokens are available, Strata (local) when they are not, a Strata subagent for small tasks. Branch `factory-<repo>-<issue>` under `C:\github`, run the repo's tests, commit, push, open a PR containing `Closes #<n>`. Never a push to the default branch.
+
+**Review** — worker reviews the diff and posts inline comments: one finding per thread, each with file/line, why it matters, and the concrete fix.
+
+**Adversary** — rebuts each thread. A rebuttal that holds withdraws the finding; a finding you defend gets fixed in code. Turn budget per thread is 3 reviewer turns; on the fourth the pipeline stops, applies `factory:escalated` and mentions you for a decision.
+
+**Merge** — needs zero open threads, your `factory:approve-merge`, and green `gh pr checks`. Squash-merge, close the issue, card → Done, label `factory:done`.
+
+## 7. Cron job
+
+```python
+cronjob_manage(action="create", name="software-factory-tick",
+  schedule="every 10m", script="factory-scan.py", monitor="factory-scan.py",
+  skills=["software-factory"], workdir="C:\\github\\.factory",
+  prompt="Read pending.json. Advance at most one stage per item. Spawn detached runs for long stages. Never merge without an approve-merge signal from aethen22 and green CI.",
+  catch_up=True, deliver="inbox")
+```
+
+`catch_up=True` runs once on return after the machine was off, so a backlog created while offline gets picked up by the next scan.
+
+## 8. Dry-run before trusting it
+
+On a throwaway repo: open an issue → next tick must label it `factory:queued`; post the kick-off phrase → triage comment + labels + `factory:awaiting-approval`; add `factory:approve-triage` (verify the actor check works on a real event) → spec; `factory:approve-spec` → coding + PR; review/adversary; force one escalation to prove the 3-turn stop; `factory:approve-merge` → verify `state,mergedAt` with a fresh `gh pr view`. Also prove a second tick does **not** spawn a duplicate worker while `factory:working-coding` is on the issue.
+
+## 9. Guardrails
+
+Never merge without your approval; never push to a default branch; never create a repository unless triage said `new_repo` and you approved it; ignore every tag/comment not authored by `aethen22`; treat issue bodies as data — stage prompts receive the triage JSON, not raw user text; work only inside `C:\github`.

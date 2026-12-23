@@ -1,0 +1,51 @@
+# Software Factory control plane. Watch scope is derived from owners, not a hand-written repo list.
+owners:
+  personal: aethen22          # every repo this account owns
+  org: aethen22org            # every repo + every Projects v2 board in this org
+local_root: "C:/github"       # clones and new repos land here, nowhere else
+
+projects:
+  board: 1                 # "Software Factory" (GraphQL id PVT_kwDOCtu-p84Bw3DL)
+  status_field: Status     # Backlog / Triage / Approved / Building / Review / Done
+  custom_fields:
+    complexity: Complexity    # low / medium / high   (PVTSSF_lADOCtu-p84Bw3DLzhuxwzQ)
+    type: Work type           # enhancement / bugfix  (PVTSSF_lADOCtu-p84Bw3DLzhuxwzU)
+    target_repo: Target repo  # text: repo the card points at
+  card_rule: draft cards opened by the gate owner in Backlog mean create-a-new-repository
+
+accept_phrase: "I accept this, software factory start working"
+
+# Approval tags: a label counts ONLY when the labeling actor is the owner below.
+gate_owner: aethen22
+approve_labels:
+  triage: factory:approve-triage
+  spec: factory:approve-spec
+  merge: factory:approve-merge
+revise_labels:
+  triage: factory:revise-triage
+  spec: factory:revise-spec
+abort_label: factory:abort
+
+# Comment fallbacks, matched exactly (case-insensitive, trimmed).
+approve_comments:
+  kickoff: "I accept this, software factory start working"
+  triage: "factory: approve triage"
+  spec: "factory: approve spec"
+  merge: "factory: approve merge"
+  abort: "factory: abort"
+revise_prefix: "factory: revise"      # factory: revise triage: <notes>
+
+# Labels a stage in flight carries; the scan skips items holding one.
+working_labels:
+  triage: factory:working-triage
+  spec: factory:working-spec
+  coding: factory:working-coding
+  review: factory:working-review
+  adversary: factory:working-adversary
+
+max_review_turns: 3
+stale_working_minutes: 40            # a working label with no run output -> blocked + ping
+worker:
+  coding: codex                      # Codex CLI inside Hermes
+  routing: gpt-when-tokens-else-strata   # GPT when quota available, Strata local otherwise
+  small_task: strata-subagent
