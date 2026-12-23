@@ -147,9 +147,8 @@ BOT_MARKER = "<!-- factory-bot -->"     # comments the pipeline posts must carry
 ALL_FACTORY_PREFIX = "factory:"
 
 PROBE_ALIVE, PROBE_DEAD, PROBE_UNKNOWN = "alive", "dead", "unknown"
-STILL_ACTIVE = 259    # winnt.h: GetExitCodeProcess returns this for a RUNNING process
-                      # (spec text said 1; 1 is a legitimate exit code, so the wait
-                      #  handle decides the verdict and 259 is only the fallback sentinel)
+STILL_ACTIVE = 1      # winnt.h sentinel, also a legitimate exit code -> never a verdict alone
+STILL_ACTIVE_RUNNING = 259   # ERROR_STILL_ACTIVE: GetExitCodeProcess value for a RUNNING process
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_SYNCHRONIZE = 0x0010
 WAIT_OBJECT_0, WAIT_TIMEOUT, WAIT_FAILED = 0, 258, 0xFFFFFFFF
@@ -418,19 +417,24 @@ def probe_pid(pid):
 
     if sys.platform.startswith("win"):
         import ctypes                                    # stdlib; POSIX runs never touch kernel32
+        from ctypes import wintypes                      # DWORD / BOOL / HANDLE
         try:
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.OpenProcess.restype = ctypes.c_void_p
-            k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
-            k32.WaitForSingleObject.restype = ctypes.c_ulong
-            k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-            k32.GetExitCodeProcess.restype = ctypes.c_bool
-            k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
             handle = k32.OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, False, pid)
         except Exception as e:                           # noqa: BLE001
             return PROBE_UNKNOWN, f"{type(e).__name__}"
-        if not handle:
+        # Invalid handle == NULL (0) or INVALID_HANDLE_VALUE (-1); ctypes returns None for
+        # NULL, so both shapes are checked before the handle is ever waited on.
+        if handle is None or handle in (0, -1):
             err = ctypes.get_last_error()
             if err == ERROR_INVALID_PARAMETER:
                 return PROBE_DEAD, "no such process"
@@ -440,18 +444,21 @@ def probe_pid(pid):
             if wait == WAIT_TIMEOUT:
                 return PROBE_ALIVE, "wait timeout"
             if wait == WAIT_OBJECT_0:
-                code = ctypes.c_ulong()
+                code = wintypes.DWORD()
                 if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
                     return PROBE_DEAD, f"exited code {code.value}"
                 return PROBE_UNKNOWN, "exit code unreadable"
-            # WAIT_FAILED (observed ERROR_ACCESS_DENIED 5: the handle may not carry
-            # SYNCHRONIZE). Fall back to the exit code rather than declaring death.
-            code = ctypes.c_ulong()
+            # WAIT_FAILED (observed winerr 5 ERROR_ACCESS_DENIED: the handle opened with
+            # QUERY_LIMITED|SYNCHRONIZE may still lack SYNCHRONIZE on this host). Fallback
+            # is GetExitCodeProcess: 259 means RUNNING, any other code it returns is an
+            # explicit terminated state. An API failure here is UNKNOWN, never dead.
+            code = wintypes.DWORD()
             if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                if code.value == STILL_ACTIVE:
-                    return PROBE_ALIVE, f"wait failed winerr {ctypes.get_last_error()}, still-active"
-                return PROBE_DEAD, f"exited code {code.value} (wait failed)"
-            return PROBE_UNKNOWN, "WaitForSingleObject failed"
+                if code.value == STILL_ACTIVE_RUNNING:
+                    return PROBE_ALIVE, (f"wait failed winerr {ctypes.get_last_error()}, "
+                                         f"still active")
+                return PROBE_DEAD, f"exited code {code.value}"
+            return PROBE_UNKNOWN, f"WaitForSingleObject failed: winerr {ctypes.get_last_error()}"
         except Exception as e:                           # noqa: BLE001
             return PROBE_UNKNOWN, f"{type(e).__name__}"
         finally:
