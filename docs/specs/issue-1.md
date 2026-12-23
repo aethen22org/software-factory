@@ -2,6 +2,9 @@
 
 Repo: `aethen22org/software-factory` · Branch: `factory-software-factory-1`
 Approved triage: enhancement, complexity medium, `repo_action: modify`.
+Revision: revise round 1 applied (gate owner `Aethen22`, 2026-12-23T09:25Z — label
+`factory:revise-spec` + comment "Resolve risks as suggested"). See
+**Resolved decisions (revise round 1)**.
 
 ## Goal
 
@@ -16,7 +19,8 @@ existing environment-variable overrides.
   sync semantics stay exactly as they are today.
 - No new third-party dependency (stdlib only, as now).
 - No change to cron job definitions in this stage beyond documenting the required exports.
-- No secrets moved or renamed in this refactor (see open questions for `GH_TOKEN`).
+- No secrets moved or renamed in this refactor. The token lookup keeps its documented
+  precedence (`GH_PROJECTS_TOKEN` first, `GH_TOKEN` as fallback) — see Resolved decisions.
 
 ## Verified literals (source of the change)
 
@@ -53,7 +57,8 @@ paths:
 ```
 
 Only `repo_root` is required; the derived keys above may be omitted and fall back to the
-defaults table.
+defaults table. `daily-report.json` is **not** a `paths:` key — it stays derived from the
+resolved `progress` path (see Resolved decisions).
 
 Defaults when a key is absent (derived, never machine-specific literals in source):
 
@@ -91,9 +96,9 @@ by triage and runtime copies are per-file.
 | Script | Current constant | Becomes | Missing/unreadable config |
 |---|---|---|---|
 | factory-scan.py | module constants `CONFIG`, `LEDGER`, `PROGRESS` (23-25) | resolved once at start of `main()` via env → config `paths` → script-relative; `load_config()` gains a nested `paths:` parse (parser already handles nested maps) | exit with `SCAN-FAILED config not found: <path tried>`; never fall back to a machine-specific default |
-| factory-scan.py `_projects_token()` | `HERMES_HOME` fallback literal (42) | hermes_home per precedence table; `.env` read from `{hermes_home}/.env`; if neither env var nor `.env` exists, GraphQL fails with "no projects token" (today's behaviour) | report the `.env` path tried in the failure message |
+| factory-scan.py `_projects_token()` | `HERMES_HOME` fallback literal (42); reads `GH_PROJECTS_TOKEN` then `GH_TOKEN` from `.env` (47) | hermes_home per precedence table; `.env` read from `{hermes_home}/.env`; **precedence unchanged** — `GH_PROJECTS_TOKEN` first, `GH_TOKEN` as fallback; if neither env var nor `.env` entry exists, GraphQL fails with "no projects token" (today's behaviour) | report the `.env` path tried in the failure message |
 | factory-log.py | `PROGRESS` constant (25) | env → config `paths.progress` → `{repo_root}/logs/progress.jsonl`; add a minimal flat `paths:` reader (stdlib) | `LOG-FAILED config not found: <path tried>` on stderr, exit 1 |
-| daily-review.py | `PROGRESS` constant (17); `daily-report.json` = `dirname(PROGRESS)/daily-report.json` (103) | env → config `paths.progress` → derived; report path stays derived from resolved progress (so it lands in `logs/` with progress); alternatively `paths.state` — keep derived to avoid a second key dependency | `REVIEW-FAILED config not found: <path tried>` |
+| daily-review.py | `PROGRESS` constant (17); `daily-report.json` = `dirname(PROGRESS)/daily-report.json` (103) | env → config `paths.progress` → derived; report path **stays** `dirname(resolved progress)/daily-report.json`, so it lands in `logs/` beside the job log and adds no second key dependency | `REVIEW-FAILED config not found: <path tried>` |
 | sync-runtime.py | `REPO`, `HOME` constants (16-17); `PROGRESS` = `REPO/logs/progress.jsonl` (18); `MAP` targets `HOME/scripts`, `HOME/skills` | `REPO` ← env → config `paths.repo_root` → derived; `HOME` ← env → config `paths.hermes_home` → default table; `runtime_scripts` ← config; `PROGRESS` ← env → config `paths.progress` | `SYNC-FAILED config not found: <path tried>` (exit 1) |
 
 Failure must name the exact path(s) tried. Silent machine-specific fallbacks are the bug
@@ -101,13 +106,15 @@ this spec removes.
 
 ## LOCAL SETUP (required, per the issue)
 
-1. **Cron tick**: the scheduled command must export the five variables before invoking
+1. **Cron tick**: the scheduled command MUST export the five variables before invoking
    `factory-scan.py` (or a wrapper sets them):
    `FACTORY_REPO`, `FACTORY_CONFIG`, `FACTORY_LEDGER`, `FACTORY_PROGRESS`, `HERMES_HOME`.
    Missing exports → loud scan failure, items stuck at `factory:queued` until fixed.
 2. **Projects token**: `GH_PROJECTS_TOKEN` must stay in the Hermes `.env` under exactly
-   that name — never `GH_TOKEN`. `GH_TOKEN` would make gh use the fine-grained PAT for all
-   REST calls and break private repos (`aethen22org/Infra` 403s with it). The `.env`
+   that name — never as `GH_TOKEN`. `GH_TOKEN` is gh's own REST credential: putting a
+   fine-grained PAT there makes gh use it for every REST call and breaks private repos
+   (`aethen22org/Infra` 403s with it). The lookup still accepts `GH_TOKEN` as a fallback
+   value, so this is an operational rule for `.env`, not a code restriction. The `.env`
    location comes from the resolved `hermes_home`.
 3. **Fresh machine**: clone into `local_root`, set `local_root` (and `hermes_home` if not
    default) in `config.yaml`, export the five env vars for the cron jobs, keep
@@ -128,36 +135,43 @@ this spec removes.
 - The `state/ledger.json` cache and GitHub labels keep their existing authority ordering
   (labels authoritative, ledger cache).
 
-## Acceptance criteria (from approved triage test_plan)
+## Risk controls (normative — mitigations adopted as design rules)
 
-1. `grep` over `scripts/` for `C:\github` and `C:\Users` (and `C:/`) finds **zero** matches
-   in source.
-2. `factory-scan.py` run twice with identical state produces byte-identical stdout
-   (`diff` empty).
-3. `factory-scan.py`, `factory-log.py`, `daily-review.py` run with
-   `FACTORY_REPO`, `FACTORY_CONFIG`, `FACTORY_LEDGER`, `FACTORY_PROGRESS`, `HERMES_HOME`
-   pointed at a scratch copy read/write **only** inside that scratch directory.
-4. `sync-runtime.py` followed by `sync-runtime.py --check` reports no drift between repo
-   and runtime copies.
-5. The scripts import only stdlib modules (no new third-party dependency).
-6. `factory-log.py` against a scratch `FACTORY_PROGRESS` path writes the triage/spec line
-   to that scratch file.
+- **Digest stability**: resolved paths MUST appear only in failure messages, never in
+  digest lines. A path leaking into the digest would make every cron tick look changed and
+  burn tokens.
+- **Cron exports**: the tick's scheduled command MUST export the five factory variables;
+  without them the scan fails loudly rather than silently resolving to a stale literal, and
+  items stay at `factory:queued` until fixed. The daily review surfaces tick errors.
+- **Runtime drift**: `$HERMES_HOME/scripts` keeps running old copies until
+  `sync-runtime.py` runs after merge; `sync-runtime.py --check` MUST remain the drift test
+  and the skill already mandates the sync.
+- **`.env` lookup**: moving the lookup to a config-derived `hermes_home` MUST keep the
+  default table and fail loudly naming the path tried — never a machine-specific silent
+  fallback that breaks Projects GraphQL.
 
-## Risks (carried from triage)
+## Resolved decisions (revise round 1)
 
-- Digest instability if a resolved path leaks into scan output → every cron tick looks
-  changed and burns tokens. Mitigation: paths only in failure messages, never digest lines.
-- Cron ticks fail if the scheduled command doesn't export the new env vars → items stuck
-  in `factory:queued`. Mitigation: LOCAL SETUP above; the daily review surfaces tick errors.
-- Runtime drift: `$HERMES_HOME/scripts` keeps running old copies until `sync-runtime.py`
-  runs after merge. Mitigation: `--check` stays the drift test; skill already mandates sync.
-- `.env` lookup moving to a config-derived path could break Projects GraphQL if
-  `hermes_home` is wrong. Mitigation: default table + loud failure naming the path tried.
+Gate owner `Aethen22`, 2026-12-23T09:25Z, label `factory:revise-spec` plus comment:
 
-## Open questions
+> Resolve risks as suggested
+>
+> _projects_token() should use GH_PROJECTS_TOKEN and GH_TOKEN as fallback
+>
+> daily-report.json should stay derived from dirname(progress)
 
-- `_projects_token()` currently accepts `GH_TOKEN=` from `.env` as a fallback
-  (factory-scan.py:47). Restricting to `GH_PROJECTS_TOKEN` only would be safer but is a
-  behaviour change outside triage scope; flagged for the reviewer, not changed here.
-- Whether `daily-report.json` should move to `paths.state` or stay derived from
-  `dirname(progress)`; spec keeps the current derivation to preserve behaviour.
+1. **`_projects_token()` keeps the documented precedence**: `GH_PROJECTS_TOKEN` first,
+   `GH_TOKEN` as fallback. It is NOT restricted to `GH_PROJECTS_TOKEN` only — that would be
+   a behaviour change outside triage scope. The operational warning stands: the Hermes
+   `.env` must define the Projects token under exactly `GH_PROJECTS_TOKEN` (never as
+   `GH_TOKEN`), because gh uses `GH_TOKEN` for REST and a fine-grained PAT there loses
+   private repos.
+2. **`daily-report.json` stays derived from `dirname(progress)`** (current behaviour). It
+   does NOT move into the `paths:` block; no `paths.state` dependency is added.
+3. **Risks resolved as suggested**: the four mitigations above are now normative design
+   statements (paths only in failure messages; cron tick exports the factory env vars;
+   `sync-runtime.py --check` remains the drift test; loud failure naming the path tried,
+   never a machine-specific silent fallback).
+
+No open questions remain. Next gate: `factory: approve spec`, or another
+`factory: revise spec: <notes>`.
