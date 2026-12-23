@@ -29,6 +29,7 @@ WAIT_ACCEPT = "factory:waiting-acceptance"
 DONE = "factory:done"
 BLOCKED = "factory:blocked"
 ESCALATED = "factory:escalated"
+BOT_MARKER = "<!-- factory-bot -->"     # comments the pipeline posts must carry this
 
 ALL_FACTORY_PREFIX = "factory:"
 
@@ -213,7 +214,12 @@ def issue_events_actor_label(repo, num, want_label, gate_owner):
 
 
 def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
-    """Latest gate signal authored by the gate owner, matched exactly."""
+    """Latest gate signal authored by the gate owner, matched exactly.
+
+    The factory posts comments with the same account as the owner (gh uses their token),
+    so bot comments are marked with BOT_MARKER and never counted as commands. Only the
+    first non-empty line of a comment can be a command -- quoting a gate phrase inside a
+    longer report must not trigger a stage."""
     ok, data = run(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
     if not ok or not isinstance(data, list):
         return None
@@ -221,15 +227,24 @@ def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
     for c in data:
         if not same_login((c.get("user") or {}).get("login"), gate_owner):
             continue                                   # anyone else's comment is data, never a command
-        body = (c.get("body") or "").strip().lower()
-        if approve_comments.get("kickoff", "").lower() == body:
+        body = c.get("body") or ""
+        if BOT_MARKER in body:
+            continue                                   # written by the pipeline itself
+        first = ""
+        for line in body.splitlines():
+            if line.strip():
+                first = line.strip().lower()
+                break
+        if not first:
+            continue
+        if approve_comments.get("kickoff", "").lower() == first:
             signals.append(("kickoff", c.get("id")))
-        elif revise_prefix.lower() in body:
-            signals.append(("revise:" + body.split(revise_prefix.lower() + ":", 1)[-1].strip(),
-                            c.get("id")))
+        elif first.startswith(revise_prefix.lower() + ":"):
+            notes = body.split("\n", 1)[1].strip() if "\n" in body else first[len(revise_prefix) + 1:]
+            signals.append(("revise:" + notes, c.get("id")))
         else:
             for name, text in approve_comments.items():
-                if text and body == text.lower():
+                if text and first == text.lower():
                     signals.append((name, c.get("id")))
     if not signals:
         return None
@@ -291,17 +306,27 @@ def scan_issues(cfg, repos, led):
                 action = "none"
 
             entry = led.get(key, {})
-            # stale in-flight runs: working label but no live run -> unblock and ping
+            # in-flight: verify the worker process is actually alive, not just the label
             if phase.endswith("-in-flight"):
+                stage = phase.split("-")[0]
+                pid = entry.get("pid")
+                dead = False
+                if pid:
+                    try:
+                        os.kill(int(pid), 0)
+                    except (OSError, ValueError):
+                        dead = True
                 started = entry.get("run_started_at")
-                if started:
+                if dead:
+                    action = f"orphan-{stage}->respawn"
+                elif not started:
+                    action = f"stale-orphan-{stage}"
+                else:
                     age = (datetime.now(timezone.utc) -
                            datetime.fromisoformat(started)).total_seconds() / 60
                     limit = int(cfg.get("stale_working_minutes", 40))
                     if age > limit:
-                        action = f"stale-{phase.split('-')[0]}->{BLOCKED}"
-                else:
-                    action = "stale-orphan-in-flight"
+                        action = f"stale-{stage}->{BLOCKED}"
             lines.append(f"{key} {phase} {action}")
             if action != "none":
                 work.append({"key": key, "repo": repo, "number": num, "phase": phase,
