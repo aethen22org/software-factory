@@ -40,3 +40,36 @@
 {"item": "runtime", "kind": "sync", "note": "copied factory-scan.py SKILL.md", "stage": "sync", "status": "ok", "ts": "2026-12-23T10:07:23.324346+00:00"}
 {"duration_s": 100.0, "error": "attempt 4 pid 34872 reaped at tick session end; scan had no pid check so lock held silently", "item": "aethen22org/software-factory#1", "kind": "stage", "note": "root cause: spawns lacked persist_on_release; scan now verifies os.kill(pid,0)", "stage": "spec", "status": "fail", "ts": "2026-12-23T10:07:23.405604+00:00", "worker": "hermes"}
 {"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:07:30.062105+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:09:45.520252+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:11:45.225841+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:13:45.574831+00:00"}
+{"item": "runtime", "kind": "sync", "note": "copied factory-scan.py", "stage": "sync", "status": "ok", "ts": "2026-12-23T10:15:30.076925+00:00"}
+{"item": "aethen22org/software-factory#1", "kind": "spawn", "note": "detached attempt 5, pid 24904", "stage": "spec", "status": "ok", "ts": "2026-12-23T10:15:36.969794+00:00", "worker": "strata"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:15:36.971185+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:15:45.427224+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:17:45.182247+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:19:44.995992+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:21:45.296054+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:23:45.018235+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:25:45.000051+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:27:45.450335+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:29:45.633780+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:31:45.161819+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:33:45.059132+00:00"}
+{"duration_s": 0.0, "error": "attempt 5 already in flight (pid 24904, started 2026-12-23T10:15:36Z); runs/...-spec-5.out grew 5245->12247 bytes by 10:30Z", "item": "aethen22org/software-factory#1", "kind": "stage", "note": "", "stage": "spec", "status": "skipped", "ts": "2026-12-23T10:34:31.848594+00:00", "worker": "strata"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:35:45.068737+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:37:45.083861+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:39:45.020444+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:41:45.051410+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:43:44.972826+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:45:45.094904+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:47:45.245930+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:49:44.853401+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:51:44.792229+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:53:45.002309+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:55:36.809914+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:56:44.849262+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T10:58:44.912152+00:00"}
+{"actionable": 1, "digest_sha": "9f9777a9c5a1", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T11:00:45.641213+00:00"}
+{"item": "runtime", "kind": "sync", "note": "copied factory-scan.py", "stage": "sync", "status": "ok", "ts": "2026-12-23T11:01:36.737455+00:00"}
+{"actionable": 1, "digest_sha": "4a4610ca5df6", "errors": 0, "kind": "tick", "repos": 5, "ts": "2026-12-23T11:01:43.092060+00:00"}

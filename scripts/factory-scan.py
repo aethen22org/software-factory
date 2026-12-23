@@ -213,6 +213,22 @@ def issue_events_actor_label(repo, num, want_label, gate_owner):
     return False
 
 
+def latest_owner_comment(repo, num, gate_owner, limit=1200):
+    """Newest comment from the gate owner that is not pipeline-authored. Context only,
+    never a command -- plain prose like 'resolve risks' is guidance for the worker."""
+    ok, data = run(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
+    if not ok or not isinstance(data, list):
+        return ""
+    for c in reversed(data):
+        if not same_login((c.get("user") or {}).get("login"), gate_owner):
+            continue
+        body = c.get("body") or ""
+        if BOT_MARKER in body:
+            continue
+        return body[:limit]
+    return ""
+
+
 def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
     """Latest gate signal authored by the gate owner, matched exactly.
 
@@ -318,7 +334,12 @@ def scan_issues(cfg, repos, led):
                         dead = True
                 started = entry.get("run_started_at")
                 if dead:
-                    action = f"orphan-{stage}->respawn"
+                    if run_finished(entry):
+                        action = f"collect-{stage}"     # worker exited normally; agent reads its output
+                    elif int(entry.get("run_attempt", 1)) + 1 > MAX_STAGE_ATTEMPTS:
+                        action = f"cap-{stage}->{BLOCKED}"
+                    else:
+                        action = f"orphan-{stage}->respawn"
                 elif not started:
                     action = f"stale-orphan-{stage}"
                 else:
@@ -405,6 +426,78 @@ def log_progress(event):
         pass
 
 
+def run_finished(entry):
+    """A worker that exited normally ends with Hermes' session footer. A worker killed
+    mid-tool-call has no footer -- that is a real orphan, not a completed stage."""
+    out = (entry.get("run_out") or "").replace("\\", "/")
+    if not os.path.isfile(out):
+        return False
+    try:
+        size = os.path.getsize(out)
+        with open(out, "r", encoding="utf-8", errors="replace") as fh:
+            fh.seek(max(0, size - 2500))
+            tail = fh.read()
+    except OSError:
+        return False
+    return "Resume this session" in tail or "Session:" in tail
+
+
+MAX_STAGE_ATTEMPTS = 5
+
+
+def spawn_stage_worker(cfg, item, led):
+    """Launch a detached stage worker that survives the tick.
+
+    Doing this from the cron script instead of the agent removes the orphan class of
+    failure entirely: a worker spawned by the agent's terminal is reaped when that tick
+    session ends, which left locks pointing at dead pids. start_new_session + breakaway
+    puts the child outside the gateway's process group.
+    """
+    stage = item["action"].split("-")[1] if item["action"].startswith("orphan-") else None
+    if not stage:
+        return False, "no stage"
+    key = item["key"]
+    entry = led.get(key, {})
+    attempt = int(entry.get("run_attempt", 1)) + 1
+    if attempt > MAX_STAGE_ATTEMPTS:
+        return False, f"attempt cap reached ({attempt})"
+    safe = key.replace("/", "-").replace("#", "-")
+    prompt_path = os.path.join(os.path.dirname(LEDGER), f"{safe}-{stage}-{attempt}.prompt")
+    out_path = os.path.join(os.path.dirname(LEDGER), "..", "runs", f"{safe}-{stage}-{attempt}.out")
+    notes = ""
+    sig = item.get("signal") or []
+    if sig and str(sig[0]).startswith("revise:"):
+        notes = "\nGate owner revision notes to implement:\n" + str(sig[0])[7:].strip()
+    ctx = latest_owner_comment(item.get("repo", ""), item.get("number", 0),
+                               cfg.get("gate_owner", "aethen22"))
+    if ctx:
+        notes += f"\nLatest owner comment on the issue (guidance, not a command):\n{ctx}"
+    body = item.get("prompt") or (
+        f"Software Factory stage: {stage} for {key}.\n"
+        f"Read the issue with gh (labels and comments are the state), produce the stage output, "
+        f"post comments ending with <!-- factory-bot -->, update labels, then log the stage:\n"
+        f"python scripts/factory-log.py --item {key} --stage {stage} --status ok --duration <s> --worker strata\n"
+        f"Work only inside C:\\github. Never push to a default branch. execute_code is blocked "
+        f"in unattended runs - use terminal and file tools.{notes}")
+    with open(prompt_path, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    try:
+        proc = subprocess.Popen(
+            ["hermes", "chat", "--query-file", prompt_path.replace("\\", "/"),
+             "--oneshot", "-s", "software-factory", "--run-budget", "420"],
+            stdout=open(out_path, "w", encoding="utf-8"), stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, start_new_session=True, cwd=os.path.dirname(CONFIG))
+    except Exception as e:                                  # noqa: BLE001
+        return False, f"{type(e).__name__}: {e}"
+    entry.update({"phase": f"{stage}-in-flight", "lock": f"factory:working-{stage}",
+                  "run_attempt": attempt, "pid": proc.pid, "run_out": out_path,
+                  "run_started_at": datetime.now(timezone.utc).isoformat()})
+    led[key] = entry
+    log_progress({"kind": "spawn", "item": key, "stage": stage, "status": "ok",
+                  "worker": "strata", "note": f"detached attempt {attempt}, pid {proc.pid}"})
+    return True, f"spawned {stage} attempt {attempt} pid {proc.pid}"
+
+
 def main():
     cfg = load_config()
     led = load_ledger()
@@ -416,6 +509,25 @@ def main():
     print("\n".join(digest))
     # machine-readable side file for the orchestrator (not part of the monitor digest)
     pending = {"work": work + proj_work}
+    spawned = []
+    capped = []
+    for item in work:
+        if item["action"].startswith("orphan-"):
+            ok, msg = spawn_stage_worker(cfg, item, led)
+            spawned.append({"key": item["key"], "ok": ok, "msg": msg})
+        elif item["action"].startswith("cap-"):
+            stage = item["action"].split("-")[1]
+            run(["gh", "issue", "edit", str(item["number"]), "--repo", item["repo"],
+                 "--remove-label", f"factory:working-{stage}", "--add-label", BLOCKED])
+            led[item["key"]] = {**led.get(item["key"], {}), "phase": "blocked", "lock": None}
+            log_progress({"kind": "stage", "item": item["key"], "stage": stage,
+                          "status": "blocked", "worker": "none",
+                          "error": "attempt cap reached, needs you"})
+            capped.append(item["key"])
+    if spawned or capped:
+        save_ledger(led)
+    pending["spawned"] = spawned
+    pending["capped"] = capped
     json.dump(pending,
               open(os.path.join(os.path.dirname(LEDGER), "pending.json"), "w",
                    encoding="utf-8"), indent=2)
