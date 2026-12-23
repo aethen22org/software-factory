@@ -12,6 +12,10 @@ because stage detection must not depend on an agent round-trip:
 
 Output is a sorted digest with no timestamps, so `monitor` can skip the agent run when
 nothing changed. GitHub labels are the authoritative state; ledger.json is a cache.
+
+Locations resolve at runtime (env var -> config.yaml `paths:` -> this script's own
+directory). Source carries no machine path: config.yaml is the only file to edit on a new
+host, and resolved paths appear only in failure messages, never in the digest.
 """
 import hashlib
 import json
@@ -20,9 +24,117 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-CONFIG = os.environ.get("FACTORY_CONFIG", r"C:\github\software-factory\config.yaml")
-LEDGER = os.environ.get("FACTORY_LEDGER", r"C:\github\software-factory\state\ledger.json")
-PROGRESS = os.environ.get("FACTORY_PROGRESS", r"C:\github\software-factory\logs\progress.jsonl")
+# Set by main() from resolve_locations(); module-level so helpers keep their signatures.
+REPO_ROOT = None
+HERMES_HOME = None
+CONFIG = None
+LEDGER = None
+PROGRESS = None
+STATE = None
+RUNS = None
+ENV_PATHS_TRIED = []      # the .env candidates looked at, reported on stderr only
+
+# --- location resolution ---------------------------------------------------------------
+# Precedence for every key: env var -> config.yaml paths: -> derived from this script.
+# Never a hardcoded absolute fallback: a missing config raises and names what was tried.
+
+_ENV_OVERRIDE = {"repo_root": "FACTORY_REPO", "config": "FACTORY_CONFIG",
+                 "ledger": "FACTORY_LEDGER", "progress": "FACTORY_PROGRESS",
+                 "hermes_home": "HERMES_HOME"}
+
+
+def _derived_repo_root():
+    """Repo root from where this script lives: dirname(dirname(realpath(__file__)))."""
+    return os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
+def _default_hermes_home():
+    home = os.environ.get("HERMES_HOME")
+    if home:
+        return home
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        return os.path.join(local_appdata, "hermes")
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "hermes")
+
+
+def _expand(value, resolved):
+    """Fill {key} placeholders from already-resolved keys; an unknown placeholder is an error."""
+    out = str(value)
+    for _ in range(3):
+        if "{" not in out:
+            break
+        for key, val in resolved.items():
+            out = out.replace("{" + key + "}", str(val))
+    if "{" in out:
+        raise ValueError(f"unresolved placeholder in config paths: {out}")
+    return out
+
+
+def _resolve_paths(cfg):
+    """Resolve every location the factory uses, in the documented precedence order."""
+    derived_root = _derived_repo_root()
+    block = cfg.get("paths")
+    block = block if isinstance(block, dict) else {}
+    resolved = {"local_root": cfg.get("local_root") or derived_root}
+
+    def pick(key, default):
+        value = block.get(key) or ""          # empty in config = use the derived default
+        if value:
+            value = _expand(value, resolved)
+        chosen = os.environ.get(_ENV_OVERRIDE.get(key, "")) or value or default
+        resolved[key] = chosen
+        return chosen
+
+    repo_root = pick("repo_root", derived_root)
+    hermes_home = pick("hermes_home", _default_hermes_home())
+    return {
+        "local_root": resolved["local_root"],
+        "repo_root": repo_root,
+        "hermes_home": hermes_home,
+        "config": pick("config", os.path.join(repo_root, "config.yaml")),
+        "ledger": pick("ledger", os.path.join(repo_root, "state", "ledger.json")),
+        "progress": pick("progress", os.path.join(repo_root, "logs", "progress.jsonl")),
+        "state": pick("state", os.path.join(repo_root, "state")),
+        "runs": pick("runs", os.path.join(repo_root, "runs")),
+        "runtime_scripts": pick("runtime_scripts", os.path.join(hermes_home, "scripts")),
+    }
+
+
+def _find_config():
+    """Config candidates in precedence order; missing config raises naming every path tried."""
+    candidates = []
+    env_cfg = os.environ.get("FACTORY_CONFIG")
+    if env_cfg:
+        candidates.append(env_cfg)
+    env_repo = os.environ.get("FACTORY_REPO")
+    if env_repo:
+        candidates.append(os.path.join(env_repo, "config.yaml"))
+    candidates.append(os.path.join(_derived_repo_root(), "config.yaml"))
+    tried = []
+    for cand in candidates:
+        if cand in tried:
+            continue
+        tried.append(cand)
+        if os.path.isfile(cand):
+            return cand, parse_config(cand)
+    raise FileNotFoundError("config not found: " + "; ".join(tried))
+
+
+def resolve_locations():
+    """Parse config and bind the resolved locations to the module globals."""
+    global REPO_ROOT, HERMES_HOME, CONFIG, LEDGER, PROGRESS, STATE, RUNS
+    config_path, cfg = _find_config()
+    paths = _resolve_paths(cfg)
+    REPO_ROOT = paths["repo_root"]
+    HERMES_HOME = paths["hermes_home"]
+    CONFIG = config_path or paths["config"]
+    LEDGER = paths["ledger"]
+    PROGRESS = paths["progress"]
+    STATE = paths["state"]
+    RUNS = paths["runs"]
+    return cfg, paths
+
 
 QUEUED = "factory:queued"
 WAIT_ACCEPT = "factory:waiting-acceptance"
@@ -37,17 +149,21 @@ ALL_FACTORY_PREFIX = "factory:"
 def _projects_token():
     """Projects GraphQL needs read:project, which gh's OAuth token cannot grant.
     The fine-grained PAT lives in Hermes' .env and is used ONLY for GraphQL, so REST calls
-    keep the OAuth token (which can reach private repos the PAT cannot)."""
+    keep the OAuth token (which can reach private repos the PAT cannot).
+    Precedence: GH_PROJECTS_TOKEN env, then GH_PROJECTS_TOKEN in .env, then GH_TOKEN fallback."""
     if os.environ.get("GH_PROJECTS_TOKEN"):
         return os.environ["GH_PROJECTS_TOKEN"]
-    home = os.environ.get("HERMES_HOME") or r"C:\Users\aethe\AppData\Local\hermes"
+    home = HERMES_HOME or _default_hermes_home()
     envp = os.path.join(home, ".env")
+    ENV_PATHS_TRIED.append(envp)
     if not os.path.isfile(envp):
         return None
+    found = {}
     for line in open(envp, encoding="utf-8"):
-        if line.startswith("GH_PROJECTS_TOKEN=") or line.startswith("GH_TOKEN="):
-            return line.split("=", 1)[1].strip()
-    return None
+        for name in ("GH_PROJECTS_TOKEN", "GH_TOKEN"):
+            if line.startswith(name + "="):
+                found[name] = line.split("=", 1)[1].strip()
+    return found.get("GH_PROJECTS_TOKEN") or found.get("GH_TOKEN") or None
 
 
 def graphql(query, timeout=90):
@@ -89,12 +205,12 @@ def run(args, timeout=60):
         return True, body
 
 
-def load_config():
+def parse_config(path):
     """Stdlib-only YAML subset: nested maps of scalars, comments ignored.
     yaml is not guaranteed in the interpreter that runs cron scripts, so no imports."""
     root = {}
     stack = [(-1, root)]                     # (indent of keys living in this dict, dict)
-    for raw in open(CONFIG, encoding="utf-8"):
+    for raw in open(path, encoding="utf-8"):
         line = raw.rstrip()
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -111,6 +227,8 @@ def load_config():
             child = {}
             cur[key] = child
             stack.append((indent, child))
+        elif val[0] in "\"'":                  # quoted scalar: "" is a real empty string
+            cur[key] = val.strip("\"'")
         elif val.isdigit():
             cur[key] = int(val)
         else:
@@ -133,6 +251,7 @@ def load_ledger():
 
 
 def save_ledger(led):
+    os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
     tmp = LEDGER + ".tmp"
     json.dump(led, open(tmp, "w", encoding="utf-8"), indent=2)
     os.replace(tmp, LEDGER)
@@ -390,6 +509,9 @@ def scan_projects(cfg, led):
     )
     ok, data = graphql(q, timeout=90)
     if not ok:
+        # The .env location is a path, so it goes to stderr, never into the digest lines.
+        if "no projects token" in str(data) and ENV_PATHS_TRIED:
+            print(f"PATH-INFO token lookup tried: {'; '.join(ENV_PATHS_TRIED)}", file=sys.stderr)
         return [f"SCAN-ERROR projects {data}"], []
     nodes = ((data.get("data") or {}).get("organization") or {}).get("projectsV2", {})
     projects = nodes.get("nodes") or []
@@ -420,6 +542,7 @@ def log_progress(event):
     """Append-only job log, one JSON line per event. Read by scripts/daily-review.py."""
     event.setdefault("ts", datetime.now(timezone.utc).isoformat())
     try:
+        os.makedirs(os.path.dirname(PROGRESS), exist_ok=True)
         with open(PROGRESS, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(event, sort_keys=True) + "\n")
     except OSError:
@@ -462,8 +585,10 @@ def spawn_stage_worker(cfg, item, led):
     if attempt > MAX_STAGE_ATTEMPTS:
         return False, f"attempt cap reached ({attempt})"
     safe = key.replace("/", "-").replace("#", "-")
-    prompt_path = os.path.join(os.path.dirname(LEDGER), f"{safe}-{stage}-{attempt}.prompt")
-    out_path = os.path.join(os.path.dirname(LEDGER), "..", "runs", f"{safe}-{stage}-{attempt}.out")
+    prompt_path = os.path.join(STATE, f"{safe}-{stage}-{attempt}.prompt")
+    out_path = os.path.join(RUNS, f"{safe}-{stage}-{attempt}.out")
+    os.makedirs(STATE, exist_ok=True)
+    os.makedirs(RUNS, exist_ok=True)
     notes = ""
     sig = item.get("signal") or []
     if sig and str(sig[0]).startswith("revise:"):
@@ -477,7 +602,7 @@ def spawn_stage_worker(cfg, item, led):
         f"Read the issue with gh (labels and comments are the state), produce the stage output, "
         f"post comments ending with <!-- factory-bot -->, update labels, then log the stage:\n"
         f"python scripts/factory-log.py --item {key} --stage {stage} --status ok --duration <s> --worker strata\n"
-        f"Work only inside C:\\github. Never push to a default branch. execute_code is blocked "
+        f"Work only inside {REPO_ROOT}. Never push to a default branch. execute_code is blocked "
         f"in unattended runs - use terminal and file tools.{notes}")
     with open(prompt_path, "w", encoding="utf-8") as fh:
         fh.write(body)
@@ -486,7 +611,7 @@ def spawn_stage_worker(cfg, item, led):
             ["hermes", "chat", "--query-file", prompt_path.replace("\\", "/"),
              "--oneshot", "-s", "software-factory", "--run-budget", "420"],
             stdout=open(out_path, "w", encoding="utf-8"), stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL, start_new_session=True, cwd=os.path.dirname(CONFIG))
+            stdin=subprocess.DEVNULL, start_new_session=True, cwd=REPO_ROOT)
     except Exception as e:                                  # noqa: BLE001
         return False, f"{type(e).__name__}: {e}"
     entry.update({"phase": f"{stage}-in-flight", "lock": f"factory:working-{stage}",
@@ -499,7 +624,7 @@ def spawn_stage_worker(cfg, item, led):
 
 
 def main():
-    cfg = load_config()
+    cfg, _paths = resolve_locations()
     led = load_ledger()
     repos, errs = repo_list(cfg)
     lines = [f"REPOS {len(repos)}"] + [f"SCAN-ERROR {e}" for e in errs]
@@ -528,9 +653,9 @@ def main():
         save_ledger(led)
     pending["spawned"] = spawned
     pending["capped"] = capped
-    json.dump(pending,
-              open(os.path.join(os.path.dirname(LEDGER), "pending.json"), "w",
-                   encoding="utf-8"), indent=2)
+    os.makedirs(STATE, exist_ok=True)
+    json.dump(pending, open(os.path.join(STATE, "pending.json"), "w",
+                            encoding="utf-8"), indent=2)
     log_progress({
         "kind": "tick",
         "repos": len(repos),

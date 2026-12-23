@@ -175,3 +175,26 @@ Gate owner `Aethen22`, 2026-12-23T09:25Z, label `factory:revise-spec` plus comme
 
 No open questions remain. Next gate: `factory: approve spec`, or another
 `factory: revise spec: <notes>`.
+
+## Implementation record (coding stage)
+
+- `config.yaml` gained the `paths:` block exactly as specified; `local_root` stays the anchor.
+- Each script carries its own ~30-line resolution helper (no shared module, per the fixed
+  touched-file list): `_derived_repo_root()`, `_default_hermes_home()`, `_expand()`,
+  `parse_config()`, and a resolve function applying env -> `paths:` -> derived.
+- Parser fix needed to honour `hermes_home: ""`: a quoted scalar is now parsed as a string
+  (so `""` means "use the derived default") instead of being mistaken for a nested map.
+  Unquoted keys behave as before; no other config semantics changed.
+- `factory-scan.py` binds `REPO_ROOT`, `HERMES_HOME`, `CONFIG`, `LEDGER`, `PROGRESS`, `STATE`,
+  `RUNS` in `main()`; `spawn_stage_worker` writes prompts under `STATE` and output under
+  `RUNS`, and the worker prompt says `Work only inside {REPO_ROOT}` (resolved, from config)
+  instead of a literal. `pending.json` goes to `STATE`.
+- `_projects_token()`: `GH_PROJECTS_TOKEN` env first, then `GH_PROJECTS_TOKEN` in `.env`,
+  then `GH_TOKEN` as fallback (precedence preserved per revise round 1). The `.env` path tried
+  is reported on **stderr** as a single `PATH-INFO` line, so no resolved path ever enters the
+  digest — the digest line stays today's `SCAN-ERROR projects no projects token ...`.
+- `daily-review.py` keeps `daily-report.json` = `dirname(resolved progress)/daily-report.json`.
+- `sync-runtime.py` resolves `repo_root`, `hermes_home`, `runtime_scripts`, `progress`; the
+  skills target stays derived from `hermes_home`. Byte comparison and copy semantics unchanged.
+- Missing config raises `config not found: <every path tried>` and each script prints its own
+  `SCAN-FAILED` / `LOG-FAILED` / `REVIEW-FAILED` / `SYNC-FAILED` line with that message.
