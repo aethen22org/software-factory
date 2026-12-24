@@ -2,3 +2,5 @@
 state/
 runs/
 *.tmp
+__pycache__/
+*.pyc

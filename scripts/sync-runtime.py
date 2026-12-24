@@ -31,6 +31,10 @@ SOURCE_DIRS = [
     ("skills/software-factory", "skill_dir"),
 ]
 
+# Runtime directories that are never installed content: byte-code caches and git metadata.
+# The runtime walk prunes them so a cached .py can never look like STRAY-RUNTIME (#9).
+JUNK_DIRS = {"__pycache__", ".git"}
+
 
 class SyncRefusedError(RuntimeError):
     """Sync would write from a checkout that is not the default branch, or would install
@@ -163,7 +167,10 @@ def default_files(repo_root, default):
                                      "scripts", "skills/software-factory"])
     if not ok:
         raise GitError(f"cannot list {default}: git ls-tree failed ({out})")
-    return [line for line in out.splitlines() if line.strip()]
+    names = [line for line in out.splitlines() if line.strip()]
+    # Same prune as _walk_paths(): junk committed on the default branch must never be
+    # installed into the runtime, nor counted as a real changed blob (#9 review F1).
+    return [n for n in names if not any(part in JUNK_DIRS for part in n.split("/"))]
 
 
 def head_branch(repo_root):
@@ -184,11 +191,21 @@ def _dest_prefix(name):
 
 
 def _walk_paths(base):
-    """Repo/runtime-relative-ish file list under base, forward slashes."""
+    """Regular files under base, paths relative to base with forward slashes.
+
+    Junk dirs (JUNK_DIRS) are pruned via dirs[:] so os.walk never descends into them and
+    they are never reported: byte-code caches and .git are not installed content, so a
+    cached ghost.py must not reach STRAY-RUNTIME and refuse sync forever (#9). followlinks
+    stays False, and os.path.isfile() skips a broken symlink instead of reading it.
+    """
     out = []
-    for root, _dirs, files in os.walk(base):
+    for root, dirs, files in os.walk(base, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in JUNK_DIRS]
         for f in files:
-            out.append(os.path.relpath(os.path.join(root, f), base).replace("\\", "/"))
+            full = os.path.join(root, f)
+            if not os.path.isfile(full):
+                continue
+            out.append(os.path.relpath(full, base).replace("\\", "/"))
     return out
 
 
@@ -205,7 +222,8 @@ def _tracked_paths(repo_root):
         if not ok:
             raise GitError(f"cannot list tracked files: git ls-files -- {prefix} failed ({txt})")
         out += [line for line in txt.splitlines() if line.strip()]
-    return out
+    # Junk never names a drift path, in either direction (same filter as default_files()).
+    return [p for p in out if not any(part in JUNK_DIRS for part in p.split("/"))]
 
 
 def _runtime_only(path, default_dirs):

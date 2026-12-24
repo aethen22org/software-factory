@@ -181,10 +181,14 @@ class PrecedenceTest(unittest.TestCase):
 
     # --- spec S4: paginated events ---------------------------------------------------------
     def test_events_paginated_covers_second_page(self):
+        # Timestamps are required: an unlabeled-event signal with no parsable timestamp cannot
+        # be ordered against a bot comment and is never trusted (#7, same rule as merge_gate).
         page1 = json.dumps([{"event": "labeled", "label": {"name": "factory:review"},
-                             "actor": {"login": "Aethen22"}}])
+                             "actor": {"login": "Aethen22"},
+                             "created_at": "2026-12-24T00:00:00Z"}])
         page2 = json.dumps([{"event": "labeled", "label": {"name": "factory:approve-merge"},
-                             "actor": {"login": "Aethen22"}}])
+                             "actor": {"login": "Aethen22"},
+                             "created_at": "2026-12-24T01:00:00Z"}])
 
         def fake_run(args, timeout=60):
             self.gh_calls.append(list(args))
