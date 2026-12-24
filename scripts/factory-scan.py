@@ -1140,7 +1140,7 @@ def merge_gate(cfg, repo, num, labels, gate_owner):
                 and same_login((ev.get("actor") or {}).get("login")
                                or (ev.get("user") or {}).get("login"), gate_owner)):
             label_ok = True
-            at = _utc(ev.get("created_at"))
+            at = _utc(ev.get("created_at")) or _utc(ev.get("updated_at"))
             if at and (label_at is None or at > label_at):
                 label_at = at
     if approve_label not in (labels or []):
@@ -1152,7 +1152,7 @@ def merge_gate(cfg, repo, num, labels, gate_owner):
     bot_latest = None
     for c in comments:
         body = c.get("body") or ""
-        created = _utc(c.get("created_at"))
+        created = _utc(c.get("created_at")) or _utc(c.get("updated_at"))
         if BOT_MARKER in body:
             if created and (bot_latest is None or created > bot_latest):
                 bot_latest = created
@@ -1172,22 +1172,44 @@ def merge_gate(cfg, repo, num, labels, gate_owner):
         return False, "no owner-verified approve-merge signal"
     times = [t for t in (label_at, comment_at) if t is not None]
     sig_at = max(times) if times else None
-    if sig_at is not None and bot_latest is not None and bot_latest > sig_at:
+    if sig_at is None:
+        # Unordered signal: §5 step 1 trusts an approval only when nothing bot-marked
+        # postdates it, and that ordering cannot be established without a timestamp.
+        # An unparsable/absent created_at must never read as an approval.
+        return False, "approval signal has no timestamp; ordering unverifiable"
+    if bot_latest is not None and bot_latest > sig_at:
         return False, "bot comment postdates the approval"
     return True, ("approve-merge label by " + gate_owner if label_ok else
                   "approve-merge comment by " + gate_owner)
 
 
 def pr_for_issue(cfg, repo, num, entry):
-    """Open PR for this item: the recorded branch, else the pipeline branch name. -> (ok, pr)."""
+    """PR for this item, open OR merged -> (ok, pr, already_merged).
+
+    No state filter (#13 review F1): spec S3 keeps the labels when the merge write succeeds
+    but the state confirmation or the teardown fails, so the next tick must re-request the
+    merge. An open-only read reports "no open PR" once the PR is MERGED, which made the
+    teardown (close, factory:done) unreachable and blocked the item forever. A merged PR
+    found here skips the merge write and continues teardown from S3 step 4.
+    """
     branch = (entry or {}).get("branch") or f"factory-{repo.rsplit('/', 1)[-1]}-{num}"
-    ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "open",
-                   "--json", "number,headRefName"])
+    ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "all",
+                   "--json", "number,state,headRefName", "--limit", "50"])
     if ok and isinstance(prs, list):
         for p in prs:
             if p.get("headRefName") == branch:
-                return True, p.get("number")
-    return False, f"no open PR for branch {branch}"
+                merged = str(p.get("state") or "").upper() == "MERGED"
+                return True, p.get("number"), merged
+    return False, f"no PR found for branch {branch}", False
+
+
+def merge_sha(cfg, repo, pr):
+    """Squash-merge commit sha of the merged PR (#13 review F4). Read-only; '' when unreadable,
+    which the log line reports as sha=none rather than pretending a sha exists."""
+    ok, data = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "mergeCommitSha"])
+    if ok and isinstance(data, dict):
+        return str(data.get("mergeCommitSha") or "")
+    return ""
 
 
 def pr_checks(cfg, repo, pr):
@@ -1272,7 +1294,7 @@ def merge_stage(cfg, item, led):
     gok, reason = merge_gate(cfg, repo, num, labels, gate_owner)
     if not gok:
         return blocked(reason)
-    pok, pr = pr_for_issue(cfg, repo, num, entry)
+    pok, pr, already_merged = pr_for_issue(cfg, repo, num, entry)
     if not pok:
         return blocked(pr)
     cok, checks = pr_checks(cfg, repo, pr)
@@ -1287,32 +1309,36 @@ def merge_stage(cfg, item, led):
                       "worker": "hermes", "note": f"pr={pr} {threads} open review threads"})
         return False, f"{threads} open review threads"
 
-    mok, mmsg = run(["gh", "pr", "merge", "--squash", "--repo", repo, str(pr)])
-    if not mok:
-        body = (f"Merge gate verified; the merge write itself is refused (cron approval mode).\n"
-                f"PR #{pr} | gate actor {gate_owner} ({reason}) | checks={checks} | "
-                f"open review threads 0.\n"
-                f"Intended teardown: squash-merge PR #{pr}, close #{num}, add {DONE}, "
-                f"then remove {REVIEW_LABEL} and {READY_TO_MERGE}, card -> Done.\n"
-                f"Labels left intact; the next tick re-requests this merge.\n"
-                f"{BOT_MARKER}")
-        _post_comment(repo, num, body)
-        return blocked(f"pr={pr} checks={checks} merge refused: {str(mmsg)[:200]}")
+    if not already_merged:
+        mok, mmsg = run(["gh", "pr", "merge", "--squash", "--repo", repo, str(pr)])
+        if not mok:
+            body = (f"Merge gate verified; the merge write itself is refused (cron approval mode).\n"
+                    f"PR #{pr} | gate actor {gate_owner} ({reason}) | checks={checks} | "
+                    f"open review threads 0.\n"
+                    f"Intended teardown: squash-merge PR #{pr}, close #{num}, add {DONE}, "
+                    f"then remove {REVIEW_LABEL} and {READY_TO_MERGE}, card -> Done.\n"
+                    f"Labels left intact; the next tick re-requests this merge.\n"
+                    f"{BOT_MARKER}")
+            _post_comment(repo, num, body)
+            return blocked(f"pr={pr} checks={checks} merge refused: {str(mmsg)[:200]}")
 
     sok, state = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "state"])
     if not sok or not isinstance(state, dict) or state.get("state") != "MERGED":
         # Nothing was torn down: labels stay, so await-merge is re-requested, never untracked.
         return blocked(f"pr={pr} merge not confirmed: state={state}")
 
+    sha = merge_sha(cfg, repo, pr)                   # S5 step 7 / S7: sha in the log line and ledger
     run(["gh", "issue", "close", str(num), "--repo", repo])
     add_label(repo, num, DONE)                       # terminal marker first
     run(["gh", "issue", "edit", str(num), "--repo", repo,
          "--remove-label", REVIEW_LABEL, "--remove-label", READY_TO_MERGE])   # only after done
     card, _cmsg = card_done(cfg, repo, num)
-    led[key] = {**entry, "phase": "terminal", "lock": None, "pr": pr}
+    led[key] = {**entry, "phase": "terminal", "lock": None, "pr": pr, "merge_sha": sha}
+    suffix = "; already-merged" if already_merged else ""   # retry of a partially torn-down merge
+    note = f"merged pr={pr} sha={sha or 'none'}; checks={checks}; card={card}{suffix}"
     log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "ok",
-                  "worker": "hermes", "note": f"merged pr={pr}; checks={checks}; card={card}"})
-    return True, f"merged PR #{pr}; checks={checks}; card={card}"
+                  "worker": "hermes", "note": note})
+    return True, f"merged PR #{pr} sha={sha or 'none'}; checks={checks}; card={card}{suffix}"
 
 
 def main():

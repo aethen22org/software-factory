@@ -69,17 +69,24 @@ Projects cards map Status → phase: `Backlog→queued`, `Triage→triage`, `App
 `spawn_stage_worker()` derives stages only from `orphan-`/`empty-`. A refused write is reported,
 never rerouted through a child.
 
-Steps, strictly in order (#13 s3/s5): re-verify the gate → find the open PR → read checks → read
-unresolved review threads → `gh pr merge --squash` → confirm `state == MERGED` → close the issue →
-add `factory:done` → **only then** remove `factory:review` and `factory:ready-to-merge` → mirror
-the linked Projects card → log `kind=merge`. Swapping the last two would leave a merged item
+Steps, strictly in order (#13 s3/s5): re-verify the gate → find the PR by branch (`--state all`,
+so a merge whose confirmation or teardown failed is retried instead of reporting "no open PR") →
+read checks → read unresolved review threads → `gh pr merge --squash` (skipped when the PR is
+already `MERGED`) → confirm `state == MERGED` → close the issue → add `factory:done` → **only
+then** remove `factory:review` and `factory:ready-to-merge` → mirror the linked Projects card →
+log `kind=merge` with `merged pr=<n> sha=<mergeCommitSha>; checks=<none-reported|pass>;
+card=<done|none>` (`sha=none` when the sha is unreadable). The sha also goes into the ledger as
+`merge_sha`; it never enters the digest. Swapping the last two would leave a merged item
 `untracked` and re-queued into triage; leaving the labels (blocked path) keeps `await-merge`, so
 the next tick re-requests the same merge.
 
 Gate re-verification: `factory:approve-merge` present on the issue AND a `labeled` event whose
 actor is the gate owner (case-folded), or an exact non-bot owner comment whose first non-empty
 line is the approve phrase; newest signal wins; trusted only when **no** bot-marked comment
-postdates the signal. Events and comments are read with `gh api --paginate` through
+postdates the signal. The signal must carry a parseable timestamp (`created_at`, falling back to
+`updated_at`): with no timestamp the ordering is unverifiable and the gate returns
+`approval signal has no timestamp; ordering unverifiable` rather than trusting the approval.
+Events and comments are read with `gh api --paginate` through
 `gh_json_pages()` (`json.JSONDecoder().raw_decode` per document) — `gh --paginate` concatenates
 one JSON document per page, `json.loads` on the whole body fails, `run()` falls back to the raw
 string, and the `isinstance(data, list)` guard would silently drop a page-2 approval.

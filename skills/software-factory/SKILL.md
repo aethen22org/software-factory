@@ -62,7 +62,12 @@ Only the **first non-empty line** of a comment can be a command, and **every com
 3. **Coding** — Codex CLI inside Hermes; routing: GPT/Codex when tokens available, Strata local when not, Strata subagent for small tasks. Branch `factory-<repo>-<issue>`, run repo tests, push, `gh pr create` with `Closes #<n>`.
 4. **Review** — inline findings, one per thread, file/line + why + fix.
 5. **Adversary** — rebut each thread; hold -> withdraw finding, defended -> fix code. 3 reviewer turns per thread max, then `factory:escalated` + `@aethen22` for a decision.
-6. **Merge** — orchestrator step, never a detached worker (no `factory:working-merge` lock exists). Requires an actor-verified `factory:approve-merge` (paginated events) or the exact owner comment, **no bot comment postdating the approval**, zero open review threads, and green `gh pr checks`; this repo runs no CI, so "no checks reported" is green and must be logged as `checks=none-reported`. Fixed teardown order: squash-merge → confirm `state == MERGED` → close issue → add `factory:done` → **only then** remove `factory:review` + `factory:ready-to-merge` → card → Done. In cron approval mode `gh pr merge` is refused: post one bot-marked evidence comment naming PR / gate actor / checks / intended teardown, log `kind=merge status=blocked`, leave the labels intact (the item stays `await-merge` and the next tick retries), and never reroute a refused write through a worker.
+6. **Merge** — orchestrator step, never a detached worker (no `factory:working-merge` lock exists). Requires an actor-verified `factory:approve-merge` (paginated events) or the exact owner comment, **no bot comment postdating the approval** — a signal with no parseable timestamp (`created_at`, fallback `updated_at`) is rejected as unverifiable, never trusted — zero open review threads, and green `gh pr checks`; this repo runs no CI, so "no checks reported" is green and must be logged as `checks=none-reported`. Fixed teardown order: find the PR by branch with `gh pr list --state all` (a merge whose
+confirmation or teardown failed must be retried, not reported as "no open PR") → squash-merge →
+confirm `state == MERGED` → close issue → add `factory:done` → **only then** remove
+`factory:review` + `factory:ready-to-merge` → card → Done → log
+`merged pr=<n> sha=<mergeCommitSha>; checks=<none-reported|pass>; card=<done|none>` (sha also
+stored in the ledger as `merge_sha`, never in the digest). In cron approval mode `gh pr merge` is refused: post one bot-marked evidence comment naming PR / gate actor / checks / intended teardown, log `kind=merge status=blocked`, leave the labels intact (the item stays `await-merge` and the next tick retries), and never reroute a refused write through a worker.
 
 ## Org Projects
 

@@ -73,7 +73,8 @@ class PrecedenceTest(unittest.TestCase):
             if "pr merge" in joined:
                 return self.merge if self.merge is not None else (True, "")
             if "pr view" in joined:
-                return True, (self.pr_view or {"reviewThreads": [], "state": "MERGED"})
+                return True, (self.pr_view or {"reviewThreads": [], "state": "MERGED",
+                                           "mergeCommitSha": "abcdef0123456789"})
             if "pr list" in joined:
                 return True, (prs or [])
             if "/issues" in joined:
@@ -83,7 +84,14 @@ class PrecedenceTest(unittest.TestCase):
         scan.run = fake_run
         scan.gate_comment = lambda *a, **k: None
         scan.issue_events_actor_label = lambda *a, **k: False
-        scan.add_label = lambda repo, num, label: (self.label_adds.append(label) or (True, ""))
+        # add_label records a write in the SAME ordered sequence as gh calls, so teardown
+        # ordering (#13 s3 steps 5/6) is actually asserted, not just label contents (#13 F3).
+        def fake_add_label(repo, num, label):
+            self.gh_calls.append(["gh", "issue", "edit", str(num), "--add-label", label])
+            self.label_adds.append(label)
+            return True, ""
+
+        scan.add_label = fake_add_label
         return fake_run
 
     def merge_item(self, labels):
@@ -261,16 +269,75 @@ class PrecedenceTest(unittest.TestCase):
         self.assertTrue(ok, msg)
         self.assertIn("checks=none-reported", msg)
         self.assertIn("card=none", msg)
+        self.assertIn("sha=", msg)                      # #13 F4: the log line names the sha
         seq = [" ".join(c) for c in self.gh_calls]
         i_merge = next(i for i, s in enumerate(seq) if "pr merge" in s)
         i_close = next(i for i, s in enumerate(seq) if "issue close" in s)
+        i_done = next(i for i, s in enumerate(seq)
+                      if "--add-label" in s and "factory:done" in s)
         i_remove = next(i for i, s in enumerate(seq) if "--remove-label" in s)
         self.assertLess(i_merge, i_close)
-        self.assertLess(i_close, i_remove)           # teardown strictly after the merge
+        self.assertLess(i_close, i_done)               # s3 step 4 close, step 5 done
+        self.assertLess(i_done, i_remove)              # s3 steps 5/6: done FIRST, never swapped
+        self.assertEqual(self.label_adds, ["factory:done"])
+        self.assertEqual(led[KEY]["phase"], "terminal")
+        self.assertTrue(led[KEY]["merge_sha"])         # s7: the sha stays in the ledger
+        after = ([l for l in labels if l not in ("factory:review", "factory:ready-to-merge")]
+                 + self.label_adds)                  # factory:done added, stage labels removed
+        self.assertEqual(scan.phase_from_labels(after), "terminal")
+        oks = [l for l in self.logs if l.get("kind") == "merge"]
+        self.assertEqual(oks[0]["status"], "ok")
+        self.assertIn("sha=", oks[0]["note"])
+
+    def test_merge_retry_completes_teardown_when_pr_already_merged(self):
+        # #13 F1: a merge that succeeded but whose confirmation/close failed must still be
+        # torn down on the next tick. An open-only PR lookup would report "no open PR".
+        labels = BUILD + ["factory:approve-merge"]
+        self.stub_gh([issue_item(1, labels)],
+                     events=[{"event": "labeled", "label": {"name": "factory:approve-merge"},
+                              "actor": {"login": "Aethen22"}, "created_at": "2026-12-24T09:00:00Z"}],
+                     prs=[{"number": 7, "state": "MERGED",
+                           "headRefName": "factory-software-factory-1"}],
+                     checks=(False, "no checks reported on the 'factory-software-factory-1' branch"))
+        led = {KEY: {"phase": "await-merge", "branch": "factory-software-factory-1"}}
+        ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), led)
+        self.assertTrue(ok, msg)
+        self.assertIn("already-merged", msg)
+        seq = [" ".join(c) for c in self.gh_calls]
+        self.assertNotIn("pr merge", seq)                # no second merge write
+        self.assertIn("--state all", " ".join(seq))      # lookup no longer filters to open PRs
         self.assertEqual(self.label_adds, ["factory:done"])
         self.assertEqual(led[KEY]["phase"], "terminal")
         oks = [l for l in self.logs if l.get("kind") == "merge"]
-        self.assertEqual(oks[0]["status"], "ok")
+        self.assertEqual([l["status"] for l in oks], ["ok"])
+
+    def test_merge_refused_when_approval_signal_has_no_timestamp(self):
+        # #13 F2: an approval whose timestamp cannot be parsed cannot be ordered against a
+        # later bot comment, so it must not be trusted.
+        labels = BUILD + ["factory:approve-merge"]
+        self.stub_gh([issue_item(1, labels)],
+                     events=[{"event": "labeled", "label": {"name": "factory:approve-merge"},
+                              "actor": {"login": "Aethen22"}}],
+                     comments=[{"user": {"login": "Aethen22"},
+                                "body": "worker report\n<!-- factory-bot -->"}],
+                     prs=[{"number": 7, "headRefName": "factory-software-factory-1"}])
+        led = {KEY: {"phase": "await-merge", "branch": "factory-software-factory-1"}}
+        ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), led)
+        self.assertFalse(ok)
+        self.assertEqual(msg, "approval signal has no timestamp; ordering unverifiable")
+        self.assertNotIn("pr merge", " ".join(" ".join(c) for c in self.gh_calls))
+        self.assertEqual(self.label_adds, [])
+
+    def test_merge_gate_uses_updated_at_when_created_at_is_unparsable(self):
+        labels = BUILD + ["factory:approve-merge"]
+        self.stub_gh([issue_item(1, labels)],
+                     events=[{"event": "labeled", "label": {"name": "factory:approve-merge"},
+                              "actor": {"login": "Aethen22"}, "created_at": "not-a-date",
+                              "updated_at": "2026-12-24T09:00:00Z"}],
+                     prs=[{"number": 7, "headRefName": "factory-software-factory-1"}])
+        gok, reason = scan.merge_gate(CFG_M, REPO, 1, labels, "aethen22")
+        self.assertTrue(gok, reason)
+        self.assertIn("approve-merge label", reason)
 
     def test_merge_blocks_on_open_threads(self):
         labels = BUILD + ["factory:approve-merge"]
