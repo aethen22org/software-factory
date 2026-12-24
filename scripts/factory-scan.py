@@ -143,7 +143,13 @@ WAIT_ACCEPT = "factory:waiting-acceptance"
 DONE = "factory:done"
 BLOCKED = "factory:blocked"
 ESCALATED = "factory:escalated"
+REVIEW_LABEL = "factory:review"
+READY_TO_MERGE = "factory:ready-to-merge"
+APPROVE_MERGE = "factory:approve-merge"
 BOT_MARKER = "<!-- factory-bot -->"     # comments the pipeline posts must carry this
+# gh exits non-zero with this text when a branch has no CI at all. This repo configures none,
+# so it satisfies the green-checks criterion and must be logged as checks=none-reported (#13 s6).
+NO_CHECKS_TEXT = "no checks reported"
 
 ALL_FACTORY_PREFIX = "factory:"
 
@@ -216,6 +222,46 @@ def run(args, timeout=60):
         return True, json.loads(body)
     except json.JSONDecodeError:
         return True, body
+
+
+def _decode_json_pages(body):
+    """gh api --paginate prints ONE JSON document per page, concatenated. json.loads on the
+    whole body raises JSONDecodeError, run() falls back to the raw string, and every
+    isinstance(data, list) guard reads that as False -- a silently dropped gate signal.
+    Decode documents in sequence with JSONDecoder().raw_decode and flatten them."""
+    dec = json.JSONDecoder()
+    out, idx, n = [], 0, len(body)
+    while idx < n:
+        while idx < n and body[idx] in " \r\n\t":
+            idx += 1
+        if idx >= n:
+            break
+        obj, end = dec.raw_decode(body, idx)
+        idx = end
+        if isinstance(obj, list):
+            out.extend(obj)
+        else:
+            out.append(obj)
+    return out
+
+
+def gh_json_pages(args, timeout=60):
+    """Every page of a paginated gh api read -> list. Never raises: a failed call returns
+    (False, msg), like run(). Use for events and comments, where a signal on page 2 must not
+    be missed (#13 s4)."""
+    ok, data = run(args, timeout=timeout)
+    if not ok:
+        return False, data
+    if isinstance(data, list):
+        return True, data
+    if data is None:
+        return True, []
+    if isinstance(data, str):
+        try:
+            return True, _decode_json_pages(data)
+        except (json.JSONDecodeError, ValueError) as e:
+            return False, f"unparseable gh json pages: {e}"
+    return True, [data]
 
 
 def parse_config(path):
@@ -300,7 +346,11 @@ def same_login(a, b):
 
 
 def phase_from_labels(labels):
-    """Label set -> phase. Working labels win, then approvals, then queue markers."""
+    """Label set -> phase: the most advanced state present wins, evaluated top-down.
+
+    A lock beats everything (an in-flight worker must never be re-queued), then terminal and
+    escalated, then ready-to-merge, then the stage labels, then queue markers.
+    """
     f = [l for l in labels if l.startswith(ALL_FACTORY_PREFIX)]
     for l in f:
         if l.startswith("factory:working-"):
@@ -309,10 +359,14 @@ def phase_from_labels(labels):
         return "terminal"
     if ESCALATED in f:
         return "escalated"
-    if "factory:review" in f:
-        return "review"
-    if "factory:ready-to-merge" in f:
+    # ready-to-merge outranks the stage labels below it (#13 s2). review/coding say where the
+    # build has been, never what the item waits for, and stage labels are never removed: with
+    # review checked first, await-merge -- and therefore approve-merge->merge -- was
+    # structurally unreachable while factory:review stayed on the issue.
+    if READY_TO_MERGE in f:
         return "await-merge"
+    if REVIEW_LABEL in f:
+        return "review"
     if "factory:coding" in f:
         return "coding"
     if "factory:spec-approval" in f:
@@ -332,8 +386,10 @@ def phase_from_labels(labels):
 
 def issue_events_actor_label(repo, num, want_label, gate_owner):
     """Did the gate owner add this label? GitHub exposes actor on issue events."""
-    ok, data = run(["gh", "api", f"repos/{repo}/issues/{num}/events", "--jq",
-                    '[.[] | select(.event=="labeled" or .event=="unlabeled")]'])
+    # Paginated: an older owner-applied approve label past page 1 used to be missed, stalling
+    # a legitimate merge (#13 s4).
+    ok, data = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/events",
+                              "--jq", '[.[] | select(.event=="labeled" or .event=="unlabeled")]'])
     if not ok or not isinstance(data, list):
         return False
     for ev in data:
@@ -348,7 +404,7 @@ def issue_events_actor_label(repo, num, want_label, gate_owner):
 def latest_owner_comment(repo, num, gate_owner, limit=1200):
     """Newest comment from the gate owner that is not pipeline-authored. Context only,
     never a command -- plain prose like 'resolve risks' is guidance for the worker."""
-    ok, data = run(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
+    ok, data = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
     if not ok or not isinstance(data, list):
         return ""
     for c in reversed(data):
@@ -368,7 +424,7 @@ def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
     so bot comments are marked with BOT_MARKER and never counted as commands. Only the
     first non-empty line of a comment can be a command -- quoting a gate phrase inside a
     longer report must not trigger a stage."""
-    ok, data = run(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
+    ok, data = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
     if not ok or not isinstance(data, list):
         return None
     signals = []
@@ -634,7 +690,9 @@ def scan_issues(cfg, repos, led):
                 action = "approve-triage->spec"
             elif phase == "await-spec-approval" and approved.get("spec"):
                 action = "approve-spec->coding"
-            elif phase == "await-merge" and approved.get("merge"):
+            elif phase == "await-merge" and (approved.get("merge") or (sig and sig[0] == "merge")):
+                # Label approvals are actor-verified; comment approvals go through gate_comment(),
+                # which already drops bot-authored and non-owner comments (#13 s4).
                 action = "approve-merge->merge"
             elif phase == "await-triage-approval" and sig and sig[0].startswith("revise"):
                 action = "revise-triage"
@@ -698,7 +756,8 @@ def scan_issues(cfg, repos, led):
             lines.append(f"{key} {phase} {action}")
             if action != "none":
                 work.append({"key": key, "repo": repo, "number": num, "phase": phase,
-                             "action": action, "approved": approved, "signal": sig})
+                             "action": action, "approved": approved, "signal": sig,
+                             "labels": labels})
     return lines, work
 
 
@@ -931,8 +990,9 @@ def stage_delivered(cfg, repo, num, stage, labels, entry):
         started = _utc(entry.get("run_started_at"))
         if started is None:
             return True
-        ok, comments = run(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments",
-                            "--jq", '[.[] | select(.body | contains("<!-- factory-bot -->"))]'])
+        ok, comments = gh_json_pages(
+            ["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments",
+             "--jq", '[.[] | select(.body | contains("<!-- factory-bot -->"))]'])
         if not ok:
             return True
         if not isinstance(comments, list):
@@ -1033,6 +1093,228 @@ def spawn_stage_worker(cfg, item, led):
     return True, f"spawned {stage} attempt {attempt} pid {proc.pid}"
 
 
+# --- merge stage (orchestrator only) -----------------------------------------------------
+# Spec #13 s3/s5 fixes the teardown ORDER: verify -> squash-merge -> confirm MERGED -> close
+# issue -> add factory:done -> only THEN remove factory:review + factory:ready-to-merge.
+# Removing the stage labels early would leave a merged item untracked and re-queued into triage;
+# leaving them (the blocked path) keeps await-merge, so the next tick re-requests this merge.
+# Merge is never a detached worker stage: no factory:working-merge lock exists and
+# spawn_stage_worker() derives stages only from orphan-/empty-. A refused write is reported,
+# never rerouted through a child, which would be the same write by another route.
+
+
+def _post_comment(repo, num, body):
+    """Pipeline comment via --body-file: no shell quoting involved, and the body always carries
+    BOT_MARKER so it can never read as an owner command."""
+    if not body.endswith(BOT_MARKER):
+        body = body + f"\n{BOT_MARKER}"
+    if STATE:
+        path = os.path.join(STATE, f"{repo.replace('/', '-')}-{num}-merge-evidence.md")
+        try:
+            os.makedirs(STATE, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            return run(["gh", "issue", "comment", str(num), "--repo", repo, "--body-file", path])
+        except OSError:
+            pass
+    return run(["gh", "issue", "comment", str(num), "--repo", repo, "--body", body])
+
+
+def merge_gate(cfg, repo, num, labels, gate_owner):
+    """Re-verify the merge gate before any write (#13 s4/s5).
+
+    Trusted when factory:approve-merge is on the issue now AND a labeled event names the gate
+    owner (case-folded), or when an exact non-bot comment from the gate owner says the approve
+    phrase; newest signal wins. Workers hold the owner's token, so an approval counts only when
+    NO bot-marked comment was posted after it. -> (ok, reason)."""
+    approve_label = (cfg.get("approve_labels") or {}).get("merge", APPROVE_MERGE)
+    approve_text = ((cfg.get("approve_comments") or {}).get("merge", "") or "").lower()
+    label_ok, label_at = False, None
+    ok, events = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/events",
+                                "--jq", '[.[] | select(.event=="labeled" or .event=="unlabeled")]'])
+    if not ok:
+        return False, f"events unreadable: {events}"
+    for ev in events:
+        if (ev.get("event") == "labeled"
+                and (ev.get("label") or {}).get("name") == approve_label
+                and same_login((ev.get("actor") or {}).get("login")
+                               or (ev.get("user") or {}).get("login"), gate_owner)):
+            label_ok = True
+            at = _utc(ev.get("created_at"))
+            if at and (label_at is None or at > label_at):
+                label_at = at
+    if approve_label not in (labels or []):
+        label_ok, label_at = False, None      # a label the owner later removed does not approve
+    comment_ok, comment_at = False, None
+    ok, comments = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
+    if not ok:
+        return False, f"comments unreadable: {comments}"
+    bot_latest = None
+    for c in comments:
+        body = c.get("body") or ""
+        created = _utc(c.get("created_at"))
+        if BOT_MARKER in body:
+            if created and (bot_latest is None or created > bot_latest):
+                bot_latest = created
+            continue
+        if not same_login((c.get("user") or {}).get("login"), gate_owner):
+            continue
+        first = ""
+        for line in body.splitlines():
+            if line.strip():
+                first = line.strip().lower()
+                break
+        if approve_text and first == approve_text:
+            comment_ok = True
+            if created and (comment_at is None or created > comment_at):
+                comment_at = created
+    if not label_ok and not comment_ok:
+        return False, "no owner-verified approve-merge signal"
+    times = [t for t in (label_at, comment_at) if t is not None]
+    sig_at = max(times) if times else None
+    if sig_at is not None and bot_latest is not None and bot_latest > sig_at:
+        return False, "bot comment postdates the approval"
+    return True, ("approve-merge label by " + gate_owner if label_ok else
+                  "approve-merge comment by " + gate_owner)
+
+
+def pr_for_issue(cfg, repo, num, entry):
+    """Open PR for this item: the recorded branch, else the pipeline branch name. -> (ok, pr)."""
+    branch = (entry or {}).get("branch") or f"factory-{repo.rsplit('/', 1)[-1]}-{num}"
+    ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "open",
+                   "--json", "number,headRefName"])
+    if ok and isinstance(prs, list):
+        for p in prs:
+            if p.get("headRefName") == branch:
+                return True, p.get("number")
+    return False, f"no open PR for branch {branch}"
+
+
+def pr_checks(cfg, repo, pr):
+    """-> (green, label). gh exits non-zero for failing checks AND for 'no checks reported';
+    the latter is green here (this repo runs no CI) and is reported as none-reported (#13 s6).
+    A real failing check blocks."""
+    ok, data = run(["gh", "pr", "checks", str(pr), "--repo", repo])
+    text = str(data or "")
+    if NO_CHECKS_TEXT in text.lower():
+        return True, "none-reported"
+    if not ok or "fail" in text.lower():
+        return False, f"checks failed: {text[:200]}"
+    return True, "pass"
+
+
+def open_threads(cfg, repo, pr):
+    """Unresolved review threads -> (ok, count). A read failure blocks the merge, never merges."""
+    ok, data = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "reviewThreads"])
+    if not ok or not isinstance(data, dict):
+        return False, f"review threads unreadable: {str(data)[:200]}"
+    threads = data.get("reviewThreads")
+    if threads is None:
+        return False, "review threads missing from PR view"
+    return True, sum(1 for t in threads if not t.get("isResolved"))
+
+
+def card_done(cfg, repo, num):
+    """Mirror the linked Projects card to Done, or report none (#13 s5 step 6). Cards are a
+    mirror, never a gate, and a missing token or an empty board must never raise."""
+    org = (cfg.get("owners") or {}).get("org")
+    if not org:
+        return "none", "no org board"
+    board = int((cfg.get("projects") or {}).get("board", 1) or 1)
+    status_field = (cfg.get("projects") or {}).get("status_field", "Status")
+    q = ('{ organization(login: "%s") { projectV2(number: %d) { items(first: 100) { nodes { id '
+         'content { __typename ... on Issue { number repository { nameWithOwner } } } } '
+         'fields(first: 100) { nodes { __typename ... on ProjectV2SingleSelectField { id name '
+         'options { id name } } } } } } }' % (org, board))
+    ok, data = graphql(q, timeout=90)
+    if not ok:
+        return "none", f"card lookup: {str(data)[:120]}"
+    pj = ((data.get("data") or {}).get("organization") or {}).get("projectV2") or {}
+    card = None
+    for node in (pj.get("items") or {}).get("nodes") or []:
+        c = node.get("content") or {}
+        if (c.get("__typename") == "Issue" and c.get("number") == num
+                and (c.get("repository") or {}).get("nameWithOwner") == repo):
+            card = node.get("id")
+            break
+    if not card:
+        return "none", "no card linked to this issue"
+    field = next((f for f in (pj.get("fields") or {}).get("nodes") or []
+                  if f.get("name") == status_field), None)
+    option = next((o for o in (field or {}).get("options") or [] if o.get("name") == "Done"), None)
+    if not field or not option:
+        return "none", f"no Done option on field {status_field}"
+    mut = ('mutation { projectV2UpdateItem(input: { itemId: "%s", value: '
+           '{ singleSelectOptionId: "%s" } }) { item { id } } }' % (card, option.get("id")))
+    mok, mmsg = graphql(mut, timeout=90)
+    return ("done" if mok else f"failed: {str(mmsg)[:120]}"), mmsg
+
+
+def merge_stage(cfg, item, led):
+    """Run the merge stage for an approve-merge->merge item. -> (ok, msg); all writes porcelain.
+
+    Steps, in order (#13 s3): re-verify the gate, find the PR, read checks, read open threads,
+    squash-merge, confirm state == MERGED, close the issue, add factory:done, and only then
+    remove factory:review + factory:ready-to-merge, mirror the card, log the line. If gh refuses
+    the merge (cron approval mode): post ONE bot-marked evidence comment naming the PR, gate
+    actor, checks and intended teardown, log kind=merge status=blocked, and change no labels --
+    the item still resolves to await-merge and the next tick retries."""
+    repo, num, key = item["repo"], item["number"], item["key"]
+    gate_owner = cfg.get("gate_owner", "aethen22")
+    labels = item.get("labels") or []
+    entry = led.get(key, {})
+
+    def blocked(reason):
+        log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "blocked",
+                      "worker": "hermes", "note": reason})
+        return False, reason
+
+    gok, reason = merge_gate(cfg, repo, num, labels, gate_owner)
+    if not gok:
+        return blocked(reason)
+    pok, pr = pr_for_issue(cfg, repo, num, entry)
+    if not pok:
+        return blocked(pr)
+    cok, checks = pr_checks(cfg, repo, pr)
+    if not cok:
+        return blocked(f"pr={pr} {checks}")
+    tok, threads = open_threads(cfg, repo, pr)
+    if not tok:
+        return blocked(f"pr={pr} {threads}")
+    if threads:
+        _escalate_label(key, ESCALATED)
+        log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "escalated",
+                      "worker": "hermes", "note": f"pr={pr} {threads} open review threads"})
+        return False, f"{threads} open review threads"
+
+    mok, mmsg = run(["gh", "pr", "merge", "--squash", "--repo", repo, str(pr)])
+    if not mok:
+        body = (f"Merge gate verified; the merge write itself is refused (cron approval mode).\n"
+                f"PR #{pr} | gate actor {gate_owner} ({reason}) | checks={checks} | "
+                f"open review threads 0.\n"
+                f"Intended teardown: squash-merge PR #{pr}, close #{num}, add {DONE}, "
+                f"then remove {REVIEW_LABEL} and {READY_TO_MERGE}, card -> Done.\n"
+                f"Labels left intact; the next tick re-requests this merge.\n"
+                f"{BOT_MARKER}")
+        _post_comment(repo, num, body)
+        return blocked(f"pr={pr} checks={checks} merge refused: {str(mmsg)[:200]}")
+
+    sok, state = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "state"])
+    if not sok or not isinstance(state, dict) or state.get("state") != "MERGED":
+        # Nothing was torn down: labels stay, so await-merge is re-requested, never untracked.
+        return blocked(f"pr={pr} merge not confirmed: state={state}")
+
+    run(["gh", "issue", "close", str(num), "--repo", repo])
+    add_label(repo, num, DONE)                       # terminal marker first
+    run(["gh", "issue", "edit", str(num), "--repo", repo,
+         "--remove-label", REVIEW_LABEL, "--remove-label", READY_TO_MERGE])   # only after done
+    card, _cmsg = card_done(cfg, repo, num)
+    led[key] = {**entry, "phase": "terminal", "lock": None, "pr": pr}
+    log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "ok",
+                  "worker": "hermes", "note": f"merged pr={pr}; checks={checks}; card={card}"})
+    return True, f"merged PR #{pr}; checks={checks}; card={card}"
+
+
 def main():
     cfg, _paths = resolve_locations()
     led = load_ledger()
@@ -1047,6 +1329,7 @@ def main():
     spawned = []
     capped = []
     cleaned = []
+    merges = []
     for item in work:
         if item["action"].startswith(("orphan-", "empty-")):
             stage = item["action"].split("-")[1]
@@ -1063,6 +1346,12 @@ def main():
                     continue
             ok, msg = spawn_stage_worker(cfg, item, led)
             spawned.append({"key": item["key"], "ok": ok, "msg": msg})
+        elif item["action"] == "approve-merge->merge":
+            # Orchestrator step, never a detached worker: there is no factory:working-merge
+            # lock and spawn_stage_worker() derives stages only from orphan-/empty-. A refused
+            # write is reported inside merge_stage(), never rerouted through a child (#13 s5).
+            mok, mmsg = merge_stage(cfg, item, led)
+            merges.append({"key": item["key"], "ok": mok, "msg": mmsg})
         elif item["action"].startswith("stale"):
             stage = item["phase"].split("-")[0]
             reason = ("lock label with no run_started_at and no live pid"
@@ -1105,11 +1394,12 @@ def main():
                 if gone:
                     led[item["key"]] = {**ent, "worktree": None}
                     cleaned.append(item["key"])
-    if spawned or capped or cleaned or _LIVENESS_CHANGED:
+    if spawned or capped or cleaned or merges or _LIVENESS_CHANGED:
         save_ledger(led)
     pending["spawned"] = spawned
     pending["capped"] = capped
     pending["worktree_cleaned"] = cleaned
+    pending["merges"] = merges
     os.makedirs(STATE, exist_ok=True)
     json.dump(pending, open(os.path.join(STATE, "pending.json"), "w",
                             encoding="utf-8"), indent=2)
