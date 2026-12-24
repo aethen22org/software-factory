@@ -1411,11 +1411,18 @@ def pr_for_issue(cfg, repo, num, entry):
 
 
 def merge_sha(cfg, repo, pr):
-    """Squash-merge commit sha of the merged PR (#13 review F4). Read-only; '' when unreadable,
-    which the log line reports as sha=none rather than pretending a sha exists."""
-    ok, data = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "mergeCommitSha"])
+    """Squash-merge commit sha of the merged PR (#13 review F4, field name fixed by #20).
+    --json mergeCommitSha is not a gh field; mergeCommit.oid is the squash sha. Read-only;
+    '' when unreadable or mergeCommit is null, which the log line reports as sha=none rather
+    than pretending a sha exists."""
+    ok, data = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "mergeCommit"])
     if ok and isinstance(data, dict):
-        return str(data.get("mergeCommitSha") or "")
+        mc = data.get("mergeCommit") or {}
+        sha = str(mc.get("oid") or "")
+        if not sha:
+            # Older gh payloads carried the sha as mergeCommitSha; harmless defensive read.
+            sha = str(data.get("mergeCommitSha") or "")
+        return sha
     return ""
 
 
@@ -1433,14 +1440,35 @@ def pr_checks(cfg, repo, pr):
 
 
 def open_threads(cfg, repo, pr):
-    """Unresolved review threads -> (ok, count). A read failure blocks the merge, never merges."""
-    ok, data = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "reviewThreads"])
-    if not ok or not isinstance(data, dict):
+    """Unresolved inline review threads -> (ok, count). REST review comments carry no
+    thread-resolution flag, so a top-level inline comment counts as one open thread; any
+    resolved/isResolved key present is honoured. --json reviewThreads is GraphQL-only and
+    fails on gh's REST pr view (#20), so read the paginated api endpoint instead. A read
+    failure blocks the merge, never merges."""
+    ok, data = run(["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/comments"])
+    if not ok:
         return False, f"review threads unreadable: {str(data)[:200]}"
-    threads = data.get("reviewThreads")
-    if threads is None:
-        return False, "review threads missing from PR view"
-    return True, sum(1 for t in threads if not t.get("isResolved"))
+    if data is None:                       # empty body is unreadable, NOT a zero count (#20)
+        return False, "review comments missing from api read"
+    if isinstance(data, list):             # single JSON document
+        items = data
+    elif isinstance(data, dict):
+        items = data.get("comments") or []
+    elif isinstance(data, str):            # gh api --paginate concatenates page documents
+        try:
+            items = _decode_json_pages(data)
+        except (json.JSONDecodeError, ValueError) as e:
+            return False, f"review threads unreadable: {str(e)[:200]}"
+    else:
+        return False, "review comments missing from api read"
+    threads = 0
+    for c in items:
+        if not isinstance(c, dict) or c.get("in_reply_to_id"):
+            continue                       # replies belong to their parent thread
+        if c.get("resolved") or c.get("isResolved"):
+            continue                       # resolved thread -> not open
+        threads += 1
+    return True, threads
 
 
 def card_done(cfg, repo, num):
