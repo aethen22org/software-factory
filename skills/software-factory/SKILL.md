@@ -29,6 +29,7 @@ A cron tick, webhook or manual request says an issue in `aethen22`/`aethen22org`
 - A `factory:working-*` label is a lock **and a recorded pid**. If the pid is alive, do nothing — the worker is in flight. That rule is for the **orchestrator**, never the spawned worker: its own ledger entry describes itself, and the spawn prompt says so. Liveness comes from `probe_pid()` in `scripts/factory-scan.py` (on Windows: `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)` + `WaitForSingleObject`, never `os.kill(pid, 0)`, which terminates processes we own and falsely reports the packaged `hermes.exe` as dead). **Any probe failure is `unknown` and treated as alive** — only an explicit not-found or an explicit terminated state is dead, so `orphan-<stage>->respawn` only ever fires for a worker that really exited; the scan then respawns the same stage as attempt `<n+1>` (`next_attempt(entry, stage)`), detached, keeping the lock. Before any respawn `reverify_before_spawn()` re-probes the recorded pid and the per-attempt pids; a live worker is never double-spawned, and two live pids for one key are recorded as `duplicate_pid` (`kind=duplicate`) and escalated to the gate owner — the scan never kills a process. `stale_working_minutes` (40) is the backstop for an UNKNOWN probe: only then (or when no pid is recorded at all) do you mark `factory:blocked` and ping.
 - Compare GitHub logins case-folded: the API returns `Aethen22` while config says `aethen22`, so an exact match silently drops your own gate signals.
 - Phase labels are authoritative; if `state/ledger.json` disagrees with the labels, follow the labels and repair the ledger.
+- Precedence is "most advanced state wins": `factory:working-*` > `done`/`blocked` > `escalated` > `ready-to-merge` (`await-merge`) > `review` > `coding` > `spec-approval` > `spec` > `awaiting-approval` > `triage` > `waiting-acceptance` > `queued`. `ready-to-merge` outranks the stage labels, otherwise `approve-merge->merge` is unreachable (#13). Workers never remove `factory:review` — only the merge teardown does, and only after `factory:done` is added.
 
 ## Job log (mandatory)
 
@@ -48,7 +49,7 @@ The daily job (`software-factory-daily-review`, 9am) runs `scripts/daily-review.
 
 Kick-off is asymmetric: an issue opened by `aethen22` starts triage on the next tick with **no** comment; an issue opened by anyone else gets `factory:waiting-acceptance` and only starts after that exact accept phrase appears on it.
 
-Tags: `factory:approve-triage`, `factory:revise-triage`, `factory:approve-spec`, `factory:revise-spec`, `factory:approve-merge`, `factory:abort`. A label carries no author on the issue object — verify it with `gh api repos/{repo}/issues/{n}/events` and accept only `labeled` events whose `actor.login` is `aethen22`. Tags from anyone else are ignored.
+Tags: `factory:approve-triage`, `factory:revise-triage`, `factory:approve-spec`, `factory:revise-spec`, `factory:approve-merge`, `factory:abort`. A label carries no author on the issue object — verify it with `gh api --paginate repos/{repo}/issues/{n}/events` and accept only `labeled` events whose `actor.login` is `aethen22`. Paginate: without it an owner signal past page 1 is silently dropped. Tags from anyone else are ignored.
 
 Comments (exact, trimmed, case-insensitive, author must be `aethen22`): `I accept this, software factory start working`, `factory: approve triage`, `factory: approve spec`, `factory: approve merge`, `factory: abort`, `factory: revise triage: <notes>`, `factory: revise spec: <notes>`. A `revise` without notes is a question back to the user, not a rerun. Newest signal wins when a tag and a comment disagree.
 
@@ -61,7 +62,12 @@ Only the **first non-empty line** of a comment can be a command, and **every com
 3. **Coding** — Codex CLI inside Hermes; routing: GPT/Codex when tokens available, Strata local when not, Strata subagent for small tasks. Branch `factory-<repo>-<issue>`, run repo tests, push, `gh pr create` with `Closes #<n>`.
 4. **Review** — inline findings, one per thread, file/line + why + fix.
 5. **Adversary** — rebut each thread; hold -> withdraw finding, defended -> fix code. 3 reviewer turns per thread max, then `factory:escalated` + `@aethen22` for a decision.
-6. **Merge** — requires zero open threads, your `factory:approve-merge`, green `gh pr checks`. Squash-merge, close issue, card -> Done, `factory:done`.
+6. **Merge** — orchestrator step, never a detached worker (no `factory:working-merge` lock exists). Requires an actor-verified `factory:approve-merge` (paginated events) or the exact owner comment, **no bot comment postdating the approval** — a signal with no parseable timestamp (`created_at`, fallback `updated_at`) is rejected as unverifiable, never trusted — zero open review threads, and green `gh pr checks`; this repo runs no CI, so "no checks reported" is green and must be logged as `checks=none-reported`. Fixed teardown order: find the PR by branch with `gh pr list --state all` (a merge whose
+confirmation or teardown failed must be retried, not reported as "no open PR") → squash-merge →
+confirm `state == MERGED` → close issue → add `factory:done` → **only then** remove
+`factory:review` + `factory:ready-to-merge` → card → Done → log
+`merged pr=<n> sha=<mergeCommitSha>; checks=<none-reported|pass>; card=<done|none>` (sha also
+stored in the ledger as `merge_sha`, never in the digest). In cron approval mode `gh pr merge` is refused: post one bot-marked evidence comment naming PR / gate actor / checks / intended teardown, log `kind=merge status=blocked`, leave the labels intact (the item stays `await-merge` and the next tick retries), and never reroute a refused write through a worker.
 
 ## Org Projects
 
