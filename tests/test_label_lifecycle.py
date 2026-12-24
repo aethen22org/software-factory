@@ -501,6 +501,83 @@ class LabelLifecycleTest(unittest.TestCase):
         self.assertEqual(scan.over_budget({"finding_rounds": {"101": 4}}, [101, 102], 3),
                          ["101"])
 
+    # --- F1 (adversary, #23 C5): the rebuttal budget boundary is inclusive ------------
+    def test_finding_at_exact_max_review_turns_escalates(self):
+        self.stub_gh([issue_item(1, BUILD)],
+                    thread_read=(True, [{"id": 101, "in_reply_to_id": None,
+                                         "path": "scripts/factory-scan.py", "line": 12,
+                                         "body": "re-raised finding"}]))
+        # rounds are bumped at each spawn, so {"101": 3} means three rechecks already spent:
+        # with `> limit` this still spawned a 4th recheck and escalated only at 4.
+        led = {KEY: {"phase": "review", "branch": BRANCH, "adversary_attempt": 1,
+                     "finding_rounds": {"101": 3}}}
+        lines, _work = scan.scan_issues(CFG_L, [REPO], led)
+        self.assertEqual(lines, [f"{KEY} review review-turns->escalated"])
+        self.assertEqual(self.popen_calls, [])
+        self.assertEqual(self.label_adds, ["factory:escalated"])
+        self.assertEqual(scan.over_budget({"finding_rounds": {"101": 3}}, [101], 3), ["101"])
+        self.assertEqual(scan.over_budget({"finding_rounds": {"101": 2}}, [101], 3), [])
+        # Two spent rounds still get the third recheck, and only then escalate.
+        self.label_adds = []
+        led2 = {KEY: {"phase": "review", "branch": BRANCH, "adversary_attempt": 1,
+                      "finding_rounds": {"101": 2}}}
+        _l2, work2 = scan.scan_issues(CFG_L, [REPO], led2)
+        self.assertEqual([w["action"] for w in work2],
+                         ["adversary-delivered->recheck-review"])
+
+    # --- F2 (adversary, #23): a transition spawn at the attempt cap terminalises --------
+    def test_transition_attempt_cap_blocks_instead_of_refiring(self):
+        labels = ["bugfix", "complexity-medium", "factory:awaiting-approval",
+                  "factory:triage", "factory:approve-triage"]
+        item = self.transition_item("approve-triage->spec", "spec",
+                                    scan.PRUNE_ON_APPROVE_TRIAGE, labels)
+        led = {KEY: {"phase": "await-triage-approval",
+                     "spec_attempt": scan.MAX_STAGE_ATTEMPTS}}
+        saved = self.drive_main(led, [item])
+        self.assertEqual(self.popen_calls, [])            # no worker past the cap
+        self.assertIn("factory:blocked", self.label_adds)  # visible to the daily review
+        self.assertEqual(saved[KEY]["phase"], "blocked")
+        self.assertIsNone(saved[KEY]["lock"])
+        blocked = [l for l in self.logs if l.get("kind") == "stage" and l["status"] == "blocked"]
+        self.assertEqual([l["stage"] for l in blocked], ["spec"])
+        self.assertIn("attempt cap", blocked[0]["error"])
+        # The lock we added is released; nothing consumed is pruned (#23 C2 stays intact).
+        self.assertEqual(self.removals(), [["gh", "issue", "edit", "1", "--repo", REPO,
+                                            "--remove-label", "factory:working-spec"]])
+        self.assertFalse([c for c in self.removals() if "approve-triage" in " ".join(c)])
+        # blocked reads as "terminal" in phase_from_labels, so the transition cannot re-fire
+        # next tick: terminal items are neither queued nor actionable.
+        self.assertEqual(scan.phase_from_labels(labels + ["factory:blocked"]), "terminal")
+        self.assertNotIn("await-triage-approval",
+                         scan.phase_from_labels(labels + ["factory:blocked"]))
+
+    # --- F5 (adversary, #23 C1): a failed lock release is reported, never swallowed ----
+    def test_lock_release_failure_is_reported_not_swallowed(self):
+        scan.remove_label = lambda repo, num, label: (False, "gh issue edit refused")
+        scan.remove_labels = lambda repo, num, labels: (False, "gh issue edit refused")
+        led = {KEY: {"phase": "coding-in-flight", "lock": "factory:working-coding"}}
+        stale = {"key": KEY, "repo": REPO, "number": 1, "phase": "coding-in-flight",
+                 "action": "stale-coding->factory:blocked", "approved": {}, "signal": None,
+                 "labels": ["bugfix", "factory:working-coding"], "stage": None}
+        saved = self.drive_main(dict(led), [stale])
+        prunes = [l for l in self.logs if l.get("kind") == "prune"]
+        self.assertEqual([l["status"] for l in prunes], ["fail"])
+        self.assertIn("release factory:working-coding", prunes[0]["error"])
+        self.assertEqual(saved[KEY]["phase"], "blocked")
+        self.logs = []
+        cap = {"key": KEY, "repo": REPO, "number": 1, "phase": "coding-in-flight",
+               "action": "cap-coding->factory:blocked", "approved": {}, "signal": None,
+               "labels": ["bugfix", "factory:working-coding"], "stage": None}
+        self.drive_main(dict(led), [cap])
+        prunes = [l for l in self.logs if l.get("kind") == "prune"]
+        self.assertEqual([l["status"] for l in prunes], ["fail"])
+        self.assertIn("release factory:working-coding", prunes[0]["error"])
+        self.logs = []
+        scan._forge_escalate(CFG_L, KEY, REPO, 1, "triage", ["factory:approve-spec"], {}, {})
+        kinds = [(l.get("kind"), l.get("status")) for l in self.logs]
+        self.assertEqual(kinds.count(("prune", "fail")), 2)   # forged strip + lock release
+        self.assertTrue(any("strip forged" in l.get("error", "") for l in self.logs))
+
     # --- 8. C5 + #13: ready-to-merge still outranks review-recheck ---------------------
     def test_ready_to_merge_outranks_review_recheck(self):
         self.assertEqual(scan.phase_from_labels(["bugfix", "factory:review-recheck",

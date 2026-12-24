@@ -131,6 +131,29 @@ APPROVE_TRIAGE = "factory:approve-triage"
 APPROVE_SPEC = "factory:approve-spec"
 REVIEW_RECHECK = "factory:review-recheck"
 BOT_MARKER = "<!-- factory-bot -->"     # comments the pipeline posts must carry this
+STAGE_NAMES = {"triage", "spec", "coding", "review", "review-recheck", "adversary"}
+
+
+def stage_from_action(action):
+    """Stage carried by orphan-/empty-/rerun- actions. Splitting on '-' would turn
+    `rerun-review-recheck` into `review`, so strip the prefix and drop any ->target."""
+    for prefix in ("orphan-", "empty-", "rerun-"):
+        if action.startswith(prefix):
+            return action[len(prefix):].split("->")[0].split(":")[0]
+    return ""
+
+
+def run_budget(cfg, stage):
+    """Wall-clock seconds for one worker run. `--run-budget` expires mid-stage: #23's adversary
+    died at 420s having accepted every finding and written no patch, so the budget has to be
+    settable per stage instead of hardcoded."""
+    w = cfg.get("worker") or {}
+    over = cfg.get("run_budget_overrides") or {}
+    if not isinstance(over, dict):
+        over = {}
+    return int(over.get(stage) or cfg.get("run_budget") or w.get("run_budget") or 420)
+
+
 PING_MARKER = "<!-- factory-bot ping -->"  # escalation notices: pipeline-authored, so they can
                                           # never read as an owner command, but NOT stage
                                           # evidence - a ping must not invalidate the owner's
@@ -487,7 +510,7 @@ def latest_owner_comment(repo, num, gate_owner, limit=1200):
     return ""
 
 
-def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
+def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix, rerun_prefix=""):
     """Latest gate signal authored by the gate owner, matched exactly.
 
     The factory posts comments with the same account as the owner (gh uses their token),
@@ -528,6 +551,17 @@ def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
             cont = body.split("\n", 1)[1].strip() if "\n" in body else ""
             notes = " ".join(x for x in (rest, cont) if x)
             signals.append(("revise:" + notes, c.get("id")))
+        elif rerun_prefix and first.startswith(rerun_prefix.lower()):
+            # "factory: rerun <stage>[: <scope>]" forces that stage as attempt n+1 even when
+            # the phase is not in-flight; <scope> splits the work across attempts.
+            rest = first_raw[len(rerun_prefix):].strip()
+            stage, _sep, notes = rest.partition(":")
+            stage = stage.strip().lower()
+            if stage not in STAGE_NAMES:
+                continue                                   # unknown stage: not a command
+            tail = " ".join(body.splitlines()[1:]).strip()
+            scope = " ".join(x for x in (notes.strip(), tail) if x)
+            signals.append((f"rerun:{stage}:{scope}", c.get("id")))
         else:
             for name, text in approve_comments.items():
                 if text and first == text.lower():
@@ -796,7 +830,8 @@ def scan_issues(cfg, repos, led):
                     if rec:
                         approved[stage] = True
                         approval_meta[stage] = rec
-            sig = gate_comment(repo, num, gate_owner, approve, cfg.get("revise_prefix", ""))
+            sig = gate_comment(repo, num, gate_owner, approve, cfg.get("revise_prefix", ""),
+                               cfg.get("rerun_prefix", ""))
 
             # prune/stage/thread ids travel with the item (#23 C2/C3/C5); main() applies the
             # prune only after the transition's spawn actually succeeded.
@@ -902,6 +937,19 @@ def scan_issues(cfg, repos, led):
                         if age > limit and run_output_idle(entry, limit):
                             action = f"stale-{stage}->{BLOCKED}"
                 led[key] = entry          # pid_state cached; never affects the digest
+
+            # The owner can force a stage that is not in flight -- e.g. an attempt that expired
+            # its run budget, removed its own lock and recommended a rerun or a split. Without
+            # this the item sits at `review none` forever.
+            if sig and str(sig[0]).startswith("rerun:"):
+                _rest = str(sig[0])[6:]
+                _rstage, _sep, _scope = _rest.partition(":")
+                if _rstage in STAGE_NAMES and not phase.endswith("-in-flight"):
+                    action = f"rerun-{_rstage}"
+                    entry["scope"] = _scope.strip()
+                    entry["rerun_signal_id"] = sig[1]
+                    led[key] = entry
+
             lines.append(f"{key} {phase} {action}")
             if action != "none":
                 work.append({"key": key, "repo": repo, "number": num, "phase": phase,
@@ -1159,10 +1207,12 @@ def bump_finding_rounds(entry, ids):
 
 
 def over_budget(entry, ids, limit):
-    """Thread ids whose rounds already exceed limit (#23 C5): a finding re-raised past the
-    rebuttal budget escalates instead of spawning another recheck."""
+    """Thread ids whose rounds already reach limit (#23 C5): a finding re-raised past the
+    rebuttal budget escalates instead of spawning another recheck. Rounds are bumped at each
+    recheck spawn, so rounds == limit means the budget is spent - `> limit` would allow a
+    (limit + 1)-th recheck and escalate only one round later (adversary F1)."""
     rounds = entry.get("finding_rounds") or {}
-    return sorted(str(i) for i in ids or [] if int(rounds.get(str(i), 0)) > limit)
+    return sorted(str(i) for i in ids or [] if int(rounds.get(str(i), 0)) >= limit)
 
 
 def _keep_labels(cfg):
@@ -1208,6 +1258,20 @@ def prune_consumed(cfg, item, led):
     led[item["key"]] = {**led.get(item["key"], {}), "labels_pruned": targets}
     print(f"PRUNED {item['key']} {' '.join(targets)}", file=sys.stderr)
     return True, "pruned " + " ".join(targets)
+
+
+def release_lock(key, repo, num, label, stage):
+    """Release a lock label and never swallow the failure (#23 F5, same reporting shape as
+    prune_consumed and the merge teardown). A failed removal leaves factory:working-* present,
+    which outranks factory:blocked / factory:escalated in phase_from_labels, so the item re-stales
+    every tick with no trace: the failure goes to stderr + a kind=prune job-log line. -> (ok, msg).
+    """
+    ok, msg = remove_label(repo, num, label)
+    if not ok:
+        log_progress({"kind": "prune", "item": key, "stage": stage, "status": "fail",
+                      "worker": "none", "error": f"release {label}: {str(msg)[:200]}"})
+        print(f"PRUNE-FAIL {key} release {label}: {str(msg)[:200]}", file=sys.stderr)
+    return ok, msg
 
 
 def run_window_end(entry):
@@ -1276,8 +1340,14 @@ def _forge_escalate(cfg, key, repo, num, stage, forged, entry, led):
     the gate owner. Tick-only writes -- a worker can never satisfy this by labelling itself, and
     it never touches approve-* the way a worker would. Returns the digest action."""
     if forged:
-        remove_labels(repo, num, forged)             # #23 C1: the single removal primitive
-    remove_label(repo, num, f"factory:working-{stage}")
+        fok, fmsg = remove_labels(repo, num, forged)   # #23 C1: the single removal primitive
+        if not fok:                                    # #23 F5: a swallowed strip re-labels next tick
+            log_progress({"kind": "prune", "item": key, "stage": stage, "status": "fail",
+                          "worker": "none",
+                          "error": f"strip forged {' '.join(forged)}: {str(fmsg)[:200]}"})
+            print(f"PRUNE-FAIL {key} strip forged {' '.join(forged)}: {str(fmsg)[:200]}",
+                  file=sys.stderr)
+    release_lock(key, repo, num, f"factory:working-{stage}", stage)   # #23 C1 + F5
     add_label(repo, num, ESCALATED)
     _post_comment(repo, num,
                   f"Stage {stage} applied {', '.join(forged)} inside its own run window "
@@ -1392,6 +1462,10 @@ def spawn_stage_worker(cfg, item, led):
                                cfg.get("gate_owner", "aethen22"))
     if ctx:
         notes += f"\nLatest owner comment on the issue (guidance, not a command):\n{ctx}"
+    scope = (entry.get("scope") or "").strip()
+    if scope:
+        notes += (f"\nScope this attempt to exactly: {scope}. Deliver only that part; leave "
+                  f"the remainder for the next attempt, and say so in your report.")
     identity = (
         f"You are attempt {attempt} for stage {stage} for {key}. The ledger entry under "
         f"state/ledger.json[\"{key}\"] describes YOU, including its pid - it is not an in-flight "
@@ -1429,7 +1503,7 @@ def spawn_stage_worker(cfg, item, led):
     try:
         proc = subprocess.Popen(
             ["hermes", "chat", "--query-file", prompt_path.replace("\\", "/"),
-             "--oneshot", "-s", "software-factory", "--run-budget", "420"],
+             "--oneshot", "-s", "software-factory", "--run-budget", str(run_budget(cfg, stage))],
             stdout=open(out_path, "w", encoding="utf-8"), stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, start_new_session=True, cwd=work_dir)
     except Exception as e:                                  # noqa: BLE001
@@ -1708,14 +1782,14 @@ def _review_gate(cfg, repo, num, labels, entry, phase):
             _escalate_label(key, ESCALATED)
             _post_comment(repo, num,
                           f"Review recheck budget reached for thread id(s) {', '.join(over)} "
-                          f"(max_review_turns={limit}): that finding was re-raised past the "
-                          f"limit, so no further recheck was spawned. {ESCALATED} added - "
+                          f"(max_review_turns={limit}): that finding already spent its rebuttal "
+                          f"budget, so no further recheck was spawned. {ESCALATED} added - "
                           f"decide whether to fix the finding, withdraw it, or abort.",
                           suffix="review-turns-ping", marker=PING_MARKER)
             log_progress({"kind": "review-turns", "item": key, "stage": "review-recheck",
                           "status": "escalated", "worker": "none",
-                          "error": f"threads {','.join(over)} exceed {limit} rounds"})
-            print(f"REVIEW-TURNS {key} threads {','.join(over)} > {limit}: escalated, no spawn",
+                          "error": f"threads {','.join(over)} reach {limit} rounds"})
+            print(f"REVIEW-TURNS {key} threads {','.join(over)} >= {limit}: escalated, no spawn",
                   file=sys.stderr)
             return "review-turns->escalated", None, ids
         return "adversary-delivered->recheck-review", "review-recheck", ids
@@ -1942,13 +2016,17 @@ def main():
     cleaned = []
     merges = []
     for item in work:
-        if item["action"].startswith(("orphan-", "empty-")):
+        if item["action"].startswith(("orphan-", "empty-", "rerun-")):
             stage = stage_from_action(item["action"])
             if item["action"].startswith("empty-"):
                 log_progress({"kind": "respawn", "item": item["key"], "stage": stage,
                               "status": "fail", "worker": "none",
                               "error": "footer present, deliverable missing",
                               "attempt": next_attempt(led.get(item["key"], {}), stage)})
+            elif item["action"].startswith("rerun-"):
+                log_progress({"kind": "rerun", "item": item["key"], "stage": stage,
+                              "status": "requested", "worker": "none",
+                              "note": (led.get(item["key"], {}).get("scope") or "full stage")})
             else:
                 # scan->spawn is not atomic: re-probe before respawning an orphan.
                 rok, rmsg = reverify_before_spawn(cfg, item["key"], led, stage)
@@ -1971,13 +2049,31 @@ def main():
             ok, msg = spawn_stage_worker(cfg, item, led)
             spawned.append({"key": item["key"], "ok": ok, "msg": msg})
             if not ok:
+                if str(msg).startswith("attempt cap reached"):
+                    # A transition spawn at the cap has no worker behind the lock we just added.
+                    # Rolling it back leaves the item in await-triage-approval / await-spec-approval
+                    # and re-fires the same transition every tick with no job-log line (#23 F2):
+                    # terminalise it like the in-flight cap path instead.
+                    release_lock(item["key"], item["repo"], item["number"], lock, stage)
+                    add_label(item["repo"], item["number"], BLOCKED)
+                    led[item["key"]] = {**led.get(item["key"], {}), "phase": "blocked",
+                                        "lock": None}
+                    log_progress({"kind": "stage", "item": item["key"], "stage": stage,
+                                  "status": "blocked", "worker": "none",
+                                  "error": f"attempt cap reached on transition, needs you"})
+                    capped.append(item["key"])
+                    print(f"CAPPED {item['key']} {stage}: {str(msg)[:200]}", file=sys.stderr)
+                    continue
                 # Nothing was consumed: undo the lock we added so the item keeps its prior
                 # state and the next tick retries (#23 C2). Re-probe first - if a worker is
                 # live for this stage, its lock stays, exactly like reverify_before_spawn.
                 rok2, _r2 = reverify_before_spawn(cfg, item["key"], led, stage)
                 if rok2:
-                    remove_label(item["repo"], item["number"], lock)
-                    print(f"LOCK-ROLLBACK {item['key']} {lock}: {str(msg)[:200]}", file=sys.stderr)
+                    lok2, lmsg2 = release_lock(item["key"], item["repo"], item["number"],
+                                               lock, stage)   # #23 C1 + F5
+                    if lok2:
+                        print(f"LOCK-ROLLBACK {item['key']} {lock}: {str(msg)[:200]}",
+                              file=sys.stderr)
                 continue
             pok, pmsg = prune_consumed(cfg, item, led)
             print(f"PRUNE {item['key']} ok={pok} {pmsg}", file=sys.stderr)
@@ -1995,7 +2091,8 @@ def main():
             reason = ("lock label with no run_started_at and no live pid"
                       if item["action"].startswith("stale-orphan-")
                       else "run exceeded stale_working_minutes")
-            remove_label(item["repo"], item["number"], f"factory:working-{stage}")   # #23 C1
+            release_lock(item["key"], item["repo"], item["number"],
+                         f"factory:working-{stage}", stage)   # #23 C1 + F5
             add_label(item["repo"], item["number"], BLOCKED)
             led[item["key"]] = {**led.get(item["key"], {}), "phase": "blocked", "lock": None}
             log_progress({"kind": "stage", "item": item["key"], "stage": stage,
@@ -2003,7 +2100,8 @@ def main():
             capped.append(item["key"])
         elif item["action"].startswith("cap-"):
             stage = stage_from_action(item["action"])
-            remove_label(item["repo"], item["number"], f"factory:working-{stage}")   # #23 C1
+            release_lock(item["key"], item["repo"], item["number"],
+                         f"factory:working-{stage}", stage)   # #23 C1 + F5
             add_label(item["repo"], item["number"], BLOCKED)
             led[item["key"]] = {**led.get(item["key"], {}), "phase": "blocked", "lock": None}
             log_progress({"kind": "stage", "item": item["key"], "stage": stage,
