@@ -836,11 +836,17 @@ def scan_issues(cfg, repos, led):
                 elif not started:
                     action = f"stale-orphan-{stage}"
                 else:
-                    age = (datetime.now(timezone.utc) -
-                           datetime.fromisoformat(started)).total_seconds() / 60
-                    limit = int(cfg.get("stale_working_minutes", 40))
-                    if age > limit and run_output_idle(entry, limit):
-                        action = f"stale-{stage}->{BLOCKED}"
+                    started_dt = _utc(started)
+                    if started_dt is None:
+                        # Unparseable stamp: age is UNKNOWN, so stay in-flight. Never raise,
+                        # never stale->blocked on a stamp we cannot measure (#16 C4).
+                        action = "none"
+                    else:
+                        age = (datetime.now(timezone.utc) -
+                               started_dt).total_seconds() / 60
+                        limit = int(cfg.get("stale_working_minutes", 40))
+                        if age > limit and run_output_idle(entry, limit):
+                            action = f"stale-{stage}->{BLOCKED}"
                 led[key] = entry          # pid_state cached; never affects the digest
             lines.append(f"{key} {phase} {action}")
             if action != "none":
@@ -916,7 +922,7 @@ def scan_projects(cfg, led):
 
 def log_progress(event):
     """Append-only job log, one JSON line per event. Read by scripts/daily-review.py."""
-    event.setdefault("ts", datetime.now(timezone.utc).isoformat())
+    event.setdefault("ts", utc_now())
     try:
         os.makedirs(os.path.dirname(PROGRESS), exist_ok=True)
         with open(PROGRESS, "a", encoding="utf-8") as fh:
@@ -1070,7 +1076,7 @@ def run_window_end(entry):
             return datetime.fromtimestamp(os.path.getmtime(out), timezone.utc).isoformat()
         except OSError:
             pass
-    return datetime.now(timezone.utc).isoformat()
+    return utc_now()
 
 
 def forged_labels_in_window(cfg, repo, num, started_iso, end_iso):
@@ -1138,14 +1144,30 @@ def _forge_escalate(cfg, key, repo, num, stage, forged, entry, led):
     return f"forge-{stage}"
 
 
+def utc_now():
+    """Single source for every timestamp this process writes. UTC-aware by construction;
+    never the host local clock (TZ/LC_TIME cannot leak a future stamp) (#16 C1)."""
+    return datetime.now(timezone.utc).isoformat()
+
+
 def _utc(ts):
-    """Parse an ISO timestamp into an aware datetime; None when unusable."""
+    """Parse an ISO timestamp into an aware datetime; None when unusable.
+
+    A stamp that parses but is NAIVE is treated as UTC (#16 C2), never rejected: the
+    orchestrator hand-writes state/ledger.json, and a naive stamp with a +00:00 suffix on a
+    UTC+1 host used to fail the delivery lower bound and respawn finished work. An aware stamp
+    is returned unchanged. No clock comparison here - pure parser, so run_window_end() and
+    forged_labels_in_window() semantics are untouched.
+    """
     if not ts:
         return None
     try:
-        return _parse_ts(ts)
+        parsed = _parse_ts(ts)
     except ValueError:
         return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def stage_delivered(cfg, repo, num, stage, labels, entry):
@@ -1157,9 +1179,10 @@ def stage_delivered(cfg, repo, num, stage, labels, entry):
     if stage == "triage":
         return "factory:awaiting-approval" in labels
     if stage == "spec":
-        started = _utc(entry.get("run_started_at"))
+        raw = entry.get("run_started_at")
+        started = _utc(raw)
         if started is None:
-            return True
+            return True                      # unusable stamp never respawns (#16 C3)
         ok, comments = gh_json_pages(
             ["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments",
              "--jq", '[.[] | select(.body | contains("<!-- factory-bot -->"))]'])
@@ -1167,6 +1190,14 @@ def stage_delivered(cfg, repo, num, stage, labels, entry):
             return True
         if not isinstance(comments, list):
             return True
+        if started > _utc(utc_now()):
+            # Future stamp: it cannot be a lower bound, so ordering is unverifiable. Drop the
+            # bound, collect on any bot-marked comment, and report the anomaly to the job log -
+            # never to the digest, which must stay byte-stable (#16 C3).
+            log_progress({"kind": "stamp-anomaly", "item": f"{repo}#{num}", "stage": stage,
+                          "run_started_at": raw, "now": utc_now(),
+                          "reason": "future stamp: delivery lower bound skipped"})
+            return bool(comments)
         for c in comments:
             created = _utc(c.get("created_at"))
             if created is not None and created >= started:
@@ -1258,7 +1289,7 @@ def spawn_stage_worker(cfg, item, led):
                   "pid": proc.pid, "run_out": out_path,
                   "attempt_pids": attempt_pids,
                   "worktree": wt_path,
-                  "run_started_at": datetime.now(timezone.utc).isoformat()})
+                  "run_started_at": utc_now()})
     led[key] = entry
     log_progress({"kind": "spawn", "item": key, "stage": stage, "status": "ok",
                   "worker": "strata", "attempt": attempt,

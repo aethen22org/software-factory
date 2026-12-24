@@ -23,6 +23,7 @@ Location precedence: FACTORY_PROGRESS env -> config.yaml paths.progress -> deriv
 this script's directory. No machine path in source; a missing config fails naming what was tried.
 """
 import argparse
+import importlib.util
 import json
 import os
 import sys
@@ -30,6 +31,17 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import factory_config                                 # noqa: E402
+
+
+def _utc_now():
+    """UTC stamp from factory-scan.utc_now() — one definition (#16 C1). The hyphenated
+    filename needs importlib; factory-scan resolves locations only in main(), so importing
+    it here has no side effects."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "factory-scan.py")
+    spec = importlib.util.spec_from_file_location("factory_scan", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.utc_now()
 
 
 def _derived_repo_root():
@@ -88,7 +100,7 @@ def main():
     p.add_argument("--approved-at", default="")
     a = p.parse_args()
     event = {
-        "ts": datetime.now(timezone.utc).isoformat(),
+        "ts": _utc_now(),
         "kind": a.kind,
         "item": a.item,
         "stage": a.stage,
