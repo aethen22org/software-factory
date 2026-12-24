@@ -33,6 +33,8 @@ Scope is derived each tick (`gh repo list aethen22` + `gh api orgs/aethen22org/r
 
 Every stage run must log itself (`python scripts/factory-log.py --item … --stage … --status … --duration … --worker …`). The daily job (`software-factory-daily-review`, 9am) runs `daily-review.py` on that log, files up to three improvement issues in this repo with the evidence quoted, commits the log, and pushes. Those issues travel through the same pipeline, so an upgrade needs your approval tags; after a merge the tick runs `sync-runtime.py` so the runtime picks it up.
 
+Config discovery accepts only a factory config — one that declares `owners` or `gate_owner` — so a runtime copy can never read Hermes' own `config.yaml`. `sync-runtime.py` **generates** `$HERMES_HOME/scripts/factory-config.yaml` from the merged `config.yaml`; never hand-edit that marker, edit the repo's `config.yaml` instead. To point the factory at another host use the override env vars (`FACTORY_REPO`, `FACTORY_CONFIG`, `FACTORY_LEDGER`, `FACTORY_PROGRESS`, `HERMES_HOME`), which still beat the `paths:` block; `sync-runtime.py --check` reports `MARKER-DRIFT` / `MARKER-MISSING` for the marker without refusing.
+
 ## 3. Tag taxonomy
 
 Work type + complexity (set by triage): `enhancement`, `bugfix`, `complexity-low`, `complexity-medium`, `complexity-high`.
