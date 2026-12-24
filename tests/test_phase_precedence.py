@@ -349,7 +349,12 @@ class PrecedenceTest(unittest.TestCase):
                      events=[{"event": "labeled", "label": {"name": "factory:approve-merge"},
                               "actor": {"login": "Aethen22"}, "created_at": "2026-12-24T09:00:00Z"}],
                      prs=[{"number": 7, "headRefName": "factory-software-factory-1"}],
-                     pr_view={"reviewThreads": [{"isResolved": False}]})
+                     # #20: threads come from gh api repos/<repo>/pulls/<pr>/comments, not
+                     # gh pr view --json reviewThreads (GraphQL-only, unsupported by gh REST).
+                     # Same scenario, fed through the read the code now performs.
+                     comments=[{"id": 11, "path": "scripts/factory-scan.py",
+                                "line": 10, "body": "open finding",
+                                "in_reply_to_id": None}])
         led = {KEY: {"phase": "await-merge", "branch": "factory-software-factory-1"}}
         ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), led)
         self.assertFalse(ok)
