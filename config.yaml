@@ -51,6 +51,7 @@ approve_comments:
   merge: "factory: approve merge"
   abort: "factory: abort"
 revise_prefix: "factory: revise"      # factory: revise triage: <notes>
+rerun_prefix: "factory: rerun"        # factory: rerun adversary: F1+F2+F5 -- forces attempt n+1
 
 # Labels a stage in flight carries; the scan skips items holding one.
 working_labels:
@@ -66,3 +67,13 @@ worker:
   coding: codex                      # Codex CLI inside Hermes
   routing: gpt-when-tokens-else-strata   # GPT when quota available, Strata local otherwise
   small_task: strata-subagent
+
+# Wall-clock seconds per worker run (--run-budget). Top level on purpose: the stdlib config
+# parser flattens nested maps, so `worker.run_budget_overrides.coding` would hoist `coding`
+# into `worker` and clobber `coding: codex`.
+run_budget: 420
+run_budget_overrides:
+  spec: 900
+  coding: 1500
+  review: 600
+  adversary: 1500
