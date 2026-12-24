@@ -216,7 +216,10 @@ def default_files(repo_root, default):
                                      "scripts", "skills/software-factory"])
     if not ok:
         raise GitError(f"cannot list {default}: git ls-tree failed ({out})")
-    return [line for line in out.splitlines() if line.strip()]
+    names = [line for line in out.splitlines() if line.strip()]
+    # Same prune as _walk_paths(): junk committed on the default branch must never be
+    # installed into the runtime, nor counted as a real changed blob (#9 review F1).
+    return [n for n in names if not any(part in JUNK_DIRS for part in n.split("/"))]
 
 
 def head_branch(repo_root):
@@ -268,7 +271,8 @@ def _tracked_paths(repo_root):
         if not ok:
             raise GitError(f"cannot list tracked files: git ls-files -- {prefix} failed ({txt})")
         out += [line for line in txt.splitlines() if line.strip()]
-    return out
+    # Junk never names a drift path, in either direction (same filter as default_files()).
+    return [p for p in out if not any(part in JUNK_DIRS for part in p.split("/"))]
 
 
 def _runtime_only(path, default_dirs):
