@@ -46,10 +46,15 @@ def make_repo(tmp):
     """Throwaway repo: branch main pushed to a bare origin, origin/HEAD wired up."""
     repo = os.path.join(tmp, "repo")
     os.makedirs(os.path.join(repo, "scripts"))
+    os.makedirs(os.path.join(repo, "scripts", "sub"))
     os.makedirs(os.path.join(repo, "skills", "software-factory"))
+    os.makedirs(os.path.join(repo, "skills", "software-factory", "references"))
     for path, blob in [("scripts/alpha.py", b"merged alpha\n"),
                        ("scripts/beta.py", b"merged beta\n"),
-                       ("skills/software-factory/SKILL.md", b"# merged skill\n")]:
+                       ("scripts/sub/deep.py", b"merged deep\n"),
+                       ("skills/software-factory/SKILL.md", b"# merged skill\n"),
+                       ("skills/software-factory/references/control-plane.md",
+                        b"# merged reference\n")]:
         with open(os.path.join(repo, *path.split("/")), "wb") as fh:
             fh.write(blob)
     with open(os.path.join(repo, "config.yaml"), "w", encoding="utf-8") as fh:
@@ -123,7 +128,9 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         p, _env = run_sync(self.repo, self.tmp, ["--check"])
         self.assertEqual(p.returncode, 0)
         out = dec(p.stdout)
-        self.assertIn("DRIFT scripts/alpha.py scripts/beta.py skills/software-factory/SKILL.md",
+        self.assertIn("DRIFT scripts/alpha.py scripts/beta.py scripts/sub/deep.py "
+                      "skills/software-factory/SKILL.md "
+                      "skills/software-factory/references/control-plane.md",
                       out)                     # runtime empty -> everything is drift
         self.assertNotIn("DRIFT none", out)
         run_sync(self.repo, self.tmp)          # sync from blobs
@@ -208,7 +215,10 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         self.assertEqual(rows[0]["kind"], "sync")
         self.assertTrue(rows[0]["note"].startswith("copied "))
         self.assertEqual(rows[0]["note"], f"copied scripts/alpha.py scripts/beta.py "
-                                          f"skills/software-factory/SKILL.md from {sha}")
+                                          f"scripts/sub/deep.py "
+                                          f"skills/software-factory/SKILL.md "
+                                          f"skills/software-factory/references/control-plane.md "
+                                          f"from {sha}")
         run_sync(self.repo, self.tmp)          # nothing to copy now
         rows2 = [json.loads(l) for l in open(env["FACTORY_PROGRESS"], encoding="utf-8") if l.strip()]
         self.assertEqual(rows2[1]["note"], f"unchanged from {sha}")
@@ -431,6 +441,93 @@ class WorkerWorktreeTest(unittest.TestCase):
         self.assertEqual(len(fails), 1)
         self.assertEqual(fails[0]["status"], "fail")
         self.assertTrue(os.path.isdir(wt))                 # failure logged, scan kept going
+
+
+class NestedRuntimeWalkTest(unittest.TestCase):
+    """#9: nested blobs install at depth, and the runtime walk prunes junk directories so a
+    cached .py or a hand-placed .git inside the runtime can never refuse sync forever."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fsf-sync9-")
+        self.repo = make_repo(self.tmp)
+        self.rt = os.path.join(self.tmp, "hermes", "scripts")
+        self.skill = os.path.join(self.tmp, "hermes", "skills", "software-factory")
+
+    def test_nested_blob_is_drift_before_any_copy(self):
+        p, _env = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        out = dec(p.stdout)
+        self.assertIn("DRIFT", out)
+        self.assertIn("skills/software-factory/references/control-plane.md", out)
+        self.assertIn("scripts/sub/deep.py", out)
+        self.assertFalse(os.path.isfile(os.path.join(self.skill, "references",
+                                                     "control-plane.md")))  # check writes nothing
+        self.assertFalse(os.path.isfile(os.path.join(self.rt, "sub", "deep.py")))
+
+    def test_nested_copy_mirrors_path_and_bytes(self):
+        p, _env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        for dst, blob_path in [(os.path.join(self.rt, "sub", "deep.py"), "scripts/sub/deep.py"),
+                               (os.path.join(self.skill, "references", "control-plane.md"),
+                                "skills/software-factory/references/control-plane.md")]:
+            self.assertTrue(os.path.isfile(dst), blob_path)
+            ok, blob = sync_mod._git(self.repo, ["show", f"origin/main:{blob_path}"])
+            self.assertTrue(ok, blob)
+            self.assertEqual(open(dst, "rb").read(), blob)
+        p2, _env2 = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p2.returncode, 0, dec(p2.stderr))
+        self.assertEqual(dec(p2.stdout).strip(), "DRIFT none")
+
+    def test_junk_dirs_in_runtime_are_neither_copied_nor_reported(self):
+        pyc = os.path.join(self.rt, "__pycache__")
+        os.makedirs(pyc)
+        with open(os.path.join(pyc, "alpha.pyc"), "wb") as fh:
+            fh.write(b"\x00cached\x00")
+        with open(os.path.join(pyc, "ghost.py"), "wb") as fh:
+            fh.write(b"byte-code cache, never installed content\n")
+        dotgit = os.path.join(self.rt, ".git")
+        os.makedirs(dotgit)
+        with open(os.path.join(dotgit, "HEAD"), "w", encoding="utf-8") as fh:
+            fh.write("ref: refs/heads/main\n")
+        p, _env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 0, dec(p.stderr))     # ghost.py must not block sync
+        p2, _env2 = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p2.returncode, 0, dec(p2.stderr))
+        out = dec(p2.stdout)
+        self.assertNotIn("__pycache__", out)
+        self.assertNotIn(".git", out)
+        self.assertNotIn("STRAY-RUNTIME", out)
+        self.assertEqual(out.strip(), "DRIFT none")
+        self.assertEqual(open(os.path.join(self.rt, "alpha.py"), "rb").read(), b"merged alpha\n")
+
+    def test_non_files_are_skipped_not_read(self):
+        os.makedirs(self.rt, exist_ok=True)
+        try:
+            os.symlink(os.path.join(self.rt, "definitely-missing-target"),
+                       os.path.join(self.rt, "broken-link.py"))
+        except OSError as e:
+            self.skipTest(f"symlinks unavailable on this host: {type(e).__name__}: {e}")
+        p, _env = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        self.assertNotIn("broken-link.py", dec(p.stdout))
+
+    def test_progress_note_lists_repo_relative_names(self):
+        sha = git(self.repo, "rev-parse", "origin/main")
+        p, env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        rows = [json.loads(l) for l in open(env["FACTORY_PROGRESS"], encoding="utf-8") if l.strip()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kind"], "sync")
+        self.assertIn("scripts/sub/deep.py", rows[0]["note"])
+        self.assertIn("skills/software-factory/references/control-plane.md", rows[0]["note"])
+        self.assertIn(sha, rows[0]["note"])
+        run_sync(self.repo, self.tmp)              # nothing to copy now
+        rows2 = [json.loads(l) for l in open(env["FACTORY_PROGRESS"], encoding="utf-8") if l.strip()]
+        self.assertEqual(rows2[-1]["note"], f"unchanged from {sha}")
+        # sync_env keeps the real logs/progress.jsonl untouched
+        real = os.path.join(ROOT, "logs", "progress.jsonl")
+        if os.path.isfile(real):
+            self.assertNotIn(sha, open(real, encoding="utf-8").read())
 
 
 if __name__ == "__main__":

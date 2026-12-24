@@ -28,6 +28,10 @@ SOURCE_DIRS = [
     ("skills/software-factory", "skill_dir"),
 ]
 
+# Runtime directories that are never installed content: byte-code caches and git metadata.
+# The runtime walk prunes them so a cached .py can never look like STRAY-RUNTIME (#9).
+JUNK_DIRS = {"__pycache__", ".git"}
+
 
 class SyncRefusedError(RuntimeError):
     """Sync would write from a checkout that is not the default branch, or would install
@@ -233,11 +237,21 @@ def _dest_prefix(name):
 
 
 def _walk_paths(base):
-    """Repo/runtime-relative-ish file list under base, forward slashes."""
+    """Regular files under base, paths relative to base with forward slashes.
+
+    Junk dirs (JUNK_DIRS) are pruned via dirs[:] so os.walk never descends into them and
+    they are never reported: byte-code caches and .git are not installed content, so a
+    cached ghost.py must not reach STRAY-RUNTIME and refuse sync forever (#9). followlinks
+    stays False, and os.path.isfile() skips a broken symlink instead of reading it.
+    """
     out = []
-    for root, _dirs, files in os.walk(base):
+    for root, dirs, files in os.walk(base, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in JUNK_DIRS]
         for f in files:
-            out.append(os.path.relpath(os.path.join(root, f), base).replace("\\", "/"))
+            full = os.path.join(root, f)
+            if not os.path.isfile(full):
+                continue
+            out.append(os.path.relpath(full, base).replace("\\", "/"))
     return out
 
 
