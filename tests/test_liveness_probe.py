@@ -290,6 +290,133 @@ class ProbeTest(unittest.TestCase):
         entry = {"run_out": out.replace("/", "\\")}
         self.assertTrue(fs.run_finished(entry))
 
+    # --- issue #12: attempt-based duplicates, idle-gated stale, dead-pid guard ---
+
+    def test_one_worker_three_pids_is_not_a_duplicate(self):
+        """Regression (#6): bash wrapper + hermes.exe + inner bash are ONE attempt, so a
+        healthy worker must never look like several and never reach factory:escalated."""
+        proc = _sleep_child()
+        try:
+            led = {KEY: {"pid": proc.pid, "coding_attempt": 2, "phase": "coding-in-flight",
+                         "attempt_pids": {"coding-2": proc.pid},
+                         "windows_pids": [proc.pid + 1, proc.pid + 2]}}
+            self.assertEqual(list(fs._attempt_pids(led[KEY], "coding")), [2])
+            self.assertEqual(len(fs._duplicate_attempts(led[KEY], "coding")), 1)
+            self.assertEqual(fs._candidate_pids(led[KEY], "coding"),
+                             [proc.pid, proc.pid + 1, proc.pid + 2])
+            ok, msg = fs.reverify_before_spawn(CFG, KEY, led, "coding")
+            self.assertFalse(ok)
+            self.assertIn("live/unknown", msg)
+            self.assertNotIn("duplicate", msg)
+            self.assertEqual(self._dup_lines(), [])
+            self.assertNotIn("duplicate_pid", led[KEY])
+        finally:
+            for p in (proc,):
+                p.terminate()
+                p.wait()
+
+    def test_two_real_attempts_reported_by_attempt_number(self):
+        a, b = _sleep_child(), _sleep_child()
+        try:
+            led = {KEY: {"pid": b.pid, "coding_attempt": 3, "phase": "coding-in-flight",
+                         "attempt_pids": {"coding-2": a.pid, "coding-3": b.pid}}}
+            dup = fs._duplicate_attempts(led[KEY], "coding")
+            self.assertEqual(sorted(dup), [2, 3])
+            ok, msg = fs.reverify_before_spawn(CFG, KEY, led, "coding")
+            self.assertFalse(ok)
+            self.assertIn("attempts [2, 3]", msg)          # by attempt, never by raw pid count
+            self.assertEqual(led[KEY]["duplicate_pid"], a.pid)
+            self.assertEqual(len(self._dup_lines()), 1)    # first occurrence: logged, not escalated
+        finally:
+            for p in (a, b):
+                p.terminate()
+                p.wait()
+
+    def _scan_coding(self, led):
+        """scan_issues() against a stubbed gh: one issue with factory:working-coding."""
+        def fake_run(args, timeout=60):
+            if len(args) > 2 and args[1] == "api" and any("/issues" in a for a in args):
+                return True, [{"number": 5, "pull_request": None,
+                               "labels": [{"name": "factory:working-coding"}],
+                               "user": {"login": "aethen22"}}]
+            return True, None
+        old_run, old_probe = fs.run, fs.probe_pid
+        fs.run = fake_run
+        fs.probe_pid = lambda pid: (fs.PROBE_UNKNOWN, "no synchronizable handle")
+        try:
+            lines, work = fs.scan_issues(CFG, ["aethen22org/software-factory"], led)
+        finally:
+            fs.run, fs.probe_pid = old_run, old_probe
+        return lines, work
+
+    def _old_start(self, minutes=41):
+        return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+
+    def test_growing_output_is_never_stale(self):
+        """Regression (#6 blocked at 40 min while its transcript grew): age alone must not block."""
+        out = os.path.join(self.tmp, "coding-2.out")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("still working, no footer\n")        # no session footer -> not collected
+        led = {KEY: {"pid": 999999, "run_started_at": self._old_start(), "run_out": out}}
+        self.assertFalse(fs.run_output_idle(led[KEY], 40))
+        lines, work = self._scan_coding(led)
+        self.assertEqual(lines, [f"{KEY} coding-in-flight none"])
+        self.assertEqual(work, [])
+        self.assertNotIn(f"stale-coding->{fs.BLOCKED}", lines[0])
+
+    def test_idle_output_is_stale(self):
+        out = os.path.join(self.tmp, "coding-3.out")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("last write 41 minutes ago\n")
+        past = time.time() - 41 * 60
+        os.utime(out, (past, past))
+        led = {KEY: {"pid": 999999, "run_started_at": self._old_start(), "run_out": out}}
+        self.assertTrue(fs.run_output_idle(led[KEY], 40))
+        lines, _work = self._scan_coding(led)
+        self.assertIn(f"stale-coding->{fs.BLOCKED}", lines[0])
+
+    def test_missing_output_counts_idle(self):
+        led = {KEY: {"pid": 999999, "run_started_at": self._old_start(),
+                     "run_out": os.path.join(self.tmp, "gone.out")}}
+        self.assertTrue(fs.run_output_idle(led[KEY], 40))
+
+    def test_unknown_probe_is_alive_not_duplicate(self):
+        """A probe failure is UNKNOWN (treated alive): one attempt, no duplicate, and the
+        idle gate still holds — an old-but-productive run must never be blocked."""
+        proc = _sleep_child()
+        old_probe = fs.probe_pid
+        try:
+            led = {KEY: {"pid": proc.pid, "coding_attempt": 1,
+                         "run_started_at": self._old_start(),
+                         "run_out": os.path.join(self.tmp, "coding-1.out"),
+                         "phase": "coding-in-flight"}}
+            with open(led[KEY]["run_out"], "w", encoding="utf-8") as fh:
+                fh.write("output growing\n")
+            fs.probe_pid = lambda pid: (fs.PROBE_UNKNOWN, "forced")
+            self.assertEqual(len(fs._duplicate_attempts(led[KEY], "coding")), 1)
+            ok, msg = fs.reverify_before_spawn(CFG, KEY, led, "coding")
+            self.assertFalse(ok)                      # UNKNOWN treated alive
+            self.assertNotIn("duplicate", msg)
+            self.assertEqual(self._dup_lines(), [])
+            lines, _work = self._scan_coding(led)
+            self.assertEqual(lines, [f"{KEY} coding-in-flight none"])   # idle gate holds
+        finally:
+            fs.probe_pid = old_probe
+            proc.terminate()
+            proc.wait()
+
+    def test_all_recorded_pids_dead_allows_spawn_without_exception(self):
+        """Regression: every recorded pid dead -> live_att empty -> max() raised ValueError
+        and killed the whole tick (observed 2026-12-24T02:04Z on #9/#10/#12)."""
+        dead = _exit_child(0)
+        dead.wait()
+        led = {KEY: {"pid": dead.pid, "coding_attempt": 1, "phase": "coding-in-flight",
+                     "attempt_pids": {"coding-1": dead.pid, "coding-2": dead.pid}}}
+        ok, msg = fs.reverify_before_spawn(CFG, KEY, led, "coding")   # must not raise
+        self.assertTrue(ok)
+        self.assertEqual(msg, "all recorded workers dead; spawn allowed")
+        self.assertEqual(self._dup_lines(), [])
+
     def test_no_kill_probe_outside_probe_pid(self):
         """os.kill(pid, 0) must live only inside probe_pid's POSIX branch."""
         path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
