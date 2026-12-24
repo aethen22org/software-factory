@@ -642,23 +642,63 @@ def probe_pid(pid):
     return PROBE_ALIVE, "signal 0 ok"
 
 
-def _candidate_pids(entry, stage):
-    """Every pid recorded for this key/stage: the current pid plus per-attempt pids."""
-    cands = []
-    pid = entry.get("pid")
-    # main's per-stage attempt API; a legacy entry's run_attempt still describes THIS pid,
-    # so it stays the ordering weight when no <stage>_attempt/stage key was recorded.
+def _attempt_pids(entry, stage):
+    """One pid per ATTEMPT of this stage. Duplicate detection must compare attempts, not raw
+    pids: `pid`, `attempt_pids["<stage>-<n>"]` and `windows_pids` all describe the same
+    process tree (bash wrapper + hermes.exe + inner bash), and counting them as separate
+    workers escalated #6 while its coding worker was healthy."""
+    by_attempt = {}
     att = stage_attempt(entry, stage) or int(entry.get("run_attempt") or 1)
-    if pid is not None:
-        cands.append((att, pid))
+    if entry.get("pid") is not None:
+        by_attempt[att] = entry["pid"]
     for k, v in (entry.get("attempt_pids") or {}).items():
         if k.startswith(f"{stage}-") and v is not None:
             try:
-                cands.append((int(k.split("-")[1]), v))
+                by_attempt.setdefault(int(k.split("-")[1]), v)
             except (IndexError, ValueError):
-                cands.append((0, v))
-    cands.sort(key=lambda t: t[0])
-    return [p for _n, p in cands]
+                # Not a real attempt number. next_attempt() never returns 0, so bucketing a
+                # malformed key ("coding-x") at 0 invented an attempt the orchestrator never
+                # spawned and fed a bogus number into the duplicate report (#12 F2).
+                continue
+    return dict(sorted(by_attempt.items()))
+
+
+def _candidate_pids(entry, stage):
+    """Every DISTINCT pid recorded for this stage, including the worker's own children.
+    Used for liveness only: a stage is alive when any of these is non-dead."""
+    pids = list(_attempt_pids(entry, stage).values())
+    for p in (entry.get("windows_pids") or []):
+        if p is not None and p not in pids:
+            pids.append(p)
+    return pids
+
+
+def run_output_idle(entry, minutes):
+    """True when the worker's output file has not been written for `minutes`. A live worker
+    that keeps producing output is never stale, no matter how long its run has lasted (#6
+    was blocked at 40 minutes while its transcript grew by hundreds of bytes per minute)."""
+    out = (entry.get("run_out") or "").replace("\\", "/")
+    if not os.path.isfile(out):
+        return True
+    age = (datetime.now(timezone.utc) -
+           datetime.fromtimestamp(os.path.getmtime(out), timezone.utc)).total_seconds() / 60
+    return age > minutes
+
+
+def _duplicate_attempts(entry, stage, states=None):
+    """Attempts whose recorded pid survived the probe. >=2 means two DISTINCT processes
+    really are running the same stage; 1 is normal even with three pids in the tree.
+    Collapsed by pid: one process recorded under two attempt numbers counts once, so a
+    respawn that re-recorded the wrapper pid cannot escalate (#12 F1).
+    `states` (pid -> probe verdict) reuses an already-computed probe (#12 F3)."""
+    atts = _attempt_pids(entry, stage)
+    live, seen = {}, set()
+    for a, p in atts.items():
+        verdict = states[p] if states is not None and p in states else probe_pid(p)
+        if verdict[0] != PROBE_DEAD and p not in seen:
+            seen.add(p)
+            live[a] = p
+    return live
 
 
 def _escalate_label(key, label):
@@ -700,22 +740,22 @@ def reverify_before_spawn(cfg, key, led, stage=None):
     cands = _candidate_pids(entry, stage)
     if not cands:
         return True, "no recorded worker"
-    probed = [(p, probe_pid(p)) for p in cands]
-    not_dead = [(p, st) for p, (st, _r) in probed if st != PROBE_DEAD]
-    if not not_dead:
-        return True, "all recorded workers dead"
-    alive = [p for p, st in not_dead if st == PROBE_ALIVE]
-    survivors = [p for p, _st in not_dead]
-    if len(survivors) >= 2:
-        # Two pids recorded for one key and both survived the probe. UNKNOWN counts: on
-        # this host no wait-state is obtainable, so ALIVE is never reported for a running
-        # process. Dead pids are excluded, so this cannot invent a duplicate.
-        newest, older = survivors[-1], survivors[0]
+    # Probe each DISTINCT pid once and hand the verdicts to the duplicate check instead
+    # of re-probing the same handles (#12 F3).
+    states = {p: probe_pid(p) for p in set(_attempt_pids(entry, stage).values())}
+    live_att = _duplicate_attempts(entry, stage, states)
+    if not live_att:
+        # Every recorded pid for this stage died: nothing to suppress. max() over an empty
+        # dict crashed the whole tick (ValueError: max() iterable argument is empty), seen
+        # 2026-12-24T02:04Z on #9/#10/#12 with three dead spec workers.
+        return True, "all recorded workers dead; spawn allowed"
+    if len(live_att) >= 2:
+        newest, older = live_att[max(live_att)], live_att[min(live_att)]
         _record_duplicate(key, stage, newest, older, entry, cfg)
         led[key] = entry
-        return False, f"duplicate live worker pid {older}; spawn suppressed"
-    p, st = not_dead[0]
-    return False, f"worker pid {p} live/unknown; spawn suppressed"
+        return False, f"duplicate live workers: attempts {sorted(live_att)}"
+    survivor = live_att.get(max(live_att)) or cands[-1]
+    return False, f"worker pid {survivor} live/unknown; spawn suppressed"
 
 
 def scan_issues(cfg, repos, led):
@@ -796,9 +836,9 @@ def scan_issues(cfg, repos, led):
                 else:
                     states = dict(probed)
                     state, reason = states.get(pid, (PROBE_UNKNOWN, "pid not probed"))
-                    alive = [p for p, (st, _r) in probed if st != PROBE_DEAD]
-                    if len(alive) >= 2:
-                        _record_duplicate(key, stage, alive[-1], alive[0], entry, cfg)
+                    dup = _duplicate_attempts(entry, stage, states)
+                    if len(dup) >= 2:
+                        _record_duplicate(key, stage, dup[max(dup)], dup[min(dup)], entry, cfg)
                 # UNKNOWN is treated as alive, never dead; a dead item needs every pid dead.
                 dead = bool(probed) and all(st == PROBE_DEAD for _p, (st, _r) in probed)
                 if state != entry.get("pid_state"):
@@ -843,7 +883,7 @@ def scan_issues(cfg, repos, led):
                     age = (datetime.now(timezone.utc) -
                            datetime.fromisoformat(started)).total_seconds() / 60
                     limit = int(cfg.get("stale_working_minutes", 40))
-                    if age > limit:
+                    if age > limit and run_output_idle(entry, limit):
                         action = f"stale-{stage}->{BLOCKED}"
                 led[key] = entry          # pid_state cached; never affects the digest
             lines.append(f"{key} {phase} {action}")
