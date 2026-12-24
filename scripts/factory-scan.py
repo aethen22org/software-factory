@@ -129,7 +129,10 @@ READY_TO_MERGE = "factory:ready-to-merge"
 APPROVE_MERGE = "factory:approve-merge"
 APPROVE_TRIAGE = "factory:approve-triage"
 APPROVE_SPEC = "factory:approve-spec"
-REVIEW_RECHECK = "factory:review-recheck"
+# No phase label for the reviewer recheck (#23 adversary F3). Nothing ever wrote
+# factory:review-recheck - the recheck transition adds only its lock - and the label is not in
+# the repo's label inventory, so porcelain gh issue edit cannot create it. The stage is
+# identified ONLY by factory:working-review-recheck -> review-recheck-in-flight.
 BOT_MARKER = "<!-- factory-bot -->"     # comments the pipeline posts must carry this
 STAGE_NAMES = {"triage", "spec", "coding", "review", "review-recheck", "adversary"}
 
@@ -425,10 +428,11 @@ def phase_from_labels(labels):
     # structurally unreachable while factory:review stayed on the issue.
     if READY_TO_MERGE in f:
         return "await-merge"
-    # review-recheck sits between ready-to-merge and review (#23 C5). #13's ordering is
-    # preserved: await-merge, and therefore approve-merge->merge, stays reachable.
-    if REVIEW_RECHECK in f:
-        return "review-recheck"
+    # #23 adversary F3: there is no factory:review-recheck phase label. The recheck transition
+    # writes only its lock (factory:working-review-recheck -> review-recheck-in-flight, matched
+    # by the working-* rule above), so this branch had no writer and the docs disagreed with the
+    # code. A stale/left-over factory:review-recheck now reads as plain `review`: #13's order
+    # holds (await-merge outranks the stage labels, so approve-merge->merge stays reachable).
     if REVIEW_LABEL in f:
         return "review"
     if "factory:coding" in f:
@@ -857,9 +861,11 @@ def scan_issues(cfg, repos, led):
                 action = "revise-spec"
             elif sig and sig[0] == "abort":
                 action = "abort"
-            elif phase in ("review", "review-recheck"):
+            elif phase == "review":
                 # The tick owns factory:ready-to-merge (#23 C4) and spawns a reviewer recheck
                 # when the adversary defended findings (#23 C5). Reads only, never a digest line.
+                # #23 F3: `review-recheck` is not a phase - the stage is only ever
+                # `review-recheck-in-flight` (its lock), handled by the in-flight branch below.
                 action, stage, seen_threads = _review_gate(cfg, repo, num, labels,
                                                            led.get(key, {}), phase)
             elif phase == "untracked":
@@ -1662,16 +1668,21 @@ def pr_checks(cfg, repo, pr):
     return True, "pass"
 
 
-def open_threads(cfg, repo, pr):
-    """Unresolved inline review threads -> (ok, count). Counted by THREAD identity: a top-level
-    inline review comment starts a thread and replies carry in_reply_to_id, so a thread with N
-    comments is ONE finding (#20 review F1). --json reviewThreads is GraphQL-only and fails on
-    gh's REST pr view (#20), so read the paginated api endpoint through gh_json_pages(), the
-    same machinery issue_events_actor_label() uses (spec 2).
+def thread_report(cfg, repo, pr):
+    """ONE read of repos/<repo>/pulls/<pr>/comments -> (ok, thread ids). Thread identity: a
+    top-level inline review comment starts a thread and replies carry in_reply_to_id, so the ids
+    are the top-level comments and len(ids) IS the open-thread count (#20 review F1).
+    #23 adversary F4 folds the ids out of that single read: open_threads() and thread_ids() each
+    GET the same endpoint per tick, so a review item cost 4 gh reads where the spec budgeted 3,
+    and the two reads could disagree if a comment landed between them. Same endpoint, same fold
+    rule, no new transport, never reviewThreads (#20).
     REST review comments carry no thread-resolution flag, so a thread resolved in the UI still
     counts as open. The error direction is over-count only, never under-count: an over-count
     escalates to the gate owner instead of merging (#13 s6), while an under-count would merge an
-    item that must wait. Unreadable reads fail closed."""
+    item that must wait. A payload entry we cannot attribute (not a dict, or a dict with no id)
+    becomes a synthetic key, so the count stays non-zero and the per-thread round budget still
+    escalates instead of looping forever. Unreadable reads fail closed: non-ok, non-list and
+    empty stdout never read as zero threads (spec 2)."""
     args = ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/comments"]
     ok, items = gh_json_pages(args)
     if not ok:
@@ -1687,15 +1698,31 @@ def open_threads(cfg, repo, pr):
             return False, f"review threads unreadable: {str(raw)[:200]}"
         if raw is None:
             return False, "review comments missing from api read"
-    threads = 0
+    ids = []
     for c in items:
         if not isinstance(c, dict):        # an object page is an over-count, not a zero
-            threads += 1
+            ids.append(f"unattributed-{len(ids)}")
             continue
         if c.get("in_reply_to_id"):
             continue                       # replies fold into their parent thread
-        threads += 1
-    return True, threads
+        cid = c.get("id")
+        ids.append(cid if cid is not None else f"unattributed-{len(ids)}")
+    return True, ids
+
+
+def open_threads(cfg, repo, pr):
+    """Unresolved inline review threads -> (ok, count), folded from thread_report()'s single
+    read (#23 F4). Count == len(ids): one per top-level inline comment, replies never open a
+    thread of their own. Fail-closed reason strings are unchanged (#20/#22 transport)."""
+    ok, ids = thread_report(cfg, repo, pr)
+    return (True, len(ids)) if ok else (False, ids)
+
+
+def thread_ids(cfg, repo, pr):
+    """Thread ids = thread identity, from thread_report()'s one read (#23 C5). Callers that need
+    count AND ids must call thread_report() directly - never both wrappers, that was the
+    duplicate read (#23 F4). No new transport, and never reviewThreads."""
+    return thread_report(cfg, repo, pr)
 
 
 def pr_mergeability(cfg, repo, pr):
@@ -1758,7 +1785,14 @@ def _review_gate(cfg, repo, num, labels, entry, phase):
     """C4 + C5 for review-phase items only - never a PR read for queued/triage/spec items.
     -> (action, stage, thread ids). Zero open threads + delivered adversary + MERGEABLE/CLEAN
     adds factory:ready-to-merge once; open threads drive a reviewer recheck, and a finding
-    re-raised past max_review_turns escalates instead of spawning."""
+    re-raised past max_review_turns escalates instead of spawning.
+    Cost: THREE gh reads per tick (#23 F4) - pr_for_issue, thread_report (count and ids from the
+    same comments read), pr_mergeability - because ready_to_merge() is handed the pr/threads it
+    would otherwise re-read.
+    #23 F6: this gate runs for the `review` phase only (phase_from_labels has no
+    `review-recheck` phase - see F3), so spec C4's `await-merge` case is not re-checked here:
+    that item already carries factory:ready-to-merge and the single-writer guard below never
+    re-adds it. Behaviourally identical, and the merge gate re-verifies independently."""
     key = f"{repo}#{num}"
     pok, pr, _merged = pr_for_issue(cfg, repo, num, entry)
     if not pok:
@@ -1766,15 +1800,13 @@ def _review_gate(cfg, repo, num, labels, entry, phase):
         log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
                       "worker": "none", "error": str(pr)[:200]})
         return "none", None, None
-    tok, threads = open_threads(cfg, repo, pr)
+    tok, ids = thread_report(cfg, repo, pr)      # ONE read: count and ids (#23 F4)
     if not tok:
-        print(f"READY-CHECK-FAIL {key}: {str(threads)[:200]}", file=sys.stderr)
+        print(f"READY-CHECK-FAIL {key}: {str(ids)[:200]}", file=sys.stderr)
         log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
-                      "worker": "none", "error": str(threads)[:200]})
+                      "worker": "none", "error": str(ids)[:200]})
         return "none", None, None
-    ook, ids = thread_ids(cfg, repo, pr)
-    if not ook:
-        ids = []
+    threads = len(ids)
     if int(entry.get("adversary_attempt") or 0) > 0 and threads:
         limit = int(cfg.get("max_review_turns", 3))
         over = over_budget(entry, ids, limit)

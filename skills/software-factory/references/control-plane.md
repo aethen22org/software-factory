@@ -20,13 +20,17 @@
 | `stale_working_minutes` | lock age before an item is marked blocked (40) |
 | `worker.coding` / `worker.routing` / `worker.small_task` | Codex, GPT-when-tokens-else-Strata, Strata subagent |
 
-## Label inventory (all 28 exist in every watched repo)
+## Label inventory
 
 Work type: `enhancement`, `bugfix` — complexity: `complexity-low`, `complexity-medium`, `complexity-high`.
-Phase: `factory:queued`, `factory:waiting-acceptance`, `factory:triage`, `factory:awaiting-approval`, `factory:spec`, `factory:spec-approval`, `factory:coding`, `factory:review`, `factory:review-recheck`, `factory:escalated`, `factory:ready-to-merge`, `factory:done`, `factory:blocked`.
+Phase: `factory:queued`, `factory:waiting-acceptance`, `factory:triage`, `factory:awaiting-approval`, `factory:spec`, `factory:spec-approval`, `factory:coding`, `factory:review`, `factory:escalated`, `factory:ready-to-merge`, `factory:done`, `factory:blocked`.
 `factory:ready-to-merge` is added by the **tick only** (#23 C4): adversary delivered + `mergeable=MERGEABLE` + `mergeStateStatus=CLEAN` + `open_threads()==0`. Workers never add it.
 Locks: `factory:working-triage`, `factory:working-spec`, `factory:working-coding`, `factory:working-review`, `factory:working-adversary`, `factory:working-review-recheck`.
 Gates (you only): `factory:approve-triage`, `factory:approve-spec`, `factory:approve-merge`, `factory:revise-triage`, `factory:revise-spec`, `factory:abort`.
+
+**The reviewer recheck has no phase label (#23 F3).** There is no `factory:review-recheck`: nothing ever wrote it, and it is not in the repo's label inventory, so `gh issue edit --add-label` cannot create it and a detached worker cannot create labels at all (raw `gh api` POST is refused). The stage exists only as its lock `factory:working-review-recheck`, which reads as the phase `review-recheck-in-flight`; after the recheck worker finishes the item reads as `factory:review` again, which is where the ready-to-merge check and the next recheck both live. `config.yaml working_labels.review-recheck` is therefore the only config key for that stage.
+
+Labels must already exist in a watched repo for a transition to apply them. Creation is a bootstrap/orchestrator step (`gh label create`), never a worker's porcelain: `gh issue edit --add-label` silently fails for a label the repo does not have, and `add_label()` reports that failure rather than pretending success.
 
 ## Normative label precedence (`phase_from_labels`)
 
@@ -39,14 +43,15 @@ therefore `approve-merge->merge`, was unreachable while `factory:review` stayed 
 2. `factory:done` / `factory:blocked` → `terminal`
 3. `factory:escalated` → `escalated`
 4. `factory:ready-to-merge` → `await-merge`
-5. `factory:review-recheck` → `review-recheck` (#23 C5 — inserted here, nothing else moves)
-6. `factory:review` → `review`, `factory:coding` → `coding`, `factory:spec-approval` →
+5. `factory:review` → `review`, `factory:coding` → `coding`, `factory:spec-approval` →
    `await-spec-approval`, `factory:spec` → `spec`, `factory:awaiting-approval` →
    `await-triage-approval`, `factory:triage` → `triage`, `factory:waiting-acceptance` →
    `await-owner-acceptance`, `factory:queued` → `queued`, none → `untracked`
 
-Only `factory:review-recheck` / `review-recheck-in-flight` and the action
-`adversary-delivered->recheck-review` were added (#23 C5); no other name or order changed.
+`factory:review-recheck` was never a precedence slot (#23 F3 removed the unread branch): the
+recheck is precedence-visible only through rule 1, via its lock. `review-recheck-in-flight`
+maps back to the stage `review-recheck` through `stage_from_phase()`, which strips the suffix
+verbatim so a multi-word stage never collapses to `review` (#23 C5).
 
 ## Scan phase → action table
 
@@ -61,14 +66,39 @@ Only `factory:review-recheck` / `review-recheck-in-flight` and the action
 | `await-spec-approval` + your `factory:approve-spec` | `approve-spec->coding` |
 | `await-spec-approval` + your `factory:revise-spec` | `revise-spec` |
 | `await-merge` + your `factory:approve-merge` (actor-verified) or the exact comment | `approve-merge->merge` — reachable because `ready-to-merge` outranks `factory:review`/`factory:coding` |
-| `review` / `review-recheck` + adversary delivered + 0 open threads + `MERGEABLE`/`CLEAN` | `none`; the tick adds `factory:ready-to-merge` once (#23 C4) |
-| `review` / `review-recheck` + adversary delivered + open threads | `adversary-delivered->recheck-review` (stage `review-recheck`); past `max_review_turns` for a thread id → `review-turns->escalated`, no spawn (#23 C5) |
+| `review` + adversary delivered + 0 open threads + `MERGEABLE`/`CLEAN` | `none`; the tick adds `factory:ready-to-merge` once (#23 C4) |
+| `review` + adversary delivered + open threads | `adversary-delivered->recheck-review` (stage `review-recheck`, lock `factory:working-review-recheck`); past `max_review_turns` for a thread id → `review-turns->escalated`, no spawn (#23 C5) |
+| `review-recheck-in-flight` (lock present) | `none`, plus the normal liveness/stale/collect/cap path for that stage |
 | unreadable mergeability / thread read | `none`, `kind=ready-check status=fail` in the job log + stderr — fails closed, never labels (#23 C4) |
 | any phase + your `factory:abort` | `abort` |
 | `*-in-flight` (working label) | `none`; `stale-<stage>->factory:blocked` when the run is older than `stale_working_minutes` |
 | `terminal` (`factory:done` / `factory:blocked`) | `none` |
 
 Projects cards map Status → phase: `Backlog→queued`, `Triage→triage`, `Approved→approved`, `Building→coding`, `Review→review`, `Done→terminal`. Only `DRAFT_ISSUE` cards created by the gate owner in `Backlog` produce work (`triage-new-repo`); cards linked to issues are handled by the issue pipeline.
+
+## Review-tick read budget (`_review_gate`, #23 C4 + C5 + F4)
+
+A review item costs **three** gh reads per tick: `pr_for_issue` (`gh pr list --state all`),
+`thread_report` (one `gh api --paginate repos/<repo>/pulls/<pr>/comments`), and
+`pr_mergeability` (`gh pr view --json mergeable,mergeStateStatus`). `thread_report()` folds the
+thread ids out of that one comments read, so `open_threads()` (count) and `thread_ids()` (ids)
+are wrappers over it and the gate never reads the endpoint twice — two reads could disagree if a
+comment landed between them (#23 F4). `ready_to_merge()` receives the pr/threads the gate already
+read and re-reads nothing.
+
+Thread identity: one per **top-level** inline review comment; replies carry `in_reply_to_id` and
+fold into their parent thread, so a thread with N comments is one finding (#20 review F1).
+`--json reviewThreads` is GraphQL-only and is never used. REST carries no resolution flag, so a
+thread resolved in the UI still counts as open — the error direction is over-count only
+(escalation, never a merge). An unattributable payload entry (not a dict, or a dict without an
+`id`) becomes a synthetic key so the count stays non-zero and the per-thread round budget still
+escalates instead of re-spawning forever. Non-ok, non-list and empty-stdout reads fail closed:
+they never report zero threads.
+
+`ready_to_merge()` is reached from the `review` phase only (#23 F6). Spec C4 also listed
+`await-merge`; that needs no call — the item already carries `factory:ready-to-merge`, and the
+single-writer guard (`add` only when the label is absent) prevents a re-add. `merge_stage()`
+re-verifies mergeability, checks and threads independently before any merge write.
 
 ## Merge stage rules (`merge_stage`, orchestrator only)
 

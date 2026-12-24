@@ -41,7 +41,7 @@ Work type + complexity (set by triage): `enhancement`, `bugfix`, `complexity-low
 
 Phase (set by the pipeline): `factory:queued`, `factory:waiting-acceptance`, `factory:triage`, `factory:awaiting-approval`, `factory:spec`, `factory:spec-approval`, `factory:coding`, `factory:review`, `factory:escalated`, `factory:ready-to-merge`, `factory:done`, `factory:blocked`.
 
-Phase also includes `factory:review-recheck` (#23 C5): a reviewer recheck after the adversary defended findings.
+The reviewer recheck after the adversary (#23 C5) has **no phase label** (#23 F3): it is visible only while its lock `factory:working-review-recheck` is on the issue, as the phase `review-recheck-in-flight`. Once the recheck worker finishes, the item reads as `review` again, which is exactly where the ready-to-merge check and the next recheck live.
 
 `factory:ready-to-merge` is set by the **tick**, never by a worker (#23 C4): only after the adversary delivered, `gh pr view --json mergeable,mergeStateStatus` says `MERGEABLE`/`CLEAN`, and there are zero open review threads. An unreadable read labels nothing.
 

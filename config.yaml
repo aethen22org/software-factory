@@ -60,7 +60,7 @@ working_labels:
   coding: factory:working-coding
   review: factory:working-review
   adversary: factory:working-adversary
-  review-recheck: factory:working-review-recheck   # reviewer recheck after the adversary (#23 C5)
+  review-recheck: factory:working-review-recheck   # reviewer recheck after the adversary (#23 C5). Lock only: there is no factory:review-recheck phase label (#23 F3)
 
 max_review_turns: 3            # per-thread rebuttal rounds; now actually read (#23 C5)
 

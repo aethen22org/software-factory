@@ -582,9 +582,12 @@ class LabelLifecycleTest(unittest.TestCase):
     def test_ready_to_merge_outranks_review_recheck(self):
         self.assertEqual(scan.phase_from_labels(["bugfix", "factory:review-recheck",
                                                  "factory:ready-to-merge"]), "await-merge")
-        self.assertEqual(scan.phase_from_labels(["factory:review-recheck"]), "review-recheck")
+        # #23 adversary F3: factory:review-recheck has no writer, so it is not a phase - alone
+        # it reads as untracked, and with factory:review present as review. The recheck stage is
+        # carried by its lock only (#23 C5), which still beats ready-to-merge.
+        self.assertEqual(scan.phase_from_labels(["factory:review-recheck"]), "untracked")
         self.assertEqual(scan.phase_from_labels(["factory:review-recheck",
-                                                 "factory:review"]), "review-recheck")
+                                                 "factory:review"]), "review")
         self.assertEqual(scan.phase_from_labels(["factory:working-review-recheck",
                                                  "factory:ready-to-merge"]),
                          "review-recheck-in-flight")
