@@ -128,6 +128,29 @@ REVIEW_LABEL = "factory:review"
 READY_TO_MERGE = "factory:ready-to-merge"
 APPROVE_MERGE = "factory:approve-merge"
 BOT_MARKER = "<!-- factory-bot -->"     # comments the pipeline posts must carry this
+STAGE_NAMES = {"triage", "spec", "coding", "review", "review-recheck", "adversary"}
+
+
+def stage_from_action(action):
+    """Stage carried by orphan-/empty-/rerun- actions. Splitting on '-' would turn
+    `rerun-review-recheck` into `review`, so strip the prefix and drop any ->target."""
+    for prefix in ("orphan-", "empty-", "rerun-"):
+        if action.startswith(prefix):
+            return action[len(prefix):].split("->")[0].split(":")[0]
+    return ""
+
+
+def run_budget(cfg, stage):
+    """Wall-clock seconds for one worker run. `--run-budget` expires mid-stage: #23's adversary
+    died at 420s having accepted every finding and written no patch, so the budget has to be
+    settable per stage instead of hardcoded."""
+    w = cfg.get("worker") or {}
+    over = cfg.get("run_budget_overrides") or {}
+    if not isinstance(over, dict):
+        over = {}
+    return int(over.get(stage) or cfg.get("run_budget") or w.get("run_budget") or 420)
+
+
 PING_MARKER = "<!-- factory-bot ping -->"  # escalation notices: pipeline-authored, so they can
                                           # never read as an owner command, but NOT stage
                                           # evidence - a ping must not invalidate the owner's
@@ -442,7 +465,7 @@ def latest_owner_comment(repo, num, gate_owner, limit=1200):
     return ""
 
 
-def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
+def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix, rerun_prefix=""):
     """Latest gate signal authored by the gate owner, matched exactly.
 
     The factory posts comments with the same account as the owner (gh uses their token),
@@ -483,6 +506,17 @@ def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
             cont = body.split("\n", 1)[1].strip() if "\n" in body else ""
             notes = " ".join(x for x in (rest, cont) if x)
             signals.append(("revise:" + notes, c.get("id")))
+        elif rerun_prefix and first.startswith(rerun_prefix.lower()):
+            # "factory: rerun <stage>[: <scope>]" forces that stage as attempt n+1 even when
+            # the phase is not in-flight; <scope> splits the work across attempts.
+            rest = first_raw[len(rerun_prefix):].strip()
+            stage, _sep, notes = rest.partition(":")
+            stage = stage.strip().lower()
+            if stage not in STAGE_NAMES:
+                continue                                   # unknown stage: not a command
+            tail = " ".join(body.splitlines()[1:]).strip()
+            scope = " ".join(x for x in (notes.strip(), tail) if x)
+            signals.append((f"rerun:{stage}:{scope}", c.get("id")))
         else:
             for name, text in approve_comments.items():
                 if text and first == text.lower():
@@ -751,7 +785,8 @@ def scan_issues(cfg, repos, led):
                     if rec:
                         approved[stage] = True
                         approval_meta[stage] = rec
-            sig = gate_comment(repo, num, gate_owner, approve, cfg.get("revise_prefix", ""))
+            sig = gate_comment(repo, num, gate_owner, approve, cfg.get("revise_prefix", ""),
+                               cfg.get("rerun_prefix", ""))
 
             if phase == "await-owner-acceptance" and sig and sig[0] == "kickoff":
                 action = "kickoff->triage"
@@ -848,6 +883,19 @@ def scan_issues(cfg, repos, led):
                         if age > limit and run_output_idle(entry, limit):
                             action = f"stale-{stage}->{BLOCKED}"
                 led[key] = entry          # pid_state cached; never affects the digest
+
+            # The owner can force a stage that is not in flight -- e.g. an attempt that expired
+            # its run budget, removed its own lock and recommended a rerun or a split. Without
+            # this the item sits at `review none` forever.
+            if sig and str(sig[0]).startswith("rerun:"):
+                _rest = str(sig[0])[6:]
+                _rstage, _sep, _scope = _rest.partition(":")
+                if _rstage in STAGE_NAMES and not phase.endswith("-in-flight"):
+                    action = f"rerun-{_rstage}"
+                    entry["scope"] = _scope.strip()
+                    entry["rerun_signal_id"] = sig[1]
+                    led[key] = entry
+
             lines.append(f"{key} {phase} {action}")
             if action != "none":
                 work.append({"key": key, "repo": repo, "number": num, "phase": phase,
@@ -1221,8 +1269,7 @@ def spawn_stage_worker(cfg, item, led):
     session ends, which left locks pointing at dead pids. start_new_session + breakaway
     puts the child outside the gateway's process group.
     """
-    stage = (item["action"].split("-")[1]
-             if item["action"].startswith(("orphan-", "empty-")) else None)
+    stage = stage_from_action(item["action"])
     if not stage:
         return False, "no stage"
     key = item["key"]
@@ -1244,6 +1291,10 @@ def spawn_stage_worker(cfg, item, led):
                                cfg.get("gate_owner", "aethen22"))
     if ctx:
         notes += f"\nLatest owner comment on the issue (guidance, not a command):\n{ctx}"
+    scope = (entry.get("scope") or "").strip()
+    if scope:
+        notes += (f"\nScope this attempt to exactly: {scope}. Deliver only that part; leave "
+                  f"the remainder for the next attempt, and say so in your report.")
     identity = (
         f"You are attempt {attempt} for stage {stage} for {key}. The ledger entry under "
         f"state/ledger.json[\"{key}\"] describes YOU, including its pid - it is not an in-flight "
@@ -1277,7 +1328,7 @@ def spawn_stage_worker(cfg, item, led):
     try:
         proc = subprocess.Popen(
             ["hermes", "chat", "--query-file", prompt_path.replace("\\", "/"),
-             "--oneshot", "-s", "software-factory", "--run-budget", "420"],
+             "--oneshot", "-s", "software-factory", "--run-budget", str(run_budget(cfg, stage))],
             stdout=open(out_path, "w", encoding="utf-8"), stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, start_new_session=True, cwd=work_dir)
     except Exception as e:                                  # noqa: BLE001
@@ -1600,13 +1651,17 @@ def main():
     cleaned = []
     merges = []
     for item in work:
-        if item["action"].startswith(("orphan-", "empty-")):
-            stage = item["action"].split("-")[1]
+        if item["action"].startswith(("orphan-", "empty-", "rerun-")):
+            stage = stage_from_action(item["action"])
             if item["action"].startswith("empty-"):
                 log_progress({"kind": "respawn", "item": item["key"], "stage": stage,
                               "status": "fail", "worker": "none",
                               "error": "footer present, deliverable missing",
                               "attempt": next_attempt(led.get(item["key"], {}), stage)})
+            elif item["action"].startswith("rerun-"):
+                log_progress({"kind": "rerun", "item": item["key"], "stage": stage,
+                              "status": "requested", "worker": "none",
+                              "note": (led.get(item["key"], {}).get("scope") or "full stage")})
             else:
                 # scan->spawn is not atomic: re-probe before respawning an orphan.
                 rok, rmsg = reverify_before_spawn(cfg, item["key"], led, stage)
