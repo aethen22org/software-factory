@@ -43,7 +43,9 @@ When drift touches user-owned content the factory **asks instead of deciding**: 
 runs `sync-runtime.py --ping <repo#issue>`, which posts one bot-marked comment (`<!-- factory-bot
 -->` as the last line) naming each file, its repo state, its runtime state, and the decision
 needed — `keep-runtime` or `adopt-repo` — and appends one `kind=drift` line per file to
-`logs/progress.jsonl`. `--dry-run` prints the report without posting. Workers never run `--ping`
+`logs/progress.jsonl`. With zero user-owned files `--ping` posts nothing and prints
+`comment=none`. `--dry-run` prints the report without posting and appends no drift rows.
+Workers never run `--ping`
 and never write a user-owned path. `daily-review.py` runs `--check` in its own process, echoes
 `DRIFT` / `USER-CONFIG` / `MARKER-*` lines, and carries `drift.pending_user_decisions` in
 `daily-report.json`; a failed audit is reported, not fatal (#27 §4).

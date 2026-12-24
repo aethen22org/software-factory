@@ -9,7 +9,8 @@ request that changed the factory, and before trusting any behaviour claim.
 
   sync-runtime.py            # copy the declared sync surface, read from the default branch
   sync-runtime.py --check    # report drift against those blobs without writing
-  sync-runtime.py --ping <repo#issue> [--dry-run]   # report USER-CONFIG drift to the owner
+  sync-runtime.py --ping <repo#issue> [--dry-run]   # report USER-CONFIG drift to the owner;
+                                                # --dry-run previews only: no comment, no rows
 
 Which directories count is declarative, not hardcoded (#27 §1): config.yaml `sync_surface:`
 maps repo prefix -> runtime destination key, and DEFAULT_SYNC_SURFACE in factory_config.py is
@@ -25,7 +26,9 @@ USER-CONFIG — reported, never copied over, never a sync refusal. Only repo-own
 ahead of the merged default branch (MISSING-IN-DEFAULT / STRAY-RUNTIME) refuses, so a user's
 own file can never block upgrades forever. The factory asks, it never decides (§3): --ping
 posts one bot-marked comment naming each file and the decision needed, and appends one
-kind=drift line per file. Nothing here writes to a user-owned path.
+kind=drift line per file — but only when there is user-owned drift to ask about, so a clean
+runtime gets no comment at all. --dry-run previews the report and writes nothing: neither a
+comment nor a job-log row. Nothing here writes to a user-owned path.
 """
 import json
 import os
@@ -502,13 +505,25 @@ def main():
     result = sync(check or item is not None)
     if item is not None:
         dest_of = result["destinations"]
+        files = sorted(result["user_config"])
+        dry = "--dry-run" in args
+        if not files:
+            # §3 asks only when drift touches user-owned content. With nothing user-owned there
+            # is no decision to make, so a clean runtime gets no comment at all (#29 review F2).
+            print(f"drift-pinged item={item} user_config=0 comment=none")
+            return
         body = ping_report(item, result, dest_of)
-        n = log_drift(item, result, dest_of, resolve_locations()["progress"])
-        if "--dry-run" in args:
+        # A dry-run previews the report: it writes neither the comment nor the job log, so a
+        # preview cannot append drift rows the owner was never shown and inflate the daily
+        # review's pending_user_decisions (#29 review F1).
+        if not dry:
+            log_drift(item, result, dest_of, resolve_locations()["progress"])
+        if dry:
             print(body)
         else:
             post_ping(item, body)
-        print(f"drift-pinged item={item} user_config={n}")
+        print(f"drift-pinged item={item} user_config={len(files)}"
+              + (" dry-run=yes drift_rows=0" if dry else ""))
         return
     if check:
         print("DRIFT " + (" ".join(result["changed"]) if result["changed"] else "none"))

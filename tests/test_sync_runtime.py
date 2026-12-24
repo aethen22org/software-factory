@@ -6,9 +6,12 @@ HERMES_HOME, FACTORY_CONFIG and FACTORY_PROGRESS at a throwaway fixture repo.
 
 Run from the repo root: python -m unittest discover -s tests
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -684,7 +687,8 @@ class DriftPingTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, dec(p.stderr))
         out = dec(p.stdout)
         lines = out.splitlines()
-        self.assertEqual(lines[-1], f"drift-pinged item={REPO}#27 user_config=1")
+        self.assertEqual(lines[-1], f"drift-pinged item={REPO}#27 user_config=1 "
+                                    "dry-run=yes drift_rows=0")
         self.assertEqual(lines[-2], "<!-- factory-bot -->")        # marker must be the last body line
         self.assertIn("USER-CONFIG scripts/hooks/myhook.py", out)
         self.assertIn("keep-runtime", out)
@@ -693,9 +697,21 @@ class DriftPingTest(unittest.TestCase):
         self.assertIn("present (", out)                            # runtime state, size only
 
     def test_ping_appends_one_kind_drift_line_per_file(self):
-        p, env = run_sync(self.repo, self.tmp, ["--ping", f"{REPO}#27", "--dry-run"])
-        self.assertEqual(p.returncode, 0, dec(p.stderr))
-        rows = [json.loads(l) for l in open(env["FACTORY_PROGRESS"], encoding="utf-8") if l.strip()]
+        """A real ping logs; the row format is pinned in-process so no gh is ever invoked."""
+        old_env = dict(os.environ)
+        env = sync_env(self.repo, self.tmp)
+        os.environ.update(env)
+        try:
+            self.assertFalse(os.path.exists(env["FACTORY_PROGRESS"]))
+            result = sync_mod.sync(check_only=True)
+            n = sync_mod.log_drift(f"{REPO}#27", result, result["destinations"],
+                                   env["FACTORY_PROGRESS"])
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+        self.assertEqual(n, 1)
+        rows = [json.loads(l) for l in open(env["FACTORY_PROGRESS"], encoding="utf-8")
+                if l.strip()]
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["kind"], "drift")
         self.assertEqual(rows[0]["item"], f"{REPO}#27")
@@ -703,6 +719,37 @@ class DriftPingTest(unittest.TestCase):
         self.assertEqual(rows[0]["decision"], "pending")
         self.assertEqual(rows[0]["repo_state"], "absent from origin/main")
         self.assertTrue(rows[0]["runtime_state"].startswith("present ("))
+
+    def test_dry_run_appends_no_drift_rows(self):
+        """#29 F1: --dry-run previews the report and is side-effect-free on the job log, so a
+        preview cannot inflate daily-review's pending_user_decisions."""
+        p, env = run_sync(self.repo, self.tmp, ["--ping", f"{REPO}#27", "--dry-run"])
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        self.assertFalse(os.path.exists(env["FACTORY_PROGRESS"]))
+        self.assertIn("dry-run=yes drift_rows=0", dec(p.stdout))
+
+    def test_ping_with_no_user_owned_drift_posts_no_comment(self):
+        """#29 F2: nothing user-owned -> no decision to ask for, so no comment and no rows."""
+        shutil.rmtree(os.path.join(self.rt, "hooks"))
+        posts = []
+        old_env = dict(os.environ)
+        old_post = sync_mod.post_ping
+        old_argv = sys.argv
+        sync_mod.post_ping = lambda item, body: posts.append((item, body)) or True
+        sys.argv = ["sync-runtime.py", "--ping", f"{REPO}#27"]
+        os.environ.update(sync_env(self.repo, self.tmp))
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                sync_mod.main()
+        finally:
+            sync_mod.post_ping, sys.argv = old_post, old_argv
+            os.environ.clear()
+            os.environ.update(old_env)
+        self.assertEqual(posts, [])
+        self.assertEqual(buf.getvalue().strip(),
+                         f"drift-pinged item={REPO}#27 user_config=0 comment=none")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "progress.jsonl")))
 
     def test_ping_writes_nothing_to_user_owned_paths(self):
         run_sync(self.repo, self.tmp, ["--ping", f"{REPO}#27", "--dry-run"])
