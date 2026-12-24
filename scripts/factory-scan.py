@@ -147,6 +147,10 @@ REVIEW_LABEL = "factory:review"
 READY_TO_MERGE = "factory:ready-to-merge"
 APPROVE_MERGE = "factory:approve-merge"
 BOT_MARKER = "<!-- factory-bot -->"     # comments the pipeline posts must carry this
+PING_MARKER = "<!-- factory-bot ping -->"  # escalation notices: pipeline-authored, so they can
+                                          # never read as an owner command, but NOT stage
+                                          # evidence - a ping must not invalidate the owner's
+                                          # re-approval that follows it (#7 F4).
 # gh exits non-zero with this text when a branch has no CI at all. This repo configures none,
 # so it satisfies the green-checks criterion and must be logged as checks=none-reported (#13 s6).
 NO_CHECKS_TEXT = "no checks reported"
@@ -345,6 +349,42 @@ def same_login(a, b):
     return (a or "").lower() == (b or "").lower()
 
 
+def _parse_ts(value):
+    """GitHub ISO timestamps may end in 'Z'; fromisoformat needs an offset on 3.7-3.10.
+
+    Raises ValueError when the value is unusable. _utc() is the never-raising wrapper, and a
+    signal whose timestamp cannot be parsed can never be ORDERED against a bot comment, so it
+    is never trusted as an approval and never stripped (#7).
+    """
+    if value is None:
+        raise ValueError("no timestamp")
+    text = str(value)
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    return datetime.fromisoformat(text)
+
+
+def _signal_ts(item):
+    """Event/comment timestamp -> aware datetime; None when absent or unparsable."""
+    return _utc(item.get("created_at")) or _utc(item.get("updated_at"))
+
+
+def _latest_bot_comment(comments):
+    """Newest comment carrying BOT_MARKER, or None. Pipeline writes use the gate owner's token,
+    so the marker plus its timestamp is the only evidence that something was bot-authored (#7)."""
+    latest = None
+    for c in comments:
+        # _post_comment() always writes the marker as the LAST line. A substring match lets any
+        # comment that merely QUOTES the marker count as bot-authored, and the fail-closed verdict
+        # would then permanently invalidate every later approval on that issue (#7 F3).
+        if not (c.get("body") or "").rstrip().endswith(BOT_MARKER):
+            continue
+        created = _signal_ts(c)
+        if created and (latest is None or created > latest):
+            latest = created
+    return latest
+
+
 def phase_from_labels(labels):
     """Label set -> phase: the most advanced state present wins, evaluated top-down.
 
@@ -385,20 +425,49 @@ def phase_from_labels(labels):
 
 
 def issue_events_actor_label(repo, num, want_label, gate_owner):
-    """Did the gate owner add this label? GitHub exposes actor on issue events."""
-    # Paginated: an older owner-applied approve label past page 1 used to be missed, stalling
-    # a legitimate merge (#13 s4).
-    ok, data = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/events",
-                              "--jq", '[.[] | select(.event=="labeled" or .event=="unlabeled")]'])
-    if not ok or not isinstance(data, list):
-        return False
-    for ev in data:
-        added = (ev.get("event") == "labeled"
-                 and (ev.get("label") or {}).get("name") == want_label)
+    """Was `want_label` applied by the gate owner AND is nothing bot-written at or after it?
+
+    Actor alone is not evidence (#7): every pipeline write uses the gate owner's token, so a
+    stage worker that labels factory:approve-* on itself reports actor == Aethen22 and is
+    indistinguishable from the human. Verification therefore comes from ordering, exactly the
+    rule merge_gate() applies:
+
+      1. take the NEWEST `labeled` event for want_label whose actor folds to the gate owner
+         (paginated -- a signal past page 1 must not be missed, #13 s4);
+      2. reject it if any comment carrying BOT_MARKER has created_at >= that label's timestamp.
+         `>=` deliberately treats a same second as bot-authored, because a worker posts its
+         stage comment and then labels: a self-approval always has a bot comment at/after it;
+      3. reject a signal whose timestamp cannot be parsed -- ordering is unverifiable.
+
+    Returns {"actor", "ts"} when the approval holds, else None. Truthiness matches the old bool
+    contract, so callers must not compare == True.
+    """
+    ok, events = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/events",
+                               "--jq", '[.[] | select(.event=="labeled" or .event=="unlabeled")]'])
+    if not ok or not isinstance(events, list):
+        return None
+    best = None
+    for ev in events:
+        if (ev.get("event") != "labeled"
+                or (ev.get("label") or {}).get("name") != want_label):
+            continue
         actor = (ev.get("actor") or {}).get("login") or (ev.get("user") or {}).get("login")
-        if added and same_login(actor, gate_owner):
-            return True
-    return False
+        if not same_login(actor, gate_owner):
+            continue                                   # someone else's label is data, never a gate
+        at = _signal_ts(ev)
+        if at is None:
+            continue                                   # unordered signal: never trusted
+        if best is None or at > best[1]:
+            best = (actor, at, ev.get("created_at") or ev.get("updated_at"))
+    if best is None:
+        return None
+    ok, comments = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
+    if not ok or not isinstance(comments, list):
+        return None                                    # cannot order -> cannot trust
+    bot_latest = _latest_bot_comment(comments)
+    if bot_latest is not None and bot_latest >= best[1]:
+        return None                                    # bot wrote at/after the label
+    return {"actor": best[0], "ts": best[2]}
 
 
 def latest_owner_comment(repo, num, gate_owner, limit=1200):
@@ -411,7 +480,7 @@ def latest_owner_comment(repo, num, gate_owner, limit=1200):
         if not same_login((c.get("user") or {}).get("login"), gate_owner):
             continue
         body = c.get("body") or ""
-        if BOT_MARKER in body:
+        if BOT_MARKER in body or PING_MARKER in body:
             continue
         return body[:limit]
     return ""
@@ -673,11 +742,19 @@ def scan_issues(cfg, repos, led):
                 labels = [target]
             phase = phase_from_labels(labels)
 
-            # approvals may arrive as labels (actor-verified) or exact comments
+            # approvals may arrive as labels (actor-verified AND ordered against bot writes, #7)
+            # or exact comments. approval_meta records who approved what for the tick's log line.
             approved = {}
+            approval_meta = {}
             for stage, lab in cfg.get("approve_labels", {}).items():
-                if lab in labels and issue_events_actor_label(repo, num, lab, gate_owner):
-                    approved[stage] = True
+                # An approve-* label is not owner evidence while THIS stage still holds its own
+                # lock: the in-flight worker owns the gate owner's token and may label before
+                # posting its bot comment, so there is nothing to order against yet (#7 F2).
+                if lab in labels and f"factory:working-{stage}" not in labels:
+                    rec = issue_events_actor_label(repo, num, lab, gate_owner)
+                    if rec:
+                        approved[stage] = True
+                        approval_meta[stage] = rec
             sig = gate_comment(repo, num, gate_owner, approve, cfg.get("revise_prefix", ""))
 
             if phase == "await-owner-acceptance" and sig and sig[0] == "kickoff":
@@ -731,6 +808,22 @@ def scan_issues(cfg, repos, led):
                                   "pid": pid, "state": state, "reason": reason})
                     print(f"LIVENESS {key} {stage} pid {pid} {state}: {reason}", file=sys.stderr)
                 started = entry.get("run_started_at")
+                # Post-run assertion (#7): a label the worker applied inside its own run window,
+                # with a bot-marked comment at or after it, is a self-approval. Checked BEFORE any
+                # deliverable/collect decision, so a forged label can never advance the phase.
+                # Evaluated for ANY recorded window, not only a footer-completed one: a worker
+                # that forged a label and died without writing a footer is respawned
+                # (orphan-/empty-), and its forged approval must not survive into n+1 (#7 F1).
+                forged = (forged_labels_in_window(cfg, repo, num, started,
+                                                  run_window_end(entry)) if started else [])
+                if forged is None:
+                    # events/comments unreadable: record the blind spot, strip nothing (#7 F6).
+                    lines.append(f"{key} forge-check-unavailable {stage}")
+                    forged = []
+                if forged:
+                    action = _forge_escalate(cfg, key, repo, num, stage, forged, entry, led)
+                    lines.append(f"{key} {phase} {action}")
+                    continue
                 if dead:
                     if run_finished(entry):
                         # A footer is not a deliverable. Check GitHub truth before advancing.
@@ -757,7 +850,7 @@ def scan_issues(cfg, repos, led):
             if action != "none":
                 work.append({"key": key, "repo": repo, "number": num, "phase": phase,
                              "action": action, "approved": approved, "signal": sig,
-                             "labels": labels})
+                             "approval_meta": approval_meta, "labels": labels})
     return lines, work
 
 
@@ -968,12 +1061,93 @@ def next_attempt(entry, stage):
     return stage_attempt(entry, stage) + 1
 
 
+def run_window_end(entry):
+    """Upper bound of a run's label window: the run output's last write, in UTC.
+
+    A missing output file falls back to now, so a child that died before writing anything still
+    gets a window instead of none. Local mtime is only an upper bound (#7 s8): the ordering
+    verdict itself comes from GitHub timestamps, which do not depend on the host clock.
+    """
+    out = (entry.get("run_out") or "").replace("\\", "/")
+    if out and os.path.isfile(out):
+        try:
+            return datetime.fromtimestamp(os.path.getmtime(out), timezone.utc).isoformat()
+        except OSError:
+            pass
+    return datetime.now(timezone.utc).isoformat()
+
+
+def forged_labels_in_window(cfg, repo, num, started_iso, end_iso):
+    """approve/abort labels whose `labeled` event lands INSIDE a run window and has a bot-marked
+    comment at or after it (#7). That pairing is the signature of a worker approving itself: it
+    posts its stage comment (BOT_MARKER) with the owner's token, then labels.
+
+    Guarded by the same ordering rule as issue_events_actor_label/merge_gate, so a genuine owner
+    approval that lands mid-run (nothing bot-written after it) is preserved. A label with no
+    parsable timestamp cannot be placed in the window, so it is never stripped -- stripping is a
+    write against a real approval. Returns label names, sorted; [] when nothing is provable;
+    None when the events/comments could not be read, so the caller records the blind spot
+    instead of passing silently (#7 F6).
+    """
+    watch = set((cfg.get("approve_labels") or {}).values())
+    abort = cfg.get("abort_label") or ""
+    if abort:
+        watch.add(abort)
+    if not watch:
+        return []
+    start, end = _utc(started_iso), _utc(end_iso)
+    if start is None or end is None:
+        return []
+    ok, events = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/events",
+                                "--jq", '[.[] | select(.event=="labeled")]'])
+    if not ok or not isinstance(events, list):
+        return None
+    inside = []
+    for ev in events:
+        name = (ev.get("label") or {}).get("name")
+        if name not in watch:
+            continue
+        at = _signal_ts(ev)
+        if at is None or not (start <= at <= end):
+            continue
+        inside.append((name, at))
+    if not inside:
+        return []
+    ok, comments = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
+    if not ok or not isinstance(comments, list):
+        return None
+    bot_latest = _latest_bot_comment(comments)
+    if bot_latest is None:
+        return []                                    # owner approved mid-run: keep the label
+    return sorted({n for n, at in inside if bot_latest >= at})
+
+
+def _forge_escalate(cfg, key, repo, num, stage, forged, entry, led):
+    """Post-run assertion: strip labels a worker applied inside its own run and hand the item to
+    the gate owner. Tick-only writes -- a worker can never satisfy this by labelling itself, and
+    it never touches approve-* the way a worker would. Returns the digest action."""
+    for lab in forged:
+        run(["gh", "issue", "edit", str(num), "--repo", repo, "--remove-label", lab])
+    run(["gh", "issue", "edit", str(num), "--repo", repo,
+         "--remove-label", f"factory:working-{stage}", "--add-label", ESCALATED])
+    _post_comment(repo, num,
+                  f"Stage {stage} applied {', '.join(forged)} inside its own run window "
+                  f"(bot-marked comment at or after the label). The tick stripped those labels "
+                  f"and added {ESCALATED}; the stage did not advance. Approvals belong to the "
+                  f"gate owner alone - re-apply the label yourself if this was intended.",
+                  suffix="forge-ping", marker=PING_MARKER)
+    log_progress({"kind": "stage", "item": key, "stage": stage, "status": "escalated",
+                  "worker": "none", "error": f"self-approved {','.join(forged)}, needs you"})
+    led[key] = {**entry, "phase": "escalated", "lock": None}
+    return f"forge-{stage}"
+
+
 def _utc(ts):
     """Parse an ISO timestamp into an aware datetime; None when unusable."""
     if not ts:
         return None
     try:
-        return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        return _parse_ts(ts)
     except ValueError:
         return None
 
@@ -1059,13 +1233,17 @@ def spawn_stage_worker(cfg, item, led):
         return False, f"worktree unavailable: {wt_msg}"
     work_dir = wt_path
     prompt_dir = work_dir.replace("\\", "/")   # git-bash mangles backslashes in prompt text
+    label_policy = (
+        "\nLabel policy: never add, remove or re-add any factory:approve-* or factory:abort "
+        "label. Approvals belong to the gate owner alone. If you apply one, the next tick strips "
+        "it and escalates the item; your stage will not advance.")
     base = (
         f"Software Factory stage: {stage} for {key}.\n"
         f"Read the issue with gh (labels and comments are the state), produce the stage output, "
         f"post comments ending with <!-- factory-bot -->, update labels, then log the stage:\n"
         f"python scripts/factory-log.py --item {key} --stage {stage} --status ok --duration <s> --worker strata --attempt {attempt}\n"
         f"Work only inside {prompt_dir}. Never push to a default branch. execute_code is blocked "
-        f"in unattended runs - use terminal and file tools.{notes}")
+        f"in unattended runs - use terminal and file tools.{label_policy}{notes}")
     body = identity + (item.get("prompt") or base)
     with open(prompt_path, "w", encoding="utf-8") as fh:
         fh.write(body)
@@ -1103,13 +1281,15 @@ def spawn_stage_worker(cfg, item, led):
 # never rerouted through a child, which would be the same write by another route.
 
 
-def _post_comment(repo, num, body):
+def _post_comment(repo, num, body, suffix="merge-evidence", marker=BOT_MARKER):
     """Pipeline comment via --body-file: no shell quoting involved, and the body always carries
-    BOT_MARKER so it can never read as an owner command."""
-    if not body.endswith(BOT_MARKER):
-        body = body + f"\n{BOT_MARKER}"
+    a bot marker so it can never read as an owner command. marker=PING_MARKER is for escalation
+    notices: still pipeline-authored, but not counted as stage evidence by _latest_bot_comment,
+    so an owner re-approval written after the ping stays trusted (#7 F4)."""
+    if not body.endswith(marker):
+        body = body + f"\n{marker}"
     if STATE:
-        path = os.path.join(STATE, f"{repo.replace('/', '-')}-{num}-merge-evidence.md")
+        path = os.path.join(STATE, f"{repo.replace('/', '-')}-{num}-{suffix}.md")
         try:
             os.makedirs(STATE, exist_ok=True)
             with open(path, "w", encoding="utf-8") as fh:
@@ -1285,10 +1465,14 @@ def merge_stage(cfg, item, led):
     gate_owner = cfg.get("gate_owner", "aethen22")
     labels = item.get("labels") or []
     entry = led.get(key, {})
+    # #7 s4 / F5: consume the scan's approval_meta so progress.jsonl records who approved.
+    meta = (item.get("approval_meta") or {}).get("merge") or {}
+    approver = {k: v for k, v in (("approved_by", meta.get("actor")),
+                                  ("approved_at", meta.get("ts"))) if v}
 
     def blocked(reason):
         log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "blocked",
-                      "worker": "hermes", "note": reason})
+                      "worker": "hermes", "note": reason, **approver})
         return False, reason
 
     gok, reason = merge_gate(cfg, repo, num, labels, gate_owner)
@@ -1306,7 +1490,8 @@ def merge_stage(cfg, item, led):
     if threads:
         _escalate_label(key, ESCALATED)
         log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "escalated",
-                      "worker": "hermes", "note": f"pr={pr} {threads} open review threads"})
+                      "worker": "hermes", "note": f"pr={pr} {threads} open review threads",
+                      **approver})
         return False, f"{threads} open review threads"
 
     if not already_merged:
@@ -1337,7 +1522,7 @@ def merge_stage(cfg, item, led):
     suffix = "; already-merged" if already_merged else ""   # retry of a partially torn-down merge
     note = f"merged pr={pr} sha={sha or 'none'}; checks={checks}; card={card}{suffix}"
     log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "ok",
-                  "worker": "hermes", "note": note})
+                  "worker": "hermes", "note": note, **approver})
     return True, f"merged PR #{pr} sha={sha or 'none'}; checks={checks}; card={card}{suffix}"
 
 
