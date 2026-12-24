@@ -43,7 +43,10 @@ def _parse_ts(value):
 `scan_issues` (:389-474):
 
 - Approval loop (:414-418) keeps `approved[stage] = True` (pending.json consumers unchanged)
-  and additionally collects `approval_meta[stage] = record`.
+  and additionally collects `approval_meta[stage] = record`. An approve-* label is NOT evaluated
+  while the same stage still holds `factory:working-<stage>`: the in-flight worker owns the gate
+  owner's token and may label before posting its bot comment, so ordering has no evidence yet
+  (#7 F2). The post-run assertion below handles that case instead.
 - `work` entry (:472-473) gains `"approval_meta"` so the tick can log who approved what.
 
 ## 2. Spawn prompt prohibition (scripts/factory-scan.py:571-623)
@@ -64,7 +67,7 @@ signals section), because prompts supplied via `item["prompt"]` bypass this body
 New helper:
 
 ```python
-def forged_labels_in_window(repo, num, started_iso, end_iso, cfg):
+def forged_labels_in_window(cfg, repo, num, started_iso, end_iso):
     """Labels whose `labeled` event falls inside the run window, approve_labels values +
     abort_label only. Guarded by the same ordering rule as approval: strip only when a
     bot-marked comment exists at/after the label, so a genuine owner approval that lands
@@ -75,11 +78,18 @@ Window: `entry["run_started_at"]` (:454, set at :619) to `os.path.getmtime(entry
 (:555, UTC) — the run output's last write. If the output file is missing, window end falls
 back to `datetime.now(timezone.utc)`.
 
-Called in the in-flight branch (:443-469), immediately after `run_finished(entry)` is true and
-before the phase advances:
+Called in the in-flight branch whenever `entry["run_started_at"]` is set -- NOT only when
+`run_finished(entry)` is true -- and before any deliverable/collect decision. A worker that
+forged a label and died without writing a footer is respawned (`orphan-<stage>->respawn`), so
+the forged approval must not survive into attempt n+1 (#7 F1). Unreadable events/comments return
+`None`, which is recorded in the digest as `forge-check-unavailable <stage>` with no strip,
+instead of passing silently (#7 F6):
 
 ```python
-forged = forged_labels_in_window(repo, num, started, end, cfg)
+forged = forged_labels_in_window(cfg, repo, num, started, run_window_end(entry))
+if forged is None:
+    lines.append(f"{key} forge-check-unavailable {stage}")
+    forged = []
 if forged:
     for lab in forged:                      # tick-only strip; workers never touch these
         run(["gh", "issue", "edit", str(num), "--repo", repo, "--remove-label", lab])
@@ -92,7 +102,11 @@ if forged:
 ```
 
 `forge-<stage>` carries no timestamp, so the digest (:470, sorted at :633) stays byte-stable.
-The tick also posts one ping comment naming the stripped label, ending with `BOT_MARKER`.
+The tick also posts one ping comment naming the stripped label, ending with `PING_MARKER`
+(`<!-- factory-bot ping -->`): pipeline-authored, so it can never read as an owner command, but
+not counted as stage evidence by `_latest_bot_comment`, so the owner's re-approval after the
+ping stays trusted (#7 F4). An endswith-the-marker test is used there: a comment that merely
+QUOTES `BOT_MARKER` must not fail-close every later approval (#7 F3).
 main() (:626-665) needs no dispatch change: `forge-*` is informational, not spawnable; the
 escalation label already blocks the item.
 
@@ -101,8 +115,9 @@ escalation label already blocks the item.
 `main()` (:116-142): add `--approved-by` and `--approved-at` (default `""`) in the argparse
 block (:117-125) and record them as `approved_by` / `approved_at` in the event dict
 (:127-137). Additive: existing callers and daily-review.py read untouched fields. The tick
-passes `approval_meta[stage]` when an approval-driven action is logged; a stage worker logs
-them only when the scan recorded them.
+consumes `item["approval_meta"]["merge"]` in `run_merge()` and passes `approved_by` /
+`approved_at` in every merge log line (ok / blocked / escalated), so `logs/progress.jsonl`
+names the approver (#7 F5); a stage worker logs them only when the scan recorded them.
 
 ## 5. Regression fixtures (new tests/test_gate_forgery.py)
 

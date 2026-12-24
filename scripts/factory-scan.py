@@ -147,6 +147,10 @@ REVIEW_LABEL = "factory:review"
 READY_TO_MERGE = "factory:ready-to-merge"
 APPROVE_MERGE = "factory:approve-merge"
 BOT_MARKER = "<!-- factory-bot -->"     # comments the pipeline posts must carry this
+PING_MARKER = "<!-- factory-bot ping -->"  # escalation notices: pipeline-authored, so they can
+                                          # never read as an owner command, but NOT stage
+                                          # evidence - a ping must not invalidate the owner's
+                                          # re-approval that follows it (#7 F4).
 # gh exits non-zero with this text when a branch has no CI at all. This repo configures none,
 # so it satisfies the green-checks criterion and must be logged as checks=none-reported (#13 s6).
 NO_CHECKS_TEXT = "no checks reported"
@@ -370,7 +374,10 @@ def _latest_bot_comment(comments):
     so the marker plus its timestamp is the only evidence that something was bot-authored (#7)."""
     latest = None
     for c in comments:
-        if BOT_MARKER not in (c.get("body") or ""):
+        # _post_comment() always writes the marker as the LAST line. A substring match lets any
+        # comment that merely QUOTES the marker count as bot-authored, and the fail-closed verdict
+        # would then permanently invalidate every later approval on that issue (#7 F3).
+        if not (c.get("body") or "").rstrip().endswith(BOT_MARKER):
             continue
         created = _signal_ts(c)
         if created and (latest is None or created > latest):
@@ -473,7 +480,7 @@ def latest_owner_comment(repo, num, gate_owner, limit=1200):
         if not same_login((c.get("user") or {}).get("login"), gate_owner):
             continue
         body = c.get("body") or ""
-        if BOT_MARKER in body:
+        if BOT_MARKER in body or PING_MARKER in body:
             continue
         return body[:limit]
     return ""
@@ -740,7 +747,10 @@ def scan_issues(cfg, repos, led):
             approved = {}
             approval_meta = {}
             for stage, lab in cfg.get("approve_labels", {}).items():
-                if lab in labels:
+                # An approve-* label is not owner evidence while THIS stage still holds its own
+                # lock: the in-flight worker owns the gate owner's token and may label before
+                # posting its bot comment, so there is nothing to order against yet (#7 F2).
+                if lab in labels and f"factory:working-{stage}" not in labels:
                     rec = issue_events_actor_label(repo, num, lab, gate_owner)
                     if rec:
                         approved[stage] = True
@@ -798,16 +808,22 @@ def scan_issues(cfg, repos, led):
                                   "pid": pid, "state": state, "reason": reason})
                     print(f"LIVENESS {key} {stage} pid {pid} {state}: {reason}", file=sys.stderr)
                 started = entry.get("run_started_at")
-                finished = bool(started) and run_finished(entry)
                 # Post-run assertion (#7): a label the worker applied inside its own run window,
                 # with a bot-marked comment at or after it, is a self-approval. Checked BEFORE any
                 # deliverable/collect decision, so a forged label can never advance the phase.
-                if finished and (dead or state == PROBE_UNKNOWN):
-                    forged = forged_labels_in_window(cfg, repo, num, started, run_window_end(entry))
-                    if forged:
-                        action = _forge_escalate(cfg, key, repo, num, stage, forged, entry, led)
-                        lines.append(f"{key} {phase} {action}")
-                        continue
+                # Evaluated for ANY recorded window, not only a footer-completed one: a worker
+                # that forged a label and died without writing a footer is respawned
+                # (orphan-/empty-), and its forged approval must not survive into n+1 (#7 F1).
+                forged = (forged_labels_in_window(cfg, repo, num, started,
+                                                  run_window_end(entry)) if started else [])
+                if forged is None:
+                    # events/comments unreadable: record the blind spot, strip nothing (#7 F6).
+                    lines.append(f"{key} forge-check-unavailable {stage}")
+                    forged = []
+                if forged:
+                    action = _forge_escalate(cfg, key, repo, num, stage, forged, entry, led)
+                    lines.append(f"{key} {phase} {action}")
+                    continue
                 if dead:
                     if run_finished(entry):
                         # A footer is not a deliverable. Check GitHub truth before advancing.
@@ -1069,7 +1085,9 @@ def forged_labels_in_window(cfg, repo, num, started_iso, end_iso):
     Guarded by the same ordering rule as issue_events_actor_label/merge_gate, so a genuine owner
     approval that lands mid-run (nothing bot-written after it) is preserved. A label with no
     parsable timestamp cannot be placed in the window, so it is never stripped -- stripping is a
-    write against a real approval. Returns label names, sorted; [] when nothing is provable.
+    write against a real approval. Returns label names, sorted; [] when nothing is provable;
+    None when the events/comments could not be read, so the caller records the blind spot
+    instead of passing silently (#7 F6).
     """
     watch = set((cfg.get("approve_labels") or {}).values())
     abort = cfg.get("abort_label") or ""
@@ -1083,7 +1101,7 @@ def forged_labels_in_window(cfg, repo, num, started_iso, end_iso):
     ok, events = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/events",
                                 "--jq", '[.[] | select(.event=="labeled")]'])
     if not ok or not isinstance(events, list):
-        return []
+        return None
     inside = []
     for ev in events:
         name = (ev.get("label") or {}).get("name")
@@ -1097,7 +1115,7 @@ def forged_labels_in_window(cfg, repo, num, started_iso, end_iso):
         return []
     ok, comments = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
     if not ok or not isinstance(comments, list):
-        return []
+        return None
     bot_latest = _latest_bot_comment(comments)
     if bot_latest is None:
         return []                                    # owner approved mid-run: keep the label
@@ -1117,7 +1135,7 @@ def _forge_escalate(cfg, key, repo, num, stage, forged, entry, led):
                   f"(bot-marked comment at or after the label). The tick stripped those labels "
                   f"and added {ESCALATED}; the stage did not advance. Approvals belong to the "
                   f"gate owner alone - re-apply the label yourself if this was intended.",
-                  suffix="forge-ping")
+                  suffix="forge-ping", marker=PING_MARKER)
     log_progress({"kind": "stage", "item": key, "stage": stage, "status": "escalated",
                   "worker": "none", "error": f"self-approved {','.join(forged)}, needs you"})
     led[key] = {**entry, "phase": "escalated", "lock": None}
@@ -1263,11 +1281,13 @@ def spawn_stage_worker(cfg, item, led):
 # never rerouted through a child, which would be the same write by another route.
 
 
-def _post_comment(repo, num, body, suffix="merge-evidence"):
+def _post_comment(repo, num, body, suffix="merge-evidence", marker=BOT_MARKER):
     """Pipeline comment via --body-file: no shell quoting involved, and the body always carries
-    BOT_MARKER so it can never read as an owner command."""
-    if not body.endswith(BOT_MARKER):
-        body = body + f"\n{BOT_MARKER}"
+    a bot marker so it can never read as an owner command. marker=PING_MARKER is for escalation
+    notices: still pipeline-authored, but not counted as stage evidence by _latest_bot_comment,
+    so an owner re-approval written after the ping stays trusted (#7 F4)."""
+    if not body.endswith(marker):
+        body = body + f"\n{marker}"
     if STATE:
         path = os.path.join(STATE, f"{repo.replace('/', '-')}-{num}-{suffix}.md")
         try:
@@ -1445,10 +1465,14 @@ def merge_stage(cfg, item, led):
     gate_owner = cfg.get("gate_owner", "aethen22")
     labels = item.get("labels") or []
     entry = led.get(key, {})
+    # #7 s4 / F5: consume the scan's approval_meta so progress.jsonl records who approved.
+    meta = (item.get("approval_meta") or {}).get("merge") or {}
+    approver = {k: v for k, v in (("approved_by", meta.get("actor")),
+                                  ("approved_at", meta.get("ts"))) if v}
 
     def blocked(reason):
         log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "blocked",
-                      "worker": "hermes", "note": reason})
+                      "worker": "hermes", "note": reason, **approver})
         return False, reason
 
     gok, reason = merge_gate(cfg, repo, num, labels, gate_owner)
@@ -1466,7 +1490,8 @@ def merge_stage(cfg, item, led):
     if threads:
         _escalate_label(key, ESCALATED)
         log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "escalated",
-                      "worker": "hermes", "note": f"pr={pr} {threads} open review threads"})
+                      "worker": "hermes", "note": f"pr={pr} {threads} open review threads",
+                      **approver})
         return False, f"{threads} open review threads"
 
     if not already_merged:
@@ -1497,7 +1522,7 @@ def merge_stage(cfg, item, led):
     suffix = "; already-merged" if already_merged else ""   # retry of a partially torn-down merge
     note = f"merged pr={pr} sha={sha or 'none'}; checks={checks}; card={card}{suffix}"
     log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "ok",
-                  "worker": "hermes", "note": note})
+                  "worker": "hermes", "note": note, **approver})
     return True, f"merged PR #{pr} sha={sha or 'none'}; checks={checks}; card={card}{suffix}"
 
 

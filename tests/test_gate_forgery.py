@@ -158,7 +158,10 @@ class ForgeryTest(LifecycleTest):
         self.assertEqual(len(ping), 1)
         self.assertIn("--body-file", ping[0])
         body = open(ping[0][-1], encoding="utf-8").read()
-        self.assertTrue(body.endswith(scan.BOT_MARKER))
+        # The escalation ping is pipeline-authored but carries PING_MARKER, so it is not stage
+        # evidence and never invalidates the owner's later re-approval (#7 F4).
+        self.assertTrue(body.endswith(scan.PING_MARKER))
+        self.assertFalse(body.endswith(scan.BOT_MARKER))
         self.assertIn(SPEC, body)
         esc = [l for l in self.logs if l.get("status") == "escalated"]
         self.assertEqual(len(esc), 1)
@@ -241,6 +244,107 @@ class ForgeryTest(LifecycleTest):
         joined = "\n".join(a)
         for bad in ("attempt", "pid", "worktree", "/runs/"):
             self.assertNotIn(bad, joined)
+
+    # --- adversary round 1: F1, F2, F3, F4, F6 -------------------------------------------
+    def test_forged_label_stripped_on_orphan_run_without_footer(self):
+        # F1: the strip must not depend on run_finished(). A worker that labels itself and dies
+        # before writing a footer is respawned, so the forged approval has to be stripped in the
+        # same tick instead of surviving into attempt n+1.
+        started = NOW - timedelta(hours=1)
+        out = os.path.join(scan.RUNS, "no-footer.out")
+        os.makedirs(scan.RUNS, exist_ok=True)
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("partial output, no session footer\n")
+        led = {KEY: self.entry(stage="spec", lock="factory:working-spec",
+                               phase="spec-in-flight", run_started_at=iso(started), run_out=out)}
+        self.assertFalse(scan.run_finished(led[KEY]))
+        self.stub_gh([issue_item(1, ["factory:working-spec", SPEC])],
+                     events=[labeled(SPEC, "Aethen22", started + timedelta(seconds=5))],
+                     comments=[bot_comment(started + timedelta(minutes=30))])
+        lines, work = scan.scan_issues(CFG_A, [REPO], led)
+        self.assertIn(f"{KEY} spec-in-flight forge-spec", lines)
+        seq = [" ".join(c) for c in self.gh_calls]
+        self.assertTrue(any("--remove-label" in s and SPEC in s for s in seq),
+                        f"approval label not stripped: {seq}")
+        self.assertTrue(any("--add-label" in s and scan.ESCALATED in s for s in seq))
+        self.assertNotIn("orphan-spec->respawn", lines)
+        self.assertEqual(led[KEY]["phase"], "escalated")
+        self.assertIsNone(led[KEY]["lock"])
+        self.assertEqual(work, [])
+
+    def test_approval_not_recorded_while_stage_holds_its_own_lock(self):
+        # F2: approve-* on a stage that is still in flight is not owner evidence, so neither
+        # approved nor approval_meta may carry it (the label was applied before any bot comment
+        # to order against).
+        t = NOW - timedelta(minutes=5)
+        led = {KEY: self.entry(stage="triage", lock="factory:working-triage",
+                               phase="triage-in-flight", run_started_at=iso(NOW - timedelta(minutes=2)))}
+        self.stub_gh([issue_item(1, ["factory:awaiting-approval", TRIAGE, "factory:working-triage"])],
+                     events=[labeled(TRIAGE, "Aethen22", t)], comments=[])
+        lines, work = scan.scan_issues(CFG_A, [REPO], led)
+        self.assertNotIn(f"{KEY} triage-in-flight approve-triage->spec", lines)
+        for w in work:
+            self.assertEqual(w["approved"], {})
+            self.assertEqual(w["approval_meta"], {})
+
+    def test_quoted_marker_comment_does_not_invalidate_an_approval(self):
+        # F3: only the marker as the LAST line is pipeline-authored. A comment that merely quotes
+        # the marker must not fail-close every later approval on that issue.
+        t = NOW - timedelta(minutes=5)
+        quote = {"user": {"login": "Aethen22"},
+                 "body": "the pipeline appends <!-- factory-bot --> to its comments",
+                 "created_at": iso(t + timedelta(minutes=30))}
+        self.assertIsNone(scan._latest_bot_comment([quote]))
+        self.stub_gh([issue_item(1, ["factory:awaiting-approval", TRIAGE])],
+                     events=[labeled(TRIAGE, "Aethen22", t)], comments=[quote])
+        rec = scan.issue_events_actor_label(REPO, 1, TRIAGE, "aethen22")
+        self.assertTrue(rec)
+        lines, work = scan.scan_issues(CFG_A, [REPO], {})
+        self.assertEqual(lines, [f"{KEY} await-triage-approval approve-triage->spec"])
+        self.assertEqual(work[0]["approval_meta"]["triage"]["actor"], "Aethen22")
+
+    def test_owner_reapproval_after_an_escalation_ping_is_trusted(self):
+        # F4: the forge ping uses PING_MARKER, so a label re-applied by the owner after it is
+        # still an approval -- the escalation is reversible by the gate owner.
+        ping_at = NOW - timedelta(minutes=40)
+        label_at = NOW - timedelta(minutes=2)
+        ping = {"user": {"login": "Aethen22"},
+                "body": f"Stage spec applied {SPEC}\n{scan.PING_MARKER}",
+                "created_at": iso(ping_at)}
+        self.assertIsNone(scan._latest_bot_comment([ping]))
+        self.stub_gh([issue_item(1, ["factory:awaiting-approval", TRIAGE])],
+                     events=[labeled(TRIAGE, "Aethen22", label_at)], comments=[ping])
+        rec = scan.issue_events_actor_label(REPO, 1, TRIAGE, "aethen22")
+        self.assertTrue(rec)
+        self.assertEqual(rec["ts"], iso(label_at))
+        # a real bot stage comment after the label still rejects it
+        self.stub_gh([issue_item(1, ["factory:awaiting-approval", TRIAGE])],
+                     events=[labeled(TRIAGE, "Aethen22", label_at)],
+                     comments=[ping, bot_comment(label_at + timedelta(seconds=1))])
+        self.assertIsNone(scan.issue_events_actor_label(REPO, 1, TRIAGE, "aethen22"))
+
+    def test_unreadable_evidence_is_recorded_not_silently_passed(self):
+        # F6: a comments/events fetch failure returns None (never an implicit pass) and the tick
+        # records forge-check-unavailable <stage> while stripping nothing.
+        started = NOW - timedelta(hours=1)
+        out = self.footer_file("unreadable.out")
+        led = {KEY: self.entry(stage="spec", lock="factory:working-spec",
+                               phase="spec-in-flight", run_started_at=iso(started), run_out=out)}
+        self.stub_gh([issue_item(1, ["factory:working-spec", SPEC])],
+                     events=[labeled(SPEC, "Aethen22", started + timedelta(seconds=5))],
+                     comments=[bot_comment(started + timedelta(minutes=30))])
+        orig = scan.gh_json_pages
+        try:
+            scan.gh_json_pages = lambda *a, **k: (False, "gh api failed")
+            self.assertIsNone(scan.forged_labels_in_window(CFG_A, REPO, 1, iso(started),
+                                                          scan.run_window_end(led[KEY])))
+            lines, _ = scan.scan_issues(CFG_A, [REPO], led)
+        finally:
+            scan.gh_json_pages = orig
+        joined = "\n".join(lines)
+        self.assertIn(f"forge-check-unavailable spec", joined)
+        self.assertNotIn("forge-spec", joined)
+        self.assertNotIn("--remove-label", " ".join(" ".join(c) for c in self.gh_calls))
 
 
 if __name__ == "__main__":
