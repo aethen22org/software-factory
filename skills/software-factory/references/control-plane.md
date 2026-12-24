@@ -16,7 +16,7 @@
 | `approve_comments` / `revise_prefix` | exact comment gates |
 | `working_labels` | lock label per in-flight stage |
 | `max_review_turns` | reviewer turns per thread before escalation (3) — read by `factory-scan.py` (#23 C5) |
-| `keep_labels` | labels a transition never prunes (#23 C3); `complexity-*` and a live `factory:working-*` are kept by prefix too |
+| `keep_labels` | labels a transition never prunes (#23 C3); `complexity-*` and a live lock label are kept by prefix too |
 | `stale_working_minutes` | lock age before an item is marked blocked (40) |
 | `worker.coding` / `worker.routing` / `worker.small_task` | Codex, GPT-when-tokens-else-Strata, Strata subagent |
 
@@ -30,7 +30,7 @@ Gates (you only): `factory:approve-triage`, `factory:approve-spec`, `factory:app
 
 **The reviewer recheck has no phase label (#23 F3).** There is no `factory:review-recheck`: nothing ever wrote it, and it is not in the repo's label inventory, so `gh issue edit --add-label` cannot create it and a detached worker cannot create labels at all (raw `gh api` POST is refused). The stage exists only as its lock `factory:working-review-recheck`, which reads as the phase `review-recheck-in-flight`; after the recheck worker finishes the item reads as `factory:review` again, which is where the ready-to-merge check and the next recheck both live. `config.yaml working_labels.review-recheck` is therefore the only config key for that stage.
 
-Labels must already exist in a watched repo for a transition to apply them. Creation is a bootstrap/orchestrator step (`gh label create`), never a worker's porcelain: `gh issue edit --add-label` silently fails for a label the repo does not have, and `add_label()` reports that failure rather than pretending success.
+Labels must already exist in a watched repo for a transition to apply them: `gh issue edit --add-label` silently fails for a label the repo does not have, and `add_label()` (`scripts/factory-scan.py:306`) reports that failure rather than pretending success, so the item gets neither its lock nor its phase label. Creating them is a bootstrap/setup step owned by the orchestrator (`gh label create` — see "Working-label bootstrap" at the end of this file), never a worker's porcelain: a detached worker cannot create labels, because `gh label create` is not approved worker porcelain and raw `gh api` POST/PUT/DELETE is refused in cron approval mode.
 
 ## Normative label precedence (`phase_from_labels`)
 
@@ -39,7 +39,7 @@ The most advanced state present wins, evaluated top-down. `factory:ready-to-merg
 what the item waits for, and they are never removed — without this order `await-merge`, and
 therefore `approve-merge->merge`, was unreachable while `factory:review` stayed on the issue.
 
-1. `factory:working-*` → `<stage>-in-flight` (a lock beats everything, including `ready-to-merge`)
+1. A stage lock (one of the six above) → `<stage>-in-flight` (a lock beats everything, including `ready-to-merge`)
 2. `factory:done` / `factory:blocked` → `terminal`
 3. `factory:escalated` → `escalated`
 4. `factory:ready-to-merge` → `await-merge`
@@ -102,7 +102,8 @@ re-verifies mergeability, checks and threads independently before any merge writ
 
 ## Merge stage rules (`merge_stage`, orchestrator only)
 
-`approve-merge->merge` is never a detached worker: there is no `factory:working-merge` lock and
+`approve-merge->merge` is never a detached worker: merge carries no lock label (it is not one of
+the six `working_labels`) and
 `spawn_stage_worker()` derives stages only from `orphan-`/`empty-`. A refused write is reported,
 never rerouted through a child.
 
@@ -146,3 +147,50 @@ intact. Open review threads → `factory:escalated`, labels kept.
 - `$HERMES_HOME/skills/software-factory/SKILL.md` — loaded by both jobs
 - repo `state/ledger.json`, `state/pending.json`, `state/daily-report.json`, `runs/` — gitignored
 - repo `logs/progress.jsonl` — committed by the daily job
+
+## Working-label bootstrap (`gh label create`, #28)
+
+Six locks must exist in every watched repo before any stage can take one — the values of
+`config.yaml working_labels` (`config.yaml:57-63`): `factory:working-triage`,
+`factory:working-spec`, `factory:working-coding`, `factory:working-review`,
+`factory:working-adversary`, `factory:working-review-recheck`. `gh issue edit --add-label`
+silently fails for a label the repo does not have (`add_label()`, `scripts/factory-scan.py:306`,
+reports it rather than pretending success), so an unbootstrapped repo never gets its lock or its
+phase label. Bootstrap is a **setup step for the orchestrator/human, never a worker's porcelain**:
+a detached worker cannot create labels (`gh label create` is not approved worker porcelain, and raw
+`gh api` POST/PUT/DELETE is refused in cron approval mode). `gh label create` errors when the label
+already exists — treat that as a no-op (`|| true`), or restyle with `gh label edit`. A repo created
+later (`triage` -> `new_repo`, approved, created under `aethen22org`) inherits no labels, so
+bootstrap must be re-run for it.
+
+One `gh label create` per lock, per watched repo (`<repo>` = a `nameWithOwner` from `owners:` in
+`config.yaml:2-4`, resolved by `gh repo list aethen22 --json nameWithOwner` and
+`gh api orgs/aethen22org/repos` — the same two reads `repo_list()` uses,
+`scripts/factory-scan.py:346-363`):
+
+- `gh label create factory:working-triage --repo "$repo" --color "#0e7a6f" || true`
+- `gh label create factory:working-spec --repo "$repo" --color "#0e7a6f" || true`
+- `gh label create factory:working-coding --repo "$repo" --color "#0e7a6f" || true`
+- `gh label create factory:working-review --repo "$repo" --color "#0e7a6f" || true`
+- `gh label create factory:working-adversary --repo "$repo" --color "#0e7a6f" || true`
+- `gh label create factory:working-review-recheck --repo "$repo" --color "#0e7a6f" || true`
+
+```bash
+for repo in $(gh repo list aethen22 --json nameWithOwner --jq '[.[].nameWithOwner]') \
+            $(gh api orgs/aethen22org/repos --jq '[.[].full_name]'); do
+  for lock in factory:working-triage factory:working-spec factory:working-coding \
+              factory:working-review factory:working-adversary factory:working-review-recheck; do
+    gh label create "$lock" --repo "$repo" --color "#0e7a6f" \
+      --description "stage in flight: $lock" || true   # already exists is a no-op
+  done
+done
+```
+
+The gap diagnostic lives on the **daily** path only: `scripts/daily-review.py` reads
+`gh label list --repo <repo> --json name` for each watched repo and prints
+`label_bootstrap repos=<n> gaps=<total> unknown=<k>`, one sorted `label-bootstrap missing <repo>
+<label>` line per gap, `label-bootstrap unknown <repo> <short error>` for a repo whose read failed,
+and `label-bootstrap gaps none` when clean. It is never added to `scripts/factory-scan.py` or the
+tick: the monitor digest must stay byte-stable (#23 C6) and a review tick is already exactly three
+gh reads (#23 C4/F4). Fail-closed — an unparsable or non-zero read marks that repo `unknown`, never
+"0 missing", and one repo's failure never suppresses the others.

@@ -191,15 +191,21 @@ def pr_mergeability(cfg, repo, pr):
 ```
 
 ```python
-def ready_to_merge(cfg, repo, num, labels, entry):
+def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None):
     """-> (ok, add, reason). Add factory:ready-to-merge ONLY when the adversary delivered,
     the PR is MERGEABLE with mergeStateStatus CLEAN, and open_threads() == 0."""
 ```
 
-Called from `scan_issues()` for items in phase `review`, `review-recheck` and
-`await-merge` only (bounded cost: three gh reads per item, never for queued/triage/spec
-items), using the existing transports — `pr_for_issue()` (`:1393`), `stage_delivered()`
-(`:1173`), `open_threads()` (`:1438`) — not new ones:
+Called from `_review_gate()` (`scripts/factory-scan.py:1777`) at `:1821`, which `scan_issues()`
+reaches only for items in phase `review` (`elif phase == "review":`, `:864`). There is no
+`review-recheck` phase and no `await-merge` re-check (#23 F3/F6): the recheck stage is visible
+only as its lock `factory:working-review-recheck`, which `phase_from_labels()` (`:411`, generic
+lock rule `:418-420`) reads as `review-recheck-in-flight` and hands to the in-flight path; an
+item already carrying `factory:ready-to-merge` never re-enters the gate. Bounded cost: three gh
+reads per review item — `pr_for_issue()` (`:1626`, used `:1790`), `thread_report()` (`:1671`,
+used `:1796`: one comments read yields the count and the ids) and `pr_mergeability()` — because
+`ready_to_merge()` (`:1741`) is handed the pr/threads it would otherwise re-read. Never for
+queued/triage/spec items.
 
 - `add` → `add_label(repo, num, READY_TO_MERGE)` (single writer, `:258`), once per
   transition (guarded by `READY_TO_MERGE not in labels`).
@@ -232,11 +238,13 @@ rebuttal budget.
 - `config.yaml`: add `review-recheck: factory:working-review-recheck` to `working_labels`
   (`:56-61`), and keep `max_review_turns: 3` (`:63`) — now actually read:
   `int(cfg.get("max_review_turns", 3))`.
-- `phase_from_labels()` (`:344-380`): the generic lock rule (`:352-353`) already yields
-  `review-recheck-in-flight`; add `factory:review-recheck` to the label set read and place it
-  **after** `READY_TO_MERGE` and **before** `REVIEW_LABEL` (`:362-365`), preserving #13's
-  ordering so `await-merge` and `approve-merge->merge` stay reachable. No other precedence
-  change (explicit non-goal).
+- **SUPERSEDED (#23 adversary F3 — not delivered).** This bullet asked for a
+  `factory:review-recheck` precedence branch between `READY_TO_MERGE` and `REVIEW_LABEL`; nothing
+  ever wrote that label, so the branch was unread and was removed. `phase_from_labels()`
+  (`scripts/factory-scan.py:411`) has no `factory:review-recheck` slot: `READY_TO_MERGE` ->
+  `await-merge` (`:429-430`), then `REVIEW_LABEL` -> `review` (`:436-437`), with the F3 note at
+  `:431-435`. A leftover `factory:review-recheck` reads as plain `review`. Authoritative text:
+  `skills/software-factory/references/control-plane.md:31` (label inventory) and `:51` (precedence).
 - Fix the multi-word stage split: replace `phase.split("-")[0]` (`:784`, `:1648`) and
   `item["action"].split("-")[1]` (`:1604`, `:1647`) with
   `stage_from_phase(phase)` / `stage_from_action(action)` that strip the
