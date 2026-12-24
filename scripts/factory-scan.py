@@ -17,9 +17,11 @@ Locations resolve at runtime (env var -> config.yaml `paths:` -> this script's o
 directory). Source carries no machine path: config.yaml is the only file to edit on a new
 host, and resolved paths appear only in failure messages, never in the digest.
 """
+import errno
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -141,9 +143,26 @@ WAIT_ACCEPT = "factory:waiting-acceptance"
 DONE = "factory:done"
 BLOCKED = "factory:blocked"
 ESCALATED = "factory:escalated"
+REVIEW_LABEL = "factory:review"
+READY_TO_MERGE = "factory:ready-to-merge"
+APPROVE_MERGE = "factory:approve-merge"
 BOT_MARKER = "<!-- factory-bot -->"     # comments the pipeline posts must carry this
+# gh exits non-zero with this text when a branch has no CI at all. This repo configures none,
+# so it satisfies the green-checks criterion and must be logged as checks=none-reported (#13 s6).
+NO_CHECKS_TEXT = "no checks reported"
 
 ALL_FACTORY_PREFIX = "factory:"
+
+PROBE_ALIVE, PROBE_DEAD, PROBE_UNKNOWN = "alive", "dead", "unknown"
+# winnt.h defines STILL_ACTIVE as 259: GetExitCodeProcess returns it for a RUNNING process,
+# and 259 is also a legitimate exit code, so it never decides a verdict on its own.
+STILL_ACTIVE_RUNNING = 259
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_SYNCHRONIZE = 0x0010
+WAIT_OBJECT_0, WAIT_TIMEOUT, WAIT_FAILED = 0, 258, 0xFFFFFFFF
+ERROR_INVALID_PARAMETER, ERROR_ACCESS_DENIED = 87, 5
+
+_LIVENESS_CHANGED = []   # keys whose pid_state changed this tick (stderr + ledger only)
 
 
 def _projects_token():
@@ -203,6 +222,46 @@ def run(args, timeout=60):
         return True, json.loads(body)
     except json.JSONDecodeError:
         return True, body
+
+
+def _decode_json_pages(body):
+    """gh api --paginate prints ONE JSON document per page, concatenated. json.loads on the
+    whole body raises JSONDecodeError, run() falls back to the raw string, and every
+    isinstance(data, list) guard reads that as False -- a silently dropped gate signal.
+    Decode documents in sequence with JSONDecoder().raw_decode and flatten them."""
+    dec = json.JSONDecoder()
+    out, idx, n = [], 0, len(body)
+    while idx < n:
+        while idx < n and body[idx] in " \r\n\t":
+            idx += 1
+        if idx >= n:
+            break
+        obj, end = dec.raw_decode(body, idx)
+        idx = end
+        if isinstance(obj, list):
+            out.extend(obj)
+        else:
+            out.append(obj)
+    return out
+
+
+def gh_json_pages(args, timeout=60):
+    """Every page of a paginated gh api read -> list. Never raises: a failed call returns
+    (False, msg), like run(). Use for events and comments, where a signal on page 2 must not
+    be missed (#13 s4)."""
+    ok, data = run(args, timeout=timeout)
+    if not ok:
+        return False, data
+    if isinstance(data, list):
+        return True, data
+    if data is None:
+        return True, []
+    if isinstance(data, str):
+        try:
+            return True, _decode_json_pages(data)
+        except (json.JSONDecodeError, ValueError) as e:
+            return False, f"unparseable gh json pages: {e}"
+    return True, [data]
 
 
 def parse_config(path):
@@ -287,7 +346,11 @@ def same_login(a, b):
 
 
 def phase_from_labels(labels):
-    """Label set -> phase. Working labels win, then approvals, then queue markers."""
+    """Label set -> phase: the most advanced state present wins, evaluated top-down.
+
+    A lock beats everything (an in-flight worker must never be re-queued), then terminal and
+    escalated, then ready-to-merge, then the stage labels, then queue markers.
+    """
     f = [l for l in labels if l.startswith(ALL_FACTORY_PREFIX)]
     for l in f:
         if l.startswith("factory:working-"):
@@ -296,10 +359,14 @@ def phase_from_labels(labels):
         return "terminal"
     if ESCALATED in f:
         return "escalated"
-    if "factory:review" in f:
-        return "review"
-    if "factory:ready-to-merge" in f:
+    # ready-to-merge outranks the stage labels below it (#13 s2). review/coding say where the
+    # build has been, never what the item waits for, and stage labels are never removed: with
+    # review checked first, await-merge -- and therefore approve-merge->merge -- was
+    # structurally unreachable while factory:review stayed on the issue.
+    if READY_TO_MERGE in f:
         return "await-merge"
+    if REVIEW_LABEL in f:
+        return "review"
     if "factory:coding" in f:
         return "coding"
     if "factory:spec-approval" in f:
@@ -319,8 +386,10 @@ def phase_from_labels(labels):
 
 def issue_events_actor_label(repo, num, want_label, gate_owner):
     """Did the gate owner add this label? GitHub exposes actor on issue events."""
-    ok, data = run(["gh", "api", f"repos/{repo}/issues/{num}/events", "--jq",
-                    '[.[] | select(.event=="labeled" or .event=="unlabeled")]'])
+    # Paginated: an older owner-applied approve label past page 1 used to be missed, stalling
+    # a legitimate merge (#13 s4).
+    ok, data = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/events",
+                              "--jq", '[.[] | select(.event=="labeled" or .event=="unlabeled")]'])
     if not ok or not isinstance(data, list):
         return False
     for ev in data:
@@ -335,7 +404,7 @@ def issue_events_actor_label(repo, num, want_label, gate_owner):
 def latest_owner_comment(repo, num, gate_owner, limit=1200):
     """Newest comment from the gate owner that is not pipeline-authored. Context only,
     never a command -- plain prose like 'resolve risks' is guidance for the worker."""
-    ok, data = run(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
+    ok, data = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
     if not ok or not isinstance(data, list):
         return ""
     for c in reversed(data):
@@ -355,7 +424,7 @@ def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
     so bot comments are marked with BOT_MARKER and never counted as commands. Only the
     first non-empty line of a comment can be a command -- quoting a gate phrase inside a
     longer report must not trigger a stage."""
-    ok, data = run(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
+    ok, data = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
     if not ok or not isinstance(data, list):
         return None
     signals = []
@@ -365,17 +434,29 @@ def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
         body = c.get("body") or ""
         if BOT_MARKER in body:
             continue                                   # written by the pipeline itself
-        first = ""
+        first_raw = ""
         for line in body.splitlines():
             if line.strip():
-                first = line.strip().lower()
+                first_raw = line.strip()
                 break
-        if not first:
+        if not first_raw:
             continue
+        first = first_raw.lower()
         if approve_comments.get("kickoff", "").lower() == first:
             signals.append(("kickoff", c.get("id")))
-        elif first.startswith(revise_prefix.lower() + ":"):
-            notes = body.split("\n", 1)[1].strip() if "\n" in body else first[len(revise_prefix) + 1:]
+        elif revise_prefix and first.startswith(revise_prefix.lower()) \
+                and ":" in first[len(revise_prefix):]:
+            # phrases are "factory: revise <stage>: <notes>" or "factory: revise: <notes>";
+            # notes are the rest of the command line plus any continuation lines.
+            rest = first_raw[len(revise_prefix):].strip()
+            if rest.startswith(":"):
+                rest = rest[1:].strip()
+            else:
+                head, sep, tail = rest.partition(":")
+                if head.strip().lower() in ("triage", "spec"):
+                    rest = tail.strip()
+            cont = body.split("\n", 1)[1].strip() if "\n" in body else ""
+            notes = " ".join(x for x in (rest, cont) if x)
             signals.append(("revise:" + notes, c.get("id")))
         else:
             for name, text in approve_comments.items():
@@ -384,6 +465,188 @@ def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix):
     if not signals:
         return None
     return signals[-1]                                # newest wins
+
+
+def probe_pid(pid):
+    """Platform-safe liveness check -> (state, reason). Sends no signal, kills nothing.
+
+    Hard rule: a probe FAILURE is never PROBE_DEAD. Only an explicit not-found
+    (win32 error 87, POSIX ESRCH) or an explicit terminated state counts as dead;
+    everything else is PROBE_UNKNOWN, which the scan treats as alive and bounds with
+    the stale_working_minutes age backstop. On Windows the verdict comes from
+    WaitForSingleObject on a PROCESS_SYNCHRONIZE handle whenever one can be obtained:
+    WAIT_TIMEOUT = running, WAIT_OBJECT_0 = terminated. When the wait fails (observed
+    WAIT_FAILED winerr 5 on this host for QUERY_LIMITED|SYNCHRONIZE AND for SYNCHRONIZE
+    alone) GetExitCodeProcess is the only evidence left, and exit code 259 - winnt.h
+    STILL_ACTIVE, which is also a legitimate exit code - is PROBE_UNKNOWN, never
+    PROBE_ALIVE; any other code it returns is an explicit terminated state. The scan
+    collects a finished run via run_finished() when the verdict is UNKNOWN. An exit
+    code is never read as a positive alive verdict.
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return PROBE_UNKNOWN, "malformed pid"
+    if pid <= 0:
+        return PROBE_UNKNOWN, "non-positive pid"
+
+    if sys.platform.startswith("win"):
+        import ctypes                                    # stdlib; POSIX runs never touch kernel32
+        from ctypes import wintypes                      # DWORD / BOOL / HANDLE
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            handle = k32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, False, pid)
+        except Exception as e:                           # noqa: BLE001
+            return PROBE_UNKNOWN, f"{type(e).__name__}"
+        # Invalid handle == NULL (0) or INVALID_HANDLE_VALUE (-1); ctypes returns None for
+        # NULL, so both shapes are checked before the handle is ever waited on.
+        if handle is None or handle in (0, -1):
+            err = ctypes.get_last_error()
+            if err == ERROR_INVALID_PARAMETER:
+                return PROBE_DEAD, "no such process"
+            return PROBE_UNKNOWN, f"OpenProcess failed: winerr {err}"
+        def verdict(hnd, wait):
+            """Wait-state verdict; the first item is None when the wait gave no evidence."""
+            werr = ctypes.get_last_error()          # read BEFORE GetExitCodeProcess clobbers it
+            if wait == WAIT_TIMEOUT:
+                return PROBE_ALIVE, "wait timeout"
+            if wait == WAIT_OBJECT_0:
+                code = wintypes.DWORD()
+                if k32.GetExitCodeProcess(hnd, ctypes.byref(code)):
+                    return PROBE_DEAD, f"exited code {code.value}"
+                return PROBE_UNKNOWN, "exit code unreadable"
+            return None, f"WaitForSingleObject failed: winerr {werr}"
+
+        try:
+            v = verdict(handle, k32.WaitForSingleObject(handle, 0))
+            if v[0] is not None:
+                return v
+            # The combined mask can still lack SYNCHRONIZE, so ask for SYNCHRONIZE alone.
+            alt = k32.OpenProcess(PROCESS_SYNCHRONIZE, False, pid)
+            if alt is not None and alt not in (0, -1):
+                try:
+                    v2 = verdict(alt, k32.WaitForSingleObject(alt, 0))
+                    if v2[0] is not None:
+                        return v2
+                finally:
+                    try:
+                        k32.CloseHandle(alt)
+                    except Exception:                    # noqa: BLE001
+                        pass
+            # No wait-state available: exit code is the only evidence, and 259 is ambiguous
+            # (running process AND a legitimate exit code) -> UNKNOWN, never alive. Any other
+            # code GetExitCodeProcess returns is an explicit terminated state. An API failure
+            # here is UNKNOWN, never dead.
+            code = wintypes.DWORD()
+            if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                if code.value == STILL_ACTIVE_RUNNING:
+                    return PROBE_UNKNOWN, f"{v[1]}, exit code 259 ambiguous (running or exited-259)"
+                return PROBE_DEAD, f"exited code {code.value}"
+            return PROBE_UNKNOWN, v[1]
+        except Exception as e:                           # noqa: BLE001
+            return PROBE_UNKNOWN, f"{type(e).__name__}"
+        finally:
+            try:
+                k32.CloseHandle(handle)
+            except Exception:                            # noqa: BLE001
+                pass
+
+    try:
+        os.kill(pid, 0)                                  # POSIX-only, and errno 0 never signals
+    except OSError as e:
+        if e.errno == errno.ESRCH:
+            return PROBE_DEAD, "no such process"
+        if e.errno == errno.EPERM:
+            return PROBE_UNKNOWN, "operation not permitted"
+        return PROBE_UNKNOWN, f"{type(e).__name__}"
+    except Exception as e:                               # noqa: BLE001
+        return PROBE_UNKNOWN, f"{type(e).__name__}"
+    return PROBE_ALIVE, "signal 0 ok"
+
+
+def _candidate_pids(entry, stage):
+    """Every pid recorded for this key/stage: the current pid plus per-attempt pids."""
+    cands = []
+    pid = entry.get("pid")
+    # main's per-stage attempt API; a legacy entry's run_attempt still describes THIS pid,
+    # so it stays the ordering weight when no <stage>_attempt/stage key was recorded.
+    att = stage_attempt(entry, stage) or int(entry.get("run_attempt") or 1)
+    if pid is not None:
+        cands.append((att, pid))
+    for k, v in (entry.get("attempt_pids") or {}).items():
+        if k.startswith(f"{stage}-") and v is not None:
+            try:
+                cands.append((int(k.split("-")[1]), v))
+            except (IndexError, ValueError):
+                cands.append((0, v))
+    cands.sort(key=lambda t: t[0])
+    return [p for _n, p in cands]
+
+
+def _escalate_label(key, label):
+    """Labels only (porcelain add_label) - never approve tags, never a raw REST call.
+    Project card keys have no issue to label; the progress.jsonl line covers those."""
+    repo, _, num = key.partition("#")
+    if not repo or not num.isdigit():
+        return False, "not an issue key"
+    return add_label(repo, num, label)
+
+
+def _record_duplicate(key, stage, newest, older, entry, cfg):
+    """Record a duplicate live worker. The scan never kills it. First occurrence is logged
+    to progress.jsonl (read by daily-review); a repeat applies factory:escalated so the
+    gate owner decides, matching spec S5."""
+    cnt = int(entry.get("duplicate_count", 0)) + 1
+    entry["duplicate_count"] = cnt
+    entry["duplicate_pid"] = older
+    entry["duplicate_stage"] = stage
+    log_progress({"kind": "duplicate", "item": key, "stage": stage, "pid": newest,
+                  "duplicate_pid": older, "count": cnt})
+    if cnt >= 2:
+        ok, err = _escalate_label(key, ESCALATED)
+        detail = "escalated: factory:escalated applied" if ok else f"escalation failed: {err}"
+    else:
+        detail = "logged to progress.jsonl for the daily review"
+    print(f"DUPLICATE {key} {stage} newest {newest} older live pid {older} "
+          f"(not killed; {detail})", file=sys.stderr)
+
+
+def reverify_before_spawn(cfg, key, led, stage=None):
+    """Re-check liveness before spawning: a live worker holding factory:working-* is
+    never double-spawned. Returns (ok, msg). ok=False means suppress, and nothing
+    here kills a process or touches labels or run_attempt."""
+    entry = led.get(key, {})
+    if stage is None:
+        phase = entry.get("phase") or ""
+        stage = phase.split("-")[0] if phase.endswith("-in-flight") else ""
+    cands = _candidate_pids(entry, stage)
+    if not cands:
+        return True, "no recorded worker"
+    probed = [(p, probe_pid(p)) for p in cands]
+    not_dead = [(p, st) for p, (st, _r) in probed if st != PROBE_DEAD]
+    if not not_dead:
+        return True, "all recorded workers dead"
+    alive = [p for p, st in not_dead if st == PROBE_ALIVE]
+    survivors = [p for p, _st in not_dead]
+    if len(survivors) >= 2:
+        # Two pids recorded for one key and both survived the probe. UNKNOWN counts: on
+        # this host no wait-state is obtainable, so ALIVE is never reported for a running
+        # process. Dead pids are excluded, so this cannot invent a duplicate.
+        newest, older = survivors[-1], survivors[0]
+        _record_duplicate(key, stage, newest, older, entry, cfg)
+        led[key] = entry
+        return False, f"duplicate live worker pid {older}; spawn suppressed"
+    p, st = not_dead[0]
+    return False, f"worker pid {p} live/unknown; spawn suppressed"
 
 
 def scan_issues(cfg, repos, led):
@@ -427,7 +690,9 @@ def scan_issues(cfg, repos, led):
                 action = "approve-triage->spec"
             elif phase == "await-spec-approval" and approved.get("spec"):
                 action = "approve-spec->coding"
-            elif phase == "await-merge" and approved.get("merge"):
+            elif phase == "await-merge" and (approved.get("merge") or (sig and sig[0] == "merge")):
+                # Label approvals are actor-verified; comment approvals go through gate_comment(),
+                # which already drops bot-authored and non-owner comments (#13 s4).
                 action = "approve-merge->merge"
             elif phase == "await-triage-approval" and sig and sig[0].startswith("revise"):
                 action = "revise-triage"
@@ -444,21 +709,41 @@ def scan_issues(cfg, repos, led):
             # in-flight: verify the worker process is actually alive, not just the label
             if phase.endswith("-in-flight"):
                 stage = phase.split("-")[0]
-                pid = entry.get("pid")
-                dead = False
-                if pid:
-                    try:
-                        os.kill(int(pid), 0)
-                    except (OSError, ValueError):
-                        dead = True
+                # Probe every recorded pid for this stage, not just the current one:
+                # duplicate live pids from earlier attempts must be visible while in flight.
+                cands = _candidate_pids(entry, stage)
+                probed = [(p, probe_pid(p)) for p in cands]
+                pid = entry.get("pid") or (cands[-1] if cands else None)
+                if not probed:
+                    state, reason = PROBE_ALIVE, "no pid recorded"
+                else:
+                    states = dict(probed)
+                    state, reason = states.get(pid, (PROBE_UNKNOWN, "pid not probed"))
+                    alive = [p for p, (st, _r) in probed if st != PROBE_DEAD]
+                    if len(alive) >= 2:
+                        _record_duplicate(key, stage, alive[-1], alive[0], entry, cfg)
+                # UNKNOWN is treated as alive, never dead; a dead item needs every pid dead.
+                dead = bool(probed) and all(st == PROBE_DEAD for _p, (st, _r) in probed)
+                if state != entry.get("pid_state"):
+                    entry["pid_state"] = state
+                    _LIVENESS_CHANGED.append(key)
+                    log_progress({"kind": "liveness", "item": key, "stage": stage,
+                                  "pid": pid, "state": state, "reason": reason})
+                    print(f"LIVENESS {key} {stage} pid {pid} {state}: {reason}", file=sys.stderr)
                 started = entry.get("run_started_at")
                 if dead:
                     if run_finished(entry):
-                        action = f"collect-{stage}"     # worker exited normally; agent reads its output
-                    elif int(entry.get("run_attempt", 1)) + 1 > MAX_STAGE_ATTEMPTS:
+                        # A footer is not a deliverable. Check GitHub truth before advancing.
+                        delivered = stage_delivered(cfg, repo, num, stage, labels, entry)
+                        action = f"collect-{stage}" if delivered else f"empty-{stage}->respawn"
+                    elif next_attempt(entry, stage) > MAX_STAGE_ATTEMPTS:
                         action = f"cap-{stage}->{BLOCKED}"
                     else:
                         action = f"orphan-{stage}->respawn"
+                elif state == PROBE_UNKNOWN and started and run_finished(entry):
+                    # No wait-state verdict on this host: the session footer is the evidence
+                    # that the worker finished, so the run is collected instead of blocking.
+                    action = f"collect-{stage}"
                 elif not started:
                     action = f"stale-orphan-{stage}"
                 else:
@@ -467,10 +752,12 @@ def scan_issues(cfg, repos, led):
                     limit = int(cfg.get("stale_working_minutes", 40))
                     if age > limit:
                         action = f"stale-{stage}->{BLOCKED}"
+                led[key] = entry          # pid_state cached; never affects the digest
             lines.append(f"{key} {phase} {action}")
             if action != "none":
                 work.append({"key": key, "repo": repo, "number": num, "phase": phase,
-                             "action": action, "approved": approved, "signal": sig})
+                             "action": action, "approved": approved, "signal": sig,
+                             "labels": labels})
     return lines, work
 
 
@@ -568,6 +855,163 @@ def run_finished(entry):
 MAX_STAGE_ATTEMPTS = 5
 
 
+# --- per-item worker worktrees -----------------------------------------------------------
+# A stage worker must never edit the control-plane checkout that sync-runtime.py reads, so
+# each item gets runs/wt-<safe>, created from the merged default branch before Popen. Worktree
+# paths, pids and shas live in the ledger and progress.jsonl only, never in the digest lines.
+
+
+def default_ref(cfg, repo_root):
+    """Worktree start point: origin/HEAD, else config default_branch, else 'main'. Never
+    raises. Same precedence as sync-runtime.resolve_default_branch, so the scan's worker
+    worktrees and the sync can never disagree about which branch is canonical (review F4)."""
+    try:
+        p = subprocess.run(["git", "-C", repo_root, "symbolic-ref", "refs/remotes/origin/HEAD"],
+                           capture_output=True, text=True, timeout=30)
+        if p.returncode == 0 and (p.stdout or "").strip().startswith("refs/remotes/"):
+            return (p.stdout or "").strip()[len("refs/remotes/"):]
+    except Exception as e:                               # noqa: BLE001
+        pass
+    name = (cfg or {}).get("default_branch")
+    return str(name) if name else "main"
+
+
+def worker_worktree(key):
+    """runs/wt-<safe>, using the same slug as the prompt and output files."""
+    safe = key.replace("/", "-").replace("#", "-")
+    return os.path.join(RUNS, f"wt-{safe}") if RUNS else ""
+
+
+def _registered_worktree(repo_root, wt_path):
+    """Is wt_path a git worktree of repo_root? git worktree list --porcelain is the only
+    trustworthy answer: os.path.isdir passes for a half-created directory whose git metadata
+    was pruned, and spawning into that would silently run outside the isolation #6 adds."""
+    try:
+        p = subprocess.run(["git", "-C", repo_root, "worktree", "list", "--porcelain"],
+                           capture_output=True, text=True, timeout=60)
+    except Exception as e:                               # noqa: BLE001
+        return False
+    if p.returncode != 0:
+        return False
+    want = os.path.normcase(os.path.normpath(wt_path))
+    for line in (p.stdout or "").splitlines():
+        if line.startswith("worktree "):
+            if os.path.normcase(os.path.normpath(line[len("worktree "):])) == want:
+                return True
+    return False
+
+
+def ensure_worker_worktree(cfg, wt_path):
+    """Create the worker's worktree before Popen. Reuse only a directory git registers as a
+    worktree: a stale/orphan lock keeps it, because deleting would throw away the worker's
+    uncommitted edits. A directory git does not register holds no resumable work, so it is
+    replaced rather than reused. Returns (ok, msg); never raises. ok == False means DO NOT
+    spawn - falling back to the control-plane checkout is exactly the defect #6 fixes."""
+    if not wt_path:
+        return False, "no RUNS location resolved"
+    if not REPO_ROOT:
+        return False, "no repo root resolved"
+    if os.path.isdir(wt_path):
+        if _registered_worktree(REPO_ROOT, wt_path):
+            return True, "reused existing worktree"
+        try:
+            shutil.rmtree(wt_path)
+        except OSError as e:
+            return False, f"stale worktree dir not removable: {e}"
+    ref = default_ref(cfg, REPO_ROOT)
+    try:
+        p = subprocess.run(["git", "-C", REPO_ROOT, "worktree", "add", "--detach",
+                            wt_path, ref], capture_output=True, text=True, timeout=60)
+    except Exception as e:                               # noqa: BLE001
+        return False, f"{type(e).__name__}: {e}"
+    if p.returncode != 0:
+        return False, (p.stderr or p.stdout).strip()[:300] or "git worktree add failed"
+    return True, ref
+
+
+def remove_worker_worktree(cfg, key, entry, abort=False):
+    """Remove a worktree only when the worker is finished (run_finished) or the owner aborted.
+    Never while in flight. Failures are reported for the caller to log; nothing raises."""
+    wt = (entry or {}).get("worktree")
+    if not wt:
+        return True, "no worktree recorded"
+    if not os.path.exists(wt):
+        return True, "worktree already gone"
+    if not abort and not run_finished(entry):
+        return True, "worker in flight: worktree kept"
+    if not REPO_ROOT:
+        return False, "no repo root resolved"
+    try:
+        p = subprocess.run(["git", "-C", REPO_ROOT, "worktree", "remove", "--force", wt],
+                           capture_output=True, text=True, timeout=60)
+    except Exception as e:                               # noqa: BLE001
+        return False, f"{type(e).__name__}: {e}"
+    if p.returncode != 0:
+        return False, (p.stderr or p.stdout).strip()[:300] or "git worktree remove failed"
+    return True, "removed"
+
+
+def stage_attempt(entry, stage):
+    """Attempts spent on THIS stage. New key <stage>_attempt; a legacy entry's run_attempt
+    counts only for the stage the entry itself recorded, so a messy spec never caps coding."""
+    per = entry.get(f"{stage}_attempt")
+    if per is not None:
+        return int(per)
+    legacy = entry.get("run_attempt")
+    if legacy is None:
+        return 0
+    entry_stage = entry.get("stage") or (entry.get("lock") or "").replace("factory:working-", "")
+    return int(legacy) if entry_stage == stage else 0
+
+
+def next_attempt(entry, stage):
+    return stage_attempt(entry, stage) + 1
+
+
+def _utc(ts):
+    """Parse an ISO timestamp into an aware datetime; None when unusable."""
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def stage_delivered(cfg, repo, num, stage, labels, entry):
+    """Did the finished worker actually deliver the artifact? Read-only GitHub checks, never
+    inferred from the run output text. review/adversary/merge count as delivered: their findings
+    are PR review threads and a false respawn would double-post them. A gh failure never respawns."""
+    if stage in ("review", "adversary", "merge"):
+        return True
+    if stage == "triage":
+        return "factory:awaiting-approval" in labels
+    if stage == "spec":
+        started = _utc(entry.get("run_started_at"))
+        if started is None:
+            return True
+        ok, comments = gh_json_pages(
+            ["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments",
+             "--jq", '[.[] | select(.body | contains("<!-- factory-bot -->"))]'])
+        if not ok:
+            return True
+        if not isinstance(comments, list):
+            return True
+        for c in comments:
+            created = _utc(c.get("created_at"))
+            if created is not None and created >= started:
+                return True
+        return False
+    if stage == "coding":
+        branch = entry.get("branch") or f"factory-{repo.rsplit('/', 1)[-1]}-{num}"
+        ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "open",
+                       "--json", "headRefName"])
+        if not ok:
+            return True
+        return isinstance(prs, list) and any(p.get("headRefName") == branch for p in prs)
+    return True
+
+
 def spawn_stage_worker(cfg, item, led):
     """Launch a detached stage worker that survives the tick.
 
@@ -576,12 +1020,13 @@ def spawn_stage_worker(cfg, item, led):
     session ends, which left locks pointing at dead pids. start_new_session + breakaway
     puts the child outside the gateway's process group.
     """
-    stage = item["action"].split("-")[1] if item["action"].startswith("orphan-") else None
+    stage = (item["action"].split("-")[1]
+             if item["action"].startswith(("orphan-", "empty-")) else None)
     if not stage:
         return False, "no stage"
     key = item["key"]
     entry = led.get(key, {})
-    attempt = int(entry.get("run_attempt", 1)) + 1
+    attempt = next_attempt(entry, stage)
     if attempt > MAX_STAGE_ATTEMPTS:
         return False, f"attempt cap reached ({attempt})"
     safe = key.replace("/", "-").replace("#", "-")
@@ -589,6 +1034,7 @@ def spawn_stage_worker(cfg, item, led):
     out_path = os.path.join(RUNS, f"{safe}-{stage}-{attempt}.out")
     os.makedirs(STATE, exist_ok=True)
     os.makedirs(RUNS, exist_ok=True)
+    wt_path = worker_worktree(key)
     notes = ""
     sig = item.get("signal") or []
     if sig and str(sig[0]).startswith("revise:"):
@@ -597,13 +1043,30 @@ def spawn_stage_worker(cfg, item, led):
                                cfg.get("gate_owner", "aethen22"))
     if ctx:
         notes += f"\nLatest owner comment on the issue (guidance, not a command):\n{ctx}"
-    body = item.get("prompt") or (
+    identity = (
+        f"You are attempt {attempt} for stage {stage} for {key}. The ledger entry under "
+        f"state/ledger.json[\"{key}\"] describes YOU, including its pid - it is not an in-flight "
+        f"competitor. Do the stage work; never log \"skipped\" because of that entry.\n")
+    ok, msg = reverify_before_spawn(cfg, key, led, stage)   # scan->spawn is not atomic
+    if not ok:
+        return False, msg                                   # no prompt file written yet
+    wt_ok, wt_msg = ensure_worker_worktree(cfg, wt_path)
+    if not wt_ok:
+        # No worktree -> no spawn. Running in the control-plane checkout is the defect #6
+        # fixes; the item keeps its state and the next tick retries, like reverify_before_spawn.
+        log_progress({"kind": "worktree", "item": key, "stage": stage, "status": "fail",
+                      "worker": "none", "error": wt_msg})
+        return False, f"worktree unavailable: {wt_msg}"
+    work_dir = wt_path
+    prompt_dir = work_dir.replace("\\", "/")   # git-bash mangles backslashes in prompt text
+    base = (
         f"Software Factory stage: {stage} for {key}.\n"
         f"Read the issue with gh (labels and comments are the state), produce the stage output, "
         f"post comments ending with <!-- factory-bot -->, update labels, then log the stage:\n"
-        f"python scripts/factory-log.py --item {key} --stage {stage} --status ok --duration <s> --worker strata\n"
-        f"Work only inside {REPO_ROOT}. Never push to a default branch. execute_code is blocked "
+        f"python scripts/factory-log.py --item {key} --stage {stage} --status ok --duration <s> --worker strata --attempt {attempt}\n"
+        f"Work only inside {prompt_dir}. Never push to a default branch. execute_code is blocked "
         f"in unattended runs - use terminal and file tools.{notes}")
+    body = identity + (item.get("prompt") or base)
     with open(prompt_path, "w", encoding="utf-8") as fh:
         fh.write(body)
     try:
@@ -611,16 +1074,271 @@ def spawn_stage_worker(cfg, item, led):
             ["hermes", "chat", "--query-file", prompt_path.replace("\\", "/"),
              "--oneshot", "-s", "software-factory", "--run-budget", "420"],
             stdout=open(out_path, "w", encoding="utf-8"), stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL, start_new_session=True, cwd=REPO_ROOT)
+            stdin=subprocess.DEVNULL, start_new_session=True, cwd=work_dir)
     except Exception as e:                                  # noqa: BLE001
         return False, f"{type(e).__name__}: {e}"
+    attempt_pids = dict(entry.get("attempt_pids") or {})
+    attempt_pids[f"{stage}-{attempt}"] = proc.pid
     entry.update({"phase": f"{stage}-in-flight", "lock": f"factory:working-{stage}",
-                  "run_attempt": attempt, "pid": proc.pid, "run_out": out_path,
+                  f"{stage}_attempt": attempt, "stage": stage,
+                  "pid": proc.pid, "run_out": out_path,
+                  "attempt_pids": attempt_pids,
+                  "worktree": wt_path,
                   "run_started_at": datetime.now(timezone.utc).isoformat()})
     led[key] = entry
     log_progress({"kind": "spawn", "item": key, "stage": stage, "status": "ok",
-                  "worker": "strata", "note": f"detached attempt {attempt}, pid {proc.pid}"})
+                  "worker": "strata", "attempt": attempt,
+                  "worktree": wt_path,
+                  "note": f"detached attempt {attempt}, pid {proc.pid}"})
     return True, f"spawned {stage} attempt {attempt} pid {proc.pid}"
+
+
+# --- merge stage (orchestrator only) -----------------------------------------------------
+# Spec #13 s3/s5 fixes the teardown ORDER: verify -> squash-merge -> confirm MERGED -> close
+# issue -> add factory:done -> only THEN remove factory:review + factory:ready-to-merge.
+# Removing the stage labels early would leave a merged item untracked and re-queued into triage;
+# leaving them (the blocked path) keeps await-merge, so the next tick re-requests this merge.
+# Merge is never a detached worker stage: no factory:working-merge lock exists and
+# spawn_stage_worker() derives stages only from orphan-/empty-. A refused write is reported,
+# never rerouted through a child, which would be the same write by another route.
+
+
+def _post_comment(repo, num, body):
+    """Pipeline comment via --body-file: no shell quoting involved, and the body always carries
+    BOT_MARKER so it can never read as an owner command."""
+    if not body.endswith(BOT_MARKER):
+        body = body + f"\n{BOT_MARKER}"
+    if STATE:
+        path = os.path.join(STATE, f"{repo.replace('/', '-')}-{num}-merge-evidence.md")
+        try:
+            os.makedirs(STATE, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            return run(["gh", "issue", "comment", str(num), "--repo", repo, "--body-file", path])
+        except OSError:
+            pass
+    return run(["gh", "issue", "comment", str(num), "--repo", repo, "--body", body])
+
+
+def merge_gate(cfg, repo, num, labels, gate_owner):
+    """Re-verify the merge gate before any write (#13 s4/s5).
+
+    Trusted when factory:approve-merge is on the issue now AND a labeled event names the gate
+    owner (case-folded), or when an exact non-bot comment from the gate owner says the approve
+    phrase; newest signal wins. Workers hold the owner's token, so an approval counts only when
+    NO bot-marked comment was posted after it. -> (ok, reason)."""
+    approve_label = (cfg.get("approve_labels") or {}).get("merge", APPROVE_MERGE)
+    approve_text = ((cfg.get("approve_comments") or {}).get("merge", "") or "").lower()
+    label_ok, label_at = False, None
+    ok, events = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/events",
+                                "--jq", '[.[] | select(.event=="labeled" or .event=="unlabeled")]'])
+    if not ok:
+        return False, f"events unreadable: {events}"
+    for ev in events:
+        if (ev.get("event") == "labeled"
+                and (ev.get("label") or {}).get("name") == approve_label
+                and same_login((ev.get("actor") or {}).get("login")
+                               or (ev.get("user") or {}).get("login"), gate_owner)):
+            label_ok = True
+            at = _utc(ev.get("created_at")) or _utc(ev.get("updated_at"))
+            if at and (label_at is None or at > label_at):
+                label_at = at
+    if approve_label not in (labels or []):
+        label_ok, label_at = False, None      # a label the owner later removed does not approve
+    comment_ok, comment_at = False, None
+    ok, comments = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
+    if not ok:
+        return False, f"comments unreadable: {comments}"
+    bot_latest = None
+    for c in comments:
+        body = c.get("body") or ""
+        created = _utc(c.get("created_at")) or _utc(c.get("updated_at"))
+        if BOT_MARKER in body:
+            if created and (bot_latest is None or created > bot_latest):
+                bot_latest = created
+            continue
+        if not same_login((c.get("user") or {}).get("login"), gate_owner):
+            continue
+        first = ""
+        for line in body.splitlines():
+            if line.strip():
+                first = line.strip().lower()
+                break
+        if approve_text and first == approve_text:
+            comment_ok = True
+            if created and (comment_at is None or created > comment_at):
+                comment_at = created
+    if not label_ok and not comment_ok:
+        return False, "no owner-verified approve-merge signal"
+    times = [t for t in (label_at, comment_at) if t is not None]
+    sig_at = max(times) if times else None
+    if sig_at is None:
+        # Unordered signal: §5 step 1 trusts an approval only when nothing bot-marked
+        # postdates it, and that ordering cannot be established without a timestamp.
+        # An unparsable/absent created_at must never read as an approval.
+        return False, "approval signal has no timestamp; ordering unverifiable"
+    if bot_latest is not None and bot_latest > sig_at:
+        return False, "bot comment postdates the approval"
+    return True, ("approve-merge label by " + gate_owner if label_ok else
+                  "approve-merge comment by " + gate_owner)
+
+
+def pr_for_issue(cfg, repo, num, entry):
+    """PR for this item, open OR merged -> (ok, pr, already_merged).
+
+    No state filter (#13 review F1): spec S3 keeps the labels when the merge write succeeds
+    but the state confirmation or the teardown fails, so the next tick must re-request the
+    merge. An open-only read reports "no open PR" once the PR is MERGED, which made the
+    teardown (close, factory:done) unreachable and blocked the item forever. A merged PR
+    found here skips the merge write and continues teardown from S3 step 4.
+    """
+    branch = (entry or {}).get("branch") or f"factory-{repo.rsplit('/', 1)[-1]}-{num}"
+    ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "all",
+                   "--json", "number,state,headRefName", "--limit", "50"])
+    if ok and isinstance(prs, list):
+        for p in prs:
+            if p.get("headRefName") == branch:
+                merged = str(p.get("state") or "").upper() == "MERGED"
+                return True, p.get("number"), merged
+    return False, f"no PR found for branch {branch}", False
+
+
+def merge_sha(cfg, repo, pr):
+    """Squash-merge commit sha of the merged PR (#13 review F4). Read-only; '' when unreadable,
+    which the log line reports as sha=none rather than pretending a sha exists."""
+    ok, data = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "mergeCommitSha"])
+    if ok and isinstance(data, dict):
+        return str(data.get("mergeCommitSha") or "")
+    return ""
+
+
+def pr_checks(cfg, repo, pr):
+    """-> (green, label). gh exits non-zero for failing checks AND for 'no checks reported';
+    the latter is green here (this repo runs no CI) and is reported as none-reported (#13 s6).
+    A real failing check blocks."""
+    ok, data = run(["gh", "pr", "checks", str(pr), "--repo", repo])
+    text = str(data or "")
+    if NO_CHECKS_TEXT in text.lower():
+        return True, "none-reported"
+    if not ok or "fail" in text.lower():
+        return False, f"checks failed: {text[:200]}"
+    return True, "pass"
+
+
+def open_threads(cfg, repo, pr):
+    """Unresolved review threads -> (ok, count). A read failure blocks the merge, never merges."""
+    ok, data = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "reviewThreads"])
+    if not ok or not isinstance(data, dict):
+        return False, f"review threads unreadable: {str(data)[:200]}"
+    threads = data.get("reviewThreads")
+    if threads is None:
+        return False, "review threads missing from PR view"
+    return True, sum(1 for t in threads if not t.get("isResolved"))
+
+
+def card_done(cfg, repo, num):
+    """Mirror the linked Projects card to Done, or report none (#13 s5 step 6). Cards are a
+    mirror, never a gate, and a missing token or an empty board must never raise."""
+    org = (cfg.get("owners") or {}).get("org")
+    if not org:
+        return "none", "no org board"
+    board = int((cfg.get("projects") or {}).get("board", 1) or 1)
+    status_field = (cfg.get("projects") or {}).get("status_field", "Status")
+    q = ('{ organization(login: "%s") { projectV2(number: %d) { items(first: 100) { nodes { id '
+         'content { __typename ... on Issue { number repository { nameWithOwner } } } } '
+         'fields(first: 100) { nodes { __typename ... on ProjectV2SingleSelectField { id name '
+         'options { id name } } } } } } }' % (org, board))
+    ok, data = graphql(q, timeout=90)
+    if not ok:
+        return "none", f"card lookup: {str(data)[:120]}"
+    pj = ((data.get("data") or {}).get("organization") or {}).get("projectV2") or {}
+    card = None
+    for node in (pj.get("items") or {}).get("nodes") or []:
+        c = node.get("content") or {}
+        if (c.get("__typename") == "Issue" and c.get("number") == num
+                and (c.get("repository") or {}).get("nameWithOwner") == repo):
+            card = node.get("id")
+            break
+    if not card:
+        return "none", "no card linked to this issue"
+    field = next((f for f in (pj.get("fields") or {}).get("nodes") or []
+                  if f.get("name") == status_field), None)
+    option = next((o for o in (field or {}).get("options") or [] if o.get("name") == "Done"), None)
+    if not field or not option:
+        return "none", f"no Done option on field {status_field}"
+    mut = ('mutation { projectV2UpdateItem(input: { itemId: "%s", value: '
+           '{ singleSelectOptionId: "%s" } }) { item { id } } }' % (card, option.get("id")))
+    mok, mmsg = graphql(mut, timeout=90)
+    return ("done" if mok else f"failed: {str(mmsg)[:120]}"), mmsg
+
+
+def merge_stage(cfg, item, led):
+    """Run the merge stage for an approve-merge->merge item. -> (ok, msg); all writes porcelain.
+
+    Steps, in order (#13 s3): re-verify the gate, find the PR, read checks, read open threads,
+    squash-merge, confirm state == MERGED, close the issue, add factory:done, and only then
+    remove factory:review + factory:ready-to-merge, mirror the card, log the line. If gh refuses
+    the merge (cron approval mode): post ONE bot-marked evidence comment naming the PR, gate
+    actor, checks and intended teardown, log kind=merge status=blocked, and change no labels --
+    the item still resolves to await-merge and the next tick retries."""
+    repo, num, key = item["repo"], item["number"], item["key"]
+    gate_owner = cfg.get("gate_owner", "aethen22")
+    labels = item.get("labels") or []
+    entry = led.get(key, {})
+
+    def blocked(reason):
+        log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "blocked",
+                      "worker": "hermes", "note": reason})
+        return False, reason
+
+    gok, reason = merge_gate(cfg, repo, num, labels, gate_owner)
+    if not gok:
+        return blocked(reason)
+    pok, pr, already_merged = pr_for_issue(cfg, repo, num, entry)
+    if not pok:
+        return blocked(pr)
+    cok, checks = pr_checks(cfg, repo, pr)
+    if not cok:
+        return blocked(f"pr={pr} {checks}")
+    tok, threads = open_threads(cfg, repo, pr)
+    if not tok:
+        return blocked(f"pr={pr} {threads}")
+    if threads:
+        _escalate_label(key, ESCALATED)
+        log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "escalated",
+                      "worker": "hermes", "note": f"pr={pr} {threads} open review threads"})
+        return False, f"{threads} open review threads"
+
+    if not already_merged:
+        mok, mmsg = run(["gh", "pr", "merge", "--squash", "--repo", repo, str(pr)])
+        if not mok:
+            body = (f"Merge gate verified; the merge write itself is refused (cron approval mode).\n"
+                    f"PR #{pr} | gate actor {gate_owner} ({reason}) | checks={checks} | "
+                    f"open review threads 0.\n"
+                    f"Intended teardown: squash-merge PR #{pr}, close #{num}, add {DONE}, "
+                    f"then remove {REVIEW_LABEL} and {READY_TO_MERGE}, card -> Done.\n"
+                    f"Labels left intact; the next tick re-requests this merge.\n"
+                    f"{BOT_MARKER}")
+            _post_comment(repo, num, body)
+            return blocked(f"pr={pr} checks={checks} merge refused: {str(mmsg)[:200]}")
+
+    sok, state = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "state"])
+    if not sok or not isinstance(state, dict) or state.get("state") != "MERGED":
+        # Nothing was torn down: labels stay, so await-merge is re-requested, never untracked.
+        return blocked(f"pr={pr} merge not confirmed: state={state}")
+
+    sha = merge_sha(cfg, repo, pr)                   # S5 step 7 / S7: sha in the log line and ledger
+    run(["gh", "issue", "close", str(num), "--repo", repo])
+    add_label(repo, num, DONE)                       # terminal marker first
+    run(["gh", "issue", "edit", str(num), "--repo", repo,
+         "--remove-label", REVIEW_LABEL, "--remove-label", READY_TO_MERGE])   # only after done
+    card, _cmsg = card_done(cfg, repo, num)
+    led[key] = {**entry, "phase": "terminal", "lock": None, "pr": pr, "merge_sha": sha}
+    suffix = "; already-merged" if already_merged else ""   # retry of a partially torn-down merge
+    note = f"merged pr={pr} sha={sha or 'none'}; checks={checks}; card={card}{suffix}"
+    log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "ok",
+                  "worker": "hermes", "note": note})
+    return True, f"merged PR #{pr} sha={sha or 'none'}; checks={checks}; card={card}{suffix}"
 
 
 def main():
@@ -636,10 +1354,41 @@ def main():
     pending = {"work": work + proj_work}
     spawned = []
     capped = []
+    cleaned = []
+    merges = []
     for item in work:
-        if item["action"].startswith("orphan-"):
+        if item["action"].startswith(("orphan-", "empty-")):
+            stage = item["action"].split("-")[1]
+            if item["action"].startswith("empty-"):
+                log_progress({"kind": "respawn", "item": item["key"], "stage": stage,
+                              "status": "fail", "worker": "none",
+                              "error": "footer present, deliverable missing",
+                              "attempt": next_attempt(led.get(item["key"], {}), stage)})
+            else:
+                # scan->spawn is not atomic: re-probe before respawning an orphan.
+                rok, rmsg = reverify_before_spawn(cfg, item["key"], led, stage)
+                if not rok:
+                    spawned.append({"key": item["key"], "ok": False, "msg": rmsg})
+                    continue
             ok, msg = spawn_stage_worker(cfg, item, led)
             spawned.append({"key": item["key"], "ok": ok, "msg": msg})
+        elif item["action"] == "approve-merge->merge":
+            # Orchestrator step, never a detached worker: there is no factory:working-merge
+            # lock and spawn_stage_worker() derives stages only from orphan-/empty-. A refused
+            # write is reported inside merge_stage(), never rerouted through a child (#13 s5).
+            mok, mmsg = merge_stage(cfg, item, led)
+            merges.append({"key": item["key"], "ok": mok, "msg": mmsg})
+        elif item["action"].startswith("stale"):
+            stage = item["phase"].split("-")[0]
+            reason = ("lock label with no run_started_at and no live pid"
+                      if item["action"].startswith("stale-orphan-")
+                      else "run exceeded stale_working_minutes")
+            run(["gh", "issue", "edit", str(item["number"]), "--repo", item["repo"],
+                 "--remove-label", f"factory:working-{stage}", "--add-label", BLOCKED])
+            led[item["key"]] = {**led.get(item["key"], {}), "phase": "blocked", "lock": None}
+            log_progress({"kind": "stage", "item": item["key"], "stage": stage,
+                          "status": "blocked", "worker": "none", "error": reason})
+            capped.append(item["key"])
         elif item["action"].startswith("cap-"):
             stage = item["action"].split("-")[1]
             run(["gh", "issue", "edit", str(item["number"]), "--repo", item["repo"],
@@ -649,10 +1398,34 @@ def main():
                           "status": "blocked", "worker": "none",
                           "error": "attempt cap reached, needs you"})
             capped.append(item["key"])
-    if spawned or capped:
+        elif item["action"].startswith("collect-") or item["action"] == "abort":
+            # Cleanup only for a worker that finished (session footer) or an owner abort.
+            # An orphan/empty respawn keeps its worktree: the worker's edits may still be there.
+            stage = (item["action"].split("-")[1] if item["action"].startswith("collect-")
+                     else (item.get("phase") or "").split("-")[0])
+            ent = led.get(item["key"], {})
+            wok, wmsg = remove_worker_worktree(cfg, item["key"], ent,
+                                               abort=item["action"] == "abort")
+            if not wok:
+                log_progress({"kind": "worktree", "item": item["key"], "stage": stage,
+                              "status": "fail", "worker": "none", "error": wmsg})
+                print(f"WORKTREE-FAIL {item['key']} {stage} {wmsg}", file=sys.stderr)
+            elif ent.get("worktree"):
+                gone = not os.path.exists(ent["worktree"])
+                # Every cleanup decision is auditable, not just the failures (review F5).
+                log_progress({"kind": "worktree", "item": item["key"], "stage": stage,
+                              "status": "ok", "worker": "none",
+                              "note": (f"removed {ent['worktree']}" if gone
+                                       else f"kept in flight {ent['worktree']}")})
+                if gone:
+                    led[item["key"]] = {**ent, "worktree": None}
+                    cleaned.append(item["key"])
+    if spawned or capped or cleaned or merges or _LIVENESS_CHANGED:
         save_ledger(led)
     pending["spawned"] = spawned
     pending["capped"] = capped
+    pending["worktree_cleaned"] = cleaned
+    pending["merges"] = merges
     os.makedirs(STATE, exist_ok=True)
     json.dump(pending, open(os.path.join(STATE, "pending.json"), "w",
                             encoding="utf-8"), indent=2)

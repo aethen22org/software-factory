@@ -15,6 +15,7 @@ Schema (one JSON object per line):
   worker        codex | strata | hermes | none
   error         short message, "" when ok
   note          optional context for the daily review
+  attempt       per-stage attempt number (<stage>_attempt); omitted when not given
 
 Location precedence: FACTORY_PROGRESS env -> config.yaml paths.progress -> derived from
 this script's directory. No machine path in source; a missing config fails naming what was tried.
@@ -123,6 +124,7 @@ def main():
     p.add_argument("--error", default="")
     p.add_argument("--note", default="")
     p.add_argument("--kind", default="stage")
+    p.add_argument("--attempt", type=int, default=None)
     a = p.parse_args()
     event = {
         "ts": datetime.now(timezone.utc).isoformat(),
@@ -135,6 +137,8 @@ def main():
         "error": a.error,
         "note": a.note,
     }
+    if a.attempt is not None:
+        event["attempt"] = a.attempt
     progress = resolve_progress()
     os.makedirs(os.path.dirname(progress), exist_ok=True)
     with open(progress, "a", encoding="utf-8") as fh:

@@ -2,21 +2,40 @@
 """Copy the repo's canonical files into the Hermes runtime.
 
 The repo is the source of truth; Hermes executes from the resolved runtime scripts directory
-and loads skills from $HERMES_HOME/skills. Run this after merging a pull request that changed
-the factory, and before trusting any behaviour claim.
+and loads skills from $HERMES_HOME/skills. The source is the MERGED default branch's blobs,
+never the working tree: a dirty stage branch must not install unmerged code, and the drift
+test must report drift against what was actually merged. Run this after merging a pull
+request that changed the factory, and before trusting any behaviour claim.
 
-  sync-runtime.py            # copy scripts + skill
-  sync-runtime.py --check    # report drift without writing
+  sync-runtime.py            # copy scripts + skill, read from the default branch
+  sync-runtime.py --check    # report drift against those blobs without writing
 
 Location precedence: FACTORY_REPO / HERMES_HOME env -> config.yaml paths: -> derived from
 this script's own directory. No machine path in source; a missing config fails naming the
-paths tried. Sync semantics (byte comparison, per-file copy) are unchanged.
+paths tried. Byte comparison and per-file copy semantics are unchanged; only where the bytes
+come from is. Sync refuses when HEAD is not the default branch: zero files copied, zero
+progress lines. --check is a report and never exits 1 for a non-default HEAD.
 """
 import json
 import os
-import shutil
+import subprocess
 import sys
 from datetime import datetime, timezone
+
+# Source prefix in the default branch -> runtime destination key from resolve_locations().
+SOURCE_DIRS = [
+    ("scripts", "runtime_scripts"),
+    ("skills/software-factory", "skill_dir"),
+]
+
+
+class SyncRefusedError(RuntimeError):
+    """Sync would write from a checkout that is not the default branch, or would install
+    content that was never merged. Raised before any file is copied."""
+
+
+class GitError(RuntimeError):
+    """A git command the sync depends on failed; the message names what was tried."""
 
 
 def _derived_repo_root():
@@ -78,7 +97,7 @@ def parse_config(path):
 
 
 def resolve_locations():
-    """env -> config paths: -> derived. Returns repo root, hermes home, runtime scripts, progress."""
+    """env -> config paths: -> derived. Returns repo root, hermes home, runtime destinations."""
     derived_root = _derived_repo_root()
     candidates = []
     env_cfg = os.environ.get("FACTORY_CONFIG")
@@ -118,38 +137,205 @@ def resolve_locations():
         "repo_root": repo_root,
         "hermes_home": hermes_home,
         "runtime_scripts": pick("runtime_scripts", os.path.join(hermes_home, "scripts")),
+        "skill_dir": os.path.join(hermes_home, "skills", "software-factory"),
         "progress": pick("progress", os.path.join(repo_root, "logs", "progress.jsonl")),
+        # Optional top-level key; empty means "discover from origin/HEAD".
+        "default_branch": str(cfg.get("default_branch") or ""),
     }
 
 
+def _git(repo_root, args):
+    """git -C <repo> <args> -> (ok, stdout bytes | stderr text). Bytes, never text: blob
+    content must survive a non-UTF-8 file without a decode error."""
+    try:
+        p = subprocess.run(["git", "-C", repo_root] + list(args), capture_output=True)
+    except Exception as e:                                   # noqa: BLE001
+        return False, f"{type(e).__name__}: {e}"
+    if p.returncode != 0:
+        return False, (p.stderr or p.stdout).decode("utf-8", "replace").strip()[:300]
+    return True, p.stdout
+
+
+def _git_text(repo_root, args):
+    """Same call as _git, decoded: a failure message is already text, stdout is bytes."""
+    ok, out = _git(repo_root, args)
+    text = out.decode("utf-8", "replace") if isinstance(out, bytes) else str(out)
+    return ok, text.strip()
+
+
+def _bare(ref):
+    """refs/remotes/origin/main, origin/main and refs/heads/main all compare as 'main'."""
+    out = str(ref)
+    while True:
+        for pre in ("refs/remotes/", "refs/heads/", "origin/"):
+            if out.startswith(pre):
+                out = out[len(pre):]
+                break
+        else:
+            return out
+
+
+def resolve_default_branch(repo_root, cfg_default=""):
+    """origin/HEAD -> config.yaml default_branch -> literal "main". Never raises.
+
+    Same precedence as factory-scan.default_ref, so the sync and the worker worktrees can
+    never disagree about which branch is canonical (review F4).
+    """
+    ok, ref = _git_text(repo_root, ["symbolic-ref", "refs/remotes/origin/HEAD"])
+    if ok and ref.startswith("refs/remotes/"):
+        return ref[len("refs/remotes/"):]
+    if cfg_default:
+        return str(cfg_default)
+    return "main"
+
+
+def remote_backed(repo_root, default):
+    """True when <default> has a remote counterpart. A ref that exists only as a local branch
+    was never merged, so syncing from it would install unmerged code."""
+    if default.startswith("refs/remotes/") or default.startswith("origin/"):
+        return True
+    ok, _out = _git_text(repo_root, ["rev-parse", "--verify", "refs/remotes/origin/" + default])
+    return ok
+
+
+def default_sha(repo_root, default):
+    """40-hex revision the sync copies from; carried in the progress note."""
+    ok, sha = _git_text(repo_root, ["rev-parse", default])
+    if not ok or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha.lower()):
+        raise GitError(f"cannot resolve {default}: git rev-parse failed ({sha})")
+    return sha
+
+
+def default_files(repo_root, default):
+    """Inventory from the merged commit, not os.listdir: repo-relative blob paths."""
+    ok, out = _git_text(repo_root, ["ls-tree", "-r", "--name-only", default, "--",
+                                     "scripts", "skills/software-factory"])
+    if not ok:
+        raise GitError(f"cannot list {default}: git ls-tree failed ({out})")
+    return [line for line in out.splitlines() if line.strip()]
+
+
+def head_branch(repo_root):
+    """HEAD as a branch name, or detached:<sha> when symbolic-ref HEAD does not resolve."""
+    ok, ref = _git_text(repo_root, ["symbolic-ref", "HEAD"])
+    if ok and ref.startswith("refs/heads/"):
+        return ref[len("refs/heads/"):]
+    ok2, sha = _git_text(repo_root, ["rev-parse", "--short", "HEAD"])
+    return f"detached:{sha}" if ok2 else "unknown"
+
+
+def _dest_prefix(name):
+    """Which SOURCE_DIRS entry a default-branch blob path belongs to."""
+    for prefix, _dst in SOURCE_DIRS:
+        if name == prefix or name.startswith(prefix + "/"):
+            return prefix
+    return None
+
+
+def _walk_paths(base):
+    """Repo/runtime-relative-ish file list under base, forward slashes."""
+    out = []
+    for root, _dirs, files in os.walk(base):
+        for f in files:
+            out.append(os.path.relpath(os.path.join(root, f), base).replace("\\", "/"))
+    return out
+
+
+def _tracked_paths(repo_root):
+    """Checkout files git TRACKS under SOURCE_DIRS (git ls-files), forward slashes.
+
+    Drift is judged against tracked content only: an untracked local artifact
+    (__pycache__/*.pyc, a scratch probe) can never be installed, because the sync reads
+    blobs from the default branch, so treating it as drift blocks sync forever (review F1).
+    """
+    out = []
+    for prefix, _dst in SOURCE_DIRS:
+        ok, txt = _git_text(repo_root, ["ls-files", "--", prefix])
+        if not ok:
+            raise GitError(f"cannot list tracked files: git ls-files -- {prefix} failed ({txt})")
+        out += [line for line in txt.splitlines() if line.strip()]
+    return out
+
+
+def _runtime_only(path, default_dirs):
+    """Runtime files outside the installed inventory: byte-code caches, the runtime's own
+    config, other skills' subdirectories (whatsapp-bridge/). Informational, never a sync
+    blocker. A .py/.md in a directory the default branch actually has is real drift."""
+    if not (path.endswith(".py") or path.endswith(".md")):
+        return True
+    d = os.path.dirname(path)
+    return bool(d) and d not in default_dirs
+
+
 def sync(check_only=False):
+    """Copy default-branch blobs into the runtime; report drift against those blobs.
+
+    Returns {changed, missing_in_default, stray_runtime, ignored_runtime, sha, default,
+    head, refused, local_ref}. Refusal (off-default HEAD, tracked content that is not in
+    <default>, a runtime .py/.md ahead of what was merged, or a default with no remote
+    counterpart) happens BEFORE any copy, so a refused run touches zero files and logs zero
+    progress lines. Untracked checkout artifacts and runtime-only files are reported, never
+    refused.
+    """
     paths = resolve_locations()
-    map_pairs = [
-        (os.path.join(paths["repo_root"], "scripts"), paths["runtime_scripts"]),
-        (os.path.join(paths["repo_root"], "skills", "software-factory"),
-         os.path.join(paths["hermes_home"], "skills", "software-factory")),
-    ]
-    changed, missing = [], []
-    for src, dst in map_pairs:
-        if not os.path.isdir(src):
-            missing.append(src)
+    repo_root = paths["repo_root"]
+    default = resolve_default_branch(repo_root, paths["default_branch"])
+    head = head_branch(repo_root)
+    refused = _bare(head) != _bare(default)
+    if refused and not check_only:
+        raise SyncRefusedError(f"HEAD is on {head}, not {default}; refusing to sync")
+    local_ref = not remote_backed(repo_root, default)
+    if local_ref and not check_only:
+        raise SyncRefusedError(f"{default} has no remote counterpart; refusing to sync")
+
+    sha = default_sha(repo_root, default)
+    names = default_files(repo_root, default)
+    dest_of = {prefix: paths[key] for prefix, key in SOURCE_DIRS}
+    default_set = set(names)
+    default_dirs = {os.path.dirname(n).replace("\\", "/") for n in names}
+
+    # Two blocking buckets, plus an informational one. Never silent skips.
+    missing_in_default = sorted(p for p in _tracked_paths(repo_root) if p not in default_set)
+    stray_runtime, ignored_runtime = [], []
+    for prefix, dst in dest_of.items():
+        if not os.path.isdir(dst):
             continue
-        os.makedirs(dst, exist_ok=True)
-        for name in sorted(os.listdir(src)):
-            s, d = os.path.join(src, name), os.path.join(dst, name)
-            if not os.path.isfile(s):
+        for rel in _walk_paths(dst):
+            path = f"{prefix}/{rel}"
+            if path in default_set:
                 continue
-            needs = True
-            if os.path.exists(d):
-                src_bytes, dst_bytes = open(s, "rb").read(), open(d, "rb").read()
-                needs = src_bytes != dst_bytes
+            if _runtime_only(path, default_dirs):
+                ignored_runtime.append(path)
             else:
-                missing.append(d)
-            if needs:
-                changed.append(name)
-                if not check_only:
-                    shutil.copy2(s, d)
-    return changed, missing
+                stray_runtime.append(path)
+    stray_runtime = sorted(stray_runtime)
+    ignored_runtime = sorted(ignored_runtime)
+    if not check_only and (missing_in_default or stray_runtime):
+        detail = (" ".join(f"MISSING-IN-DEFAULT {p}" for p in missing_in_default)
+                  + " " + " ".join(f"STRAY-RUNTIME {p}" for p in stray_runtime)).strip()
+        raise SyncRefusedError(f"unmerged content, nothing copied: {detail}")
+
+    changed = []
+    for name in sorted(names):
+        prefix = _dest_prefix(name)
+        if prefix is None:
+            continue
+        ok, blob = _git(repo_root, ["show", f"{default}:{name}"])
+        if not ok:
+            raise GitError(f"git show {default}:{name} failed ({blob})")
+        rel = name[len(prefix) + 1:]
+        dst = os.path.join(dest_of[prefix], rel)
+        if os.path.isfile(dst) and open(dst, "rb").read() == blob:
+            continue
+        changed.append(name)
+        if not check_only:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as fh:
+                fh.write(blob)
+    return {"changed": changed, "missing_in_default": missing_in_default,
+            "stray_runtime": stray_runtime, "ignored_runtime": ignored_runtime,
+            "sha": sha, "default": default, "head": head,
+            "refused": refused, "local_ref": local_ref}
 
 
 def json_line(d):
@@ -158,20 +344,29 @@ def json_line(d):
 
 def main():
     check = "--check" in sys.argv[1:]
-    changed, missing = sync(check)
+    result = sync(check)
     if check:
-        print("DRIFT " + (" ".join(changed) if changed else "none"))
-        if missing:
-            print("MISSING " + " ".join(missing))
+        print("DRIFT " + (" ".join(result["changed"]) if result["changed"] else "none"))
+        for rel in result["missing_in_default"]:
+            print(f"MISSING-IN-DEFAULT {rel}")
+        for rel in result["stray_runtime"]:
+            print(f"STRAY-RUNTIME {rel}")
+        for rel in result["ignored_runtime"]:
+            print(f"IGNORED-RUNTIME {rel}")   # informational: never blocks a sync
+        if result["local_ref"]:
+            print(f"LOCAL-REF {result['default']} has no remote counterpart: sync would refuse")
+        if result["refused"]:
+            print(f"HEAD {result['head']} != {result['default']}")
         return
-    if changed:
-        progress = resolve_locations()["progress"]
-        os.makedirs(os.path.dirname(progress), exist_ok=True)
-        with open(progress, "a", encoding="utf-8") as fh:
-            fh.write(json_line({"ts": datetime.now(timezone.utc).isoformat(), "kind": "sync",
-                                "item": "runtime", "stage": "sync", "status": "ok",
-                                "note": "copied " + " ".join(changed)}))
-    print("synced " + (" ".join(changed) if changed else "nothing (runtime already matches repo)"))
+    progress = resolve_locations()["progress"]
+    os.makedirs(os.path.dirname(progress), exist_ok=True)
+    note = (f"copied {' '.join(result['changed'])} from {result['sha']}"
+            if result["changed"] else f"unchanged from {result['sha']}")
+    with open(progress, "a", encoding="utf-8") as fh:
+        fh.write(json_line({"ts": datetime.now(timezone.utc).isoformat(), "kind": "sync",
+                            "item": "runtime", "stage": "sync", "status": "ok", "note": note}))
+    print("synced " + (" ".join(result["changed"]) if result["changed"] else
+                       "nothing (runtime already matches the merged default branch)"))
 
 
 if __name__ == "__main__":
