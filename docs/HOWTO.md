@@ -18,7 +18,8 @@ The control plane is a repository: **`aethen22org/software-factory`**, cloned to
 
 ```
 software-factory/
-  config.yaml                       scope, tag names, comment phrases, limits, board
+  config.yaml                       scope, tag names, comment phrases, limits, board, sync_surface
+  .env.example                      env template (committed); the real .env is gitignored
   scripts/factory-scan.py           the tick (no LLM) -> synced to $HERMES_HOME/scripts
   scripts/factory-log.py            appends one JSON line per job event
   scripts/daily-review.py           chokepoint report from the log
@@ -34,6 +35,8 @@ Scope is derived each tick (`gh repo list aethen22` + `gh api orgs/aethen22org/r
 Every stage run must log itself (`python scripts/factory-log.py --item … --stage … --status … --duration … --worker …`). The daily job (`software-factory-daily-review`, 9am) runs `daily-review.py` on that log, files up to three improvement issues in this repo with the evidence quoted, commits the log, and pushes. Those issues travel through the same pipeline, so an upgrade needs your approval tags; after a merge the tick runs `sync-runtime.py` so the runtime picks it up.
 
 Config discovery accepts only a factory config — one that declares `owners` or `gate_owner` — so a runtime copy can never read Hermes' own `config.yaml`. `sync-runtime.py` **generates** `$HERMES_HOME/scripts/factory-config.yaml` from the merged `config.yaml`; never hand-edit that marker, edit the repo's `config.yaml` instead. To point the factory at another host use the override env vars (`FACTORY_REPO`, `FACTORY_CONFIG`, `FACTORY_LEDGER`, `FACTORY_PROGRESS`, `HERMES_HOME`), which still beat the `paths:` block; `sync-runtime.py --check` reports `MARKER-DRIFT` / `MARKER-MISSING` for the marker without refusing.
+
+**What the sync installs is declared in `config.yaml sync_surface:`** (repo prefix -> destination key from `paths:`). A dir you do not declare is never installed; adding a routine dir is a config edit, not a code change (#27 §1). `--check` reports runtime content by ownership: repo-owned drift (`MISSING-IN-DEFAULT`, `STRAY-RUNTIME`) refuses, while `USER-CONFIG` — files the repo never installed, such as another skill's directory or a backup you kept — is reported only and never written, so your own files cannot stall upgrades (#27 §2). When drift touches user-owned config, the orchestrator runs `sync-runtime.py --ping <repo#issue>`: it posts one bot-marked comment naming each file and asks you to decide (`keep-runtime` or `adopt-repo`) instead of deciding for you, and appends a `kind=drift` line to the job log (#27 §3). Answering is yours — delete/keep the file, or commit it in the repo so the sync owns it. `daily-review.py` includes that audit and reports `drift pending_owner_decisions` (#27 §4). Secrets stay in `.env`, never in git: `.gitignore` excludes `.env`/`.env.*` and keeps `.env.example` as the committed template (#27 §5).
 
 ## 3. Tag taxonomy
 
