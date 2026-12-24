@@ -26,7 +26,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-# factory-config.py lives beside this script in BOTH the repo copy and the runtime copy;
+# factory_config.py lives beside this script in BOTH the repo copy and the runtime copy;
 # hyphenated names are not importable, so the scripts dir goes on sys.path first.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import factory_config                                 # noqa: E402

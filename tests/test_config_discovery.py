@@ -30,6 +30,14 @@ MARKER = "factory-config.yaml"
 def np(p):
     """Compare paths with forward slashes: config values are written that way, joins are native."""
     return os.path.normpath(p).replace("\\", "/")
+
+
+def read_bytes(p):
+    """Read bytes with the handle closed (open(...).read() leaks a ResourceWarning)."""
+    with open(p, "rb") as fh:
+        return fh.read()
+
+
 HERMES_CFG = "model: gyro-gyro-s\nconfig_version: 2\n"
 REPO = "aethen22org/software-factory"
 KEY = f"{REPO}#1"
@@ -122,6 +130,55 @@ class RuntimeNonFactoryConfigTest(env_clean):
         self.assertFalse(np(paths["progress"]).startswith(np(home)))
         self.assertFalse(os.path.exists(os.path.join(home, "logs", "progress.jsonl")))
         self.assertFalse(os.path.exists(os.path.join(home, "state", "ledger.json")))
+
+    def test_marker_that_fails_the_predicate_is_rejected_and_search_continues(self):
+        """Spec §2: an existing candidate that is not a factory config is rejected, not accepted.
+
+        The marker sits beside the runtime scripts with Hermes' own keys, so discovery must fall
+        through to <derived repo root>/config.yaml — this is the only case that exercises the
+        reject-and-continue rule with the marker present.
+        """
+        d = os.path.join(self.tmp, "runtime")
+        rt = self.copy_scripts(d, names=("factory-scan.py", "factory_config.py"))
+        with open(os.path.join(rt, MARKER), "w", encoding="utf-8") as fh:
+            fh.write(HERMES_CFG)
+        with open(os.path.join(self.tmp, "config.yaml"), "w", encoding="utf-8") as fh:
+            fh.write(factory_cfg(self.tmp))
+        scan = self.load("scan_marker_non_factory", os.path.join(rt, "factory-scan.py"))
+        cfg, _paths = scan.resolve_locations()
+        self.assertEqual(np(scan.CONFIG), np(os.path.join(self.tmp, "config.yaml")))
+        self.assertEqual(cfg.get("gate_owner"), "aethen22")
+        self.assertEqual(cfg.get("owners", {}).get("org"), "aethen22org")
+
+    def test_rejected_candidate_reason_appears_in_the_raise_message(self):
+        """Spec §2 last bullet: rejected-but-present paths carry the reason."""
+        d = os.path.join(self.tmp, "runtime")
+        rt = self.copy_scripts(d, names=("factory-scan.py", "factory_config.py"))
+        with open(os.path.join(rt, MARKER), "w", encoding="utf-8") as fh:
+            fh.write(HERMES_CFG)
+        scan = self.load("scan_reject_reason", os.path.join(rt, "factory-scan.py"))
+        with self.assertRaises(FileNotFoundError) as ctx:
+            scan.resolve_locations()
+        msg = str(ctx.exception).replace("\\", "/")
+        self.assertIn(f"{np(os.path.join(rt, MARKER))} (not a factory config:"
+                      " no owners/gate_owner)", msg)
+        self.assertIn(np(os.path.join(self.tmp, "config.yaml")), msg)
+
+    def test_factory_repo_env_that_is_not_a_factory_config_falls_through_to_the_marker(self):
+        """§3 item 2 rejects a non-factory repo config; the marker candidate then wins."""
+        d = os.path.join(self.tmp, "runtime")
+        rt = self.copy_scripts(d, names=("factory-scan.py", "factory_config.py"))
+        repo = os.path.join(self.tmp, "hermes-like")
+        os.makedirs(repo, exist_ok=True)
+        with open(os.path.join(repo, "config.yaml"), "w", encoding="utf-8") as fh:
+            fh.write(HERMES_CFG)
+        with open(os.path.join(rt, MARKER), "w", encoding="utf-8") as fh:
+            fh.write(factory_cfg(self.tmp, repo_name="repo"))
+        os.environ["FACTORY_REPO"] = repo
+        scan = self.load("scan_env_repo_non_factory", os.path.join(rt, "factory-scan.py"))
+        cfg, _paths = scan.resolve_locations()
+        self.assertEqual(np(scan.CONFIG), np(os.path.join(rt, MARKER)))
+        self.assertEqual(cfg.get("gate_owner"), "aethen22")
 
     def test_scan_and_log_write_inside_the_repo_not_the_fake_home(self):
         home = os.path.join(self.tmp, "hermes")
@@ -228,7 +285,7 @@ class SyncMarkerTest(env_clean):
         rt = os.path.join(tmp, "hermes", "scripts")
         marker = os.path.join(rt, MARKER)
         self.assertTrue(os.path.isfile(marker))
-        self.assertEqual(open(marker, "rb").read(), (blob + "\n").encode("utf-8"))
+        self.assertEqual(read_bytes(marker), (blob + "\n").encode("utf-8"))
 
         env = sync_env(repo, tmp)
         saved = {k: os.environ.get(k) for k in env}
@@ -243,12 +300,12 @@ class SyncMarkerTest(env_clean):
         repo = make_repo(self.tmp)
         run_sync(repo, self.tmp)          # first sync installs scripts + marker
         marker = os.path.join(self.tmp, "hermes", "scripts", MARKER)
-        before = open(marker, "rb").read()
+        before = read_bytes(marker)
         p, _env = run_sync(repo, self.tmp)
         self.assertEqual(p.returncode, 0, dec(p.stderr))
         self.assertEqual(dec(p.stdout).strip(),
                          "synced nothing (runtime already matches the merged default branch)")
-        self.assertEqual(open(marker, "rb").read(), before)      # byte-identical, no churn
+        self.assertEqual(read_bytes(marker), before)      # byte-identical, no churn
         p2, _env2 = run_sync(repo, self.tmp, ["--check"])
         out = dec(p2.stdout)
         self.assertIn("DRIFT none", out)

@@ -51,7 +51,7 @@ Discovery semantics:
   naming every path tried in order, including the marker. Rejected-but-present paths appear in
   that message with the reason, so a tick failure is diagnosable without reading the code.
 
-Implementation: a new stdlib-only module `scripts/factory-config.py` holding
+Implementation: a new stdlib-only module `scripts/factory_config.py` holding
 `script_dir()`, `derived_repo_root()`, `default_hermes_home()`, `parse_config()`,
 `is_factory_config()`, `find_config()` and the constant `MARKER_NAME = "factory-config.yaml"`.
 Each script does `sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))` then
@@ -94,8 +94,10 @@ Instead, one small step after the blob loop (`sync-runtime.py:319-334`), only on
   (`sync-runtime.py:147-156`, bytes, no decode);
 - write it byte-for-byte to `os.path.join(paths["runtime_scripts"], MARKER_NAME)`;
 - report it in the result dict as a separate key `marker` =
-  `"copied" | "unchanged" | "failed: <msg>"`, so `changed` keeps its current meaning (blob paths
-  under `SOURCE_DIRS`) and the note built at `sync-runtime.py:363-364` stays accurate;
+  `"copied" | "unchanged" | "drift" | "missing" | "failed: <msg>"`, so `changed` keeps its current
+  meaning (blob paths under `SOURCE_DIRS`) and the note built at `sync-runtime.py:363-366` stays
+  accurate; `drift` and `missing` appear **only** on the `--check` path (`sync-runtime.py:310`,
+  `:323`, `:326`) and drive the `MARKER-DRIFT` / `MARKER-MISSING` reports in `main()` (`:356-360`);
 - a marker write failure never aborts a sync that already installed scripts — it is reported and
   logged (`kind=sync`, note names it), because the tick has the repo-copy fallback.
 
@@ -177,7 +179,7 @@ Assertions:
 - Byte-stable sorted digest: `factory-scan.py:1351` (`sorted(lines + issue_lines + proj_lines)`),
   tick `digest_sha` `factory-scan.py:1432-1438`; resolved paths never enter the digest.
 - Stdlib-only YAML subset parser (`parse_config`, `factory-scan.py:267-295`) — moved verbatim into
-  `scripts/factory-config.py`, no `yaml` import, nested scalar maps, comments ignored.
+  `scripts/factory_config.py`, no `yaml` import, nested scalar maps, comments ignored.
 - Label and gate semantics: `phase_from_labels` (`348-384`, precedence incl. `ready-to-merge`
   outranking stage labels), `issue_events_actor_label` (`387-401`, paginated actor check),
   `gate_comment` (`420-467`, first non-empty line, bot marker), `merge_gate` (`1123-1183`),
@@ -204,7 +206,7 @@ and confirm the tick reports `REPOS 5`.
 
 ## 10. Files touched
 
-`scripts/factory-config.py` (new shared discovery helper), `scripts/factory-scan.py`,
+`scripts/factory_config.py` (new shared discovery helper), `scripts/factory-scan.py`,
 `scripts/sync-runtime.py`, `scripts/factory-log.py`, `scripts/daily-review.py`,
 `tests/test_config_discovery.py`, `docs/HOWTO.md` (override env vars stay the way to point the
 factory at another host; the marker is generated, never hand-edited).

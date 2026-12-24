@@ -312,7 +312,10 @@ def _sync_marker(repo_root, default, runtime_scripts, check_only=False):
             os.makedirs(runtime_scripts, exist_ok=True)
         except OSError as e:
             return f"failed: {e}"
-    have = open(marker_path, "rb").read() if os.path.isfile(marker_path) else None
+    have = None
+    if os.path.isfile(marker_path):
+        with open(marker_path, "rb") as fh:
+            have = fh.read()
     if have == blob:
         return "unchanged"
     if have is None:

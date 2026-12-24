@@ -61,29 +61,30 @@ def parse_config(path):
     yaml is not guaranteed in the interpreter that runs cron scripts, so no imports."""
     root = {}
     stack = [(-1, root)]                     # (indent of keys living in this dict, dict)
-    for raw in open(path, encoding="utf-8"):
-        line = raw.rstrip()
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip())
-        while len(stack) > 1 and indent <= stack[-1][0]:
-            stack.pop()
-        key, _, val = stripped.partition(":")
-        val = val.strip()
-        if " #" in val:                       # drop trailing inline comment
-            val = val.split(" #", 1)[0].strip()
-        cur = stack[-1][1]
-        if val == "":
-            child = {}
-            cur[key] = child
-            stack.append((indent, child))
-        elif val[0] in "\"'":                  # quoted scalar: "" is a real empty string
-            cur[key] = val.strip("\"'")
-        elif val.isdigit():
-            cur[key] = int(val)
-        else:
-            cur[key] = val.strip('"').strip("'")
+    with open(path, encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.rstrip()
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip())
+            while len(stack) > 1 and indent <= stack[-1][0]:
+                stack.pop()
+            key, _, val = stripped.partition(":")
+            val = val.strip()
+            if " #" in val:                   # drop trailing inline comment
+                val = val.split(" #", 1)[0].strip()
+            cur = stack[-1][1]
+            if val == "":
+                child = {}
+                cur[key] = child
+                stack.append((indent, child))
+            elif val[0] in "\"'":              # quoted scalar: "" is a real empty string
+                cur[key] = val.strip("\"'")
+            elif val.isdigit():
+                cur[key] = int(val)
+            else:
+                cur[key] = val.strip('"').strip("'")
     return root
 
 
@@ -130,7 +131,7 @@ def find_config(script_file=None):
                 raise FileNotFoundError(f"factory config not found: {cand} (unreadable: "
                                         f"{type(e).__name__})") from e
             continue
-        tried.append(cand)
+        tried.append(f"{cand} (not a factory config: no owners/gate_owner)")
         if cand == env_cfg and not is_factory_config(cfg):
             raise FileNotFoundError(f"factory config not found: FACTORY_CONFIG override "
                                     f"{cand} declares neither owners nor gate_owner")
