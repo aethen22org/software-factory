@@ -41,7 +41,11 @@ Work type + complexity (set by triage): `enhancement`, `bugfix`, `complexity-low
 
 Phase (set by the pipeline): `factory:queued`, `factory:waiting-acceptance`, `factory:triage`, `factory:awaiting-approval`, `factory:spec`, `factory:spec-approval`, `factory:coding`, `factory:review`, `factory:escalated`, `factory:ready-to-merge`, `factory:done`, `factory:blocked`.
 
-Lock (set while a stage runs, cleared when it finishes): `factory:working-triage`, `factory:working-spec`, `factory:working-coding`, `factory:working-review`, `factory:working-adversary`.
+Phase also includes `factory:review-recheck` (#23 C5): a reviewer recheck after the adversary defended findings.
+
+`factory:ready-to-merge` is set by the **tick**, never by a worker (#23 C4): only after the adversary delivered, `gh pr view --json mergeable,mergeStateStatus` says `MERGEABLE`/`CLEAN`, and there are zero open review threads. An unreadable read labels nothing.
+
+Lock (set while a stage runs, cleared when it finishes): `factory:working-triage`, `factory:working-spec`, `factory:working-coding`, `factory:working-review`, `factory:working-adversary`, `factory:working-review-recheck`.
 
 Approval (set by **you**): `factory:approve-triage`, `factory:approve-spec`, `factory:approve-merge`, `factory:revise-triage`, `factory:revise-spec`, `factory:abort`.
 
@@ -86,6 +90,7 @@ Matching rules: trimmed, case-insensitive, whole comment body must equal the str
 4. Gate signals are checked only against your tags (actor-verified) and your exact comments.
 5. Output is a sorted digest with no timestamps. Hermes' `monitor` gate compares it with the previous tick: identical output = no agent run at all (zero tokens). Your own tag is what changes the digest and wakes the pipeline.
 6. Stale lock: a `factory:working-*` label with no run output older than `stale_working_minutes` (40) flips to `factory:blocked` and pings you, so a crashed worker can't lock an item forever.
+7. Transition pruning (#23 C2/C3): after a spawn or merge succeeds, the tick drops the labels that transition consumed — including the `factory:approve-*` tag it just acted on. `config.yaml keep_labels`, `complexity-*` and a live lock are never dropped, and a failed or refused write drops nothing. Prune and ledger-purge results go to stderr and `logs/progress.jsonl`, never into the digest, so `digest_sha` stays byte-stable on an idle tick (#23 C6).
 
 ## 6. Stages
 
@@ -110,6 +115,7 @@ hermes chat -q "<stage prompt>" > C:\github\software-factory\runs\<key>-<stage>-
 **Review** — worker reviews the diff and posts inline comments: one finding per thread, each with file/line, why it matters, and the concrete fix.
 
 **Adversary** — rebuts each thread. A rebuttal that holds withdraws the finding; a finding you defend gets fixed in code. Turn budget per thread is 3 reviewer turns; on the fourth the pipeline stops, applies `factory:escalated` and mentions you for a decision.
+Neither worker adds `factory:ready-to-merge` — the tick computes it from mergeability and open threads (#23 C4). Threads still open after the adversary delivered spawn a **review-recheck**; rounds are counted per thread id (`entry["finding_rounds"]`), so a new finding gets a fresh budget instead of burning another finding's 3 turns (#23 C5).
 
 **Merge** — needs zero open threads, your `factory:approve-merge`, and green `gh pr checks`. Squash-merge, close the issue, card → Done, label `factory:done`.
 

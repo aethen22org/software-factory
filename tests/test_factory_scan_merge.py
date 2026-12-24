@@ -215,6 +215,11 @@ class MergeFieldTest(unittest.TestCase):
         self.assertLess(i_done, i_remove)
         self.assertIn("factory:review", seq[i_remove])
         self.assertIn("factory:ready-to-merge", seq[i_remove])
+        # #23 C1/C2: the teardown goes through remove_labels() - one porcelain gh issue edit,
+        # and the consumed factory:approve-merge is pruned only inside the confirmed block.
+        self.assertEqual(seq[i_remove].count("--remove-label"), 3)
+        self.assertIn("factory:approve-merge", seq[i_remove])
+        self.assertFalse(any(c.startswith("gh api") and "labels" in c for c in seq))
         self.assertEqual(led[KEY]["phase"], "terminal")
         self.assertEqual(led[KEY]["merge_sha"], SHA)
         oks = [l for l in self.logs if l.get("kind") == "merge"]

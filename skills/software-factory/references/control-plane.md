@@ -15,15 +15,17 @@
 | `approve_labels` / `revise_labels` / `abort_label` | tag gates per stage |
 | `approve_comments` / `revise_prefix` | exact comment gates |
 | `working_labels` | lock label per in-flight stage |
-| `max_review_turns` | reviewer turns per thread before escalation (3) |
+| `max_review_turns` | reviewer turns per thread before escalation (3) — read by `factory-scan.py` (#23 C5) |
+| `keep_labels` | labels a transition never prunes (#23 C3); `complexity-*` and a live `factory:working-*` are kept by prefix too |
 | `stale_working_minutes` | lock age before an item is marked blocked (40) |
 | `worker.coding` / `worker.routing` / `worker.small_task` | Codex, GPT-when-tokens-else-Strata, Strata subagent |
 
 ## Label inventory (all 28 exist in every watched repo)
 
 Work type: `enhancement`, `bugfix` — complexity: `complexity-low`, `complexity-medium`, `complexity-high`.
-Phase: `factory:queued`, `factory:waiting-acceptance`, `factory:triage`, `factory:awaiting-approval`, `factory:spec`, `factory:spec-approval`, `factory:coding`, `factory:review`, `factory:escalated`, `factory:ready-to-merge`, `factory:done`, `factory:blocked`.
-Locks: `factory:working-triage`, `factory:working-spec`, `factory:working-coding`, `factory:working-review`, `factory:working-adversary`.
+Phase: `factory:queued`, `factory:waiting-acceptance`, `factory:triage`, `factory:awaiting-approval`, `factory:spec`, `factory:spec-approval`, `factory:coding`, `factory:review`, `factory:review-recheck`, `factory:escalated`, `factory:ready-to-merge`, `factory:done`, `factory:blocked`.
+`factory:ready-to-merge` is added by the **tick only** (#23 C4): adversary delivered + `mergeable=MERGEABLE` + `mergeStateStatus=CLEAN` + `open_threads()==0`. Workers never add it.
+Locks: `factory:working-triage`, `factory:working-spec`, `factory:working-coding`, `factory:working-review`, `factory:working-adversary`, `factory:working-review-recheck`.
 Gates (you only): `factory:approve-triage`, `factory:approve-spec`, `factory:approve-merge`, `factory:revise-triage`, `factory:revise-spec`, `factory:abort`.
 
 ## Normative label precedence (`phase_from_labels`)
@@ -37,12 +39,14 @@ therefore `approve-merge->merge`, was unreachable while `factory:review` stayed 
 2. `factory:done` / `factory:blocked` → `terminal`
 3. `factory:escalated` → `escalated`
 4. `factory:ready-to-merge` → `await-merge`
-5. `factory:review` → `review`, `factory:coding` → `coding`, `factory:spec-approval` →
+5. `factory:review-recheck` → `review-recheck` (#23 C5 — inserted here, nothing else moves)
+6. `factory:review` → `review`, `factory:coding` → `coding`, `factory:spec-approval` →
    `await-spec-approval`, `factory:spec` → `spec`, `factory:awaiting-approval` →
    `await-triage-approval`, `factory:triage` → `triage`, `factory:waiting-acceptance` →
    `await-owner-acceptance`, `factory:queued` → `queued`, none → `untracked`
 
-No phase name or action was added, removed or renamed.
+Only `factory:review-recheck` / `review-recheck-in-flight` and the action
+`adversary-delivered->recheck-review` were added (#23 C5); no other name or order changed.
 
 ## Scan phase → action table
 
@@ -57,6 +61,9 @@ No phase name or action was added, removed or renamed.
 | `await-spec-approval` + your `factory:approve-spec` | `approve-spec->coding` |
 | `await-spec-approval` + your `factory:revise-spec` | `revise-spec` |
 | `await-merge` + your `factory:approve-merge` (actor-verified) or the exact comment | `approve-merge->merge` — reachable because `ready-to-merge` outranks `factory:review`/`factory:coding` |
+| `review` / `review-recheck` + adversary delivered + 0 open threads + `MERGEABLE`/`CLEAN` | `none`; the tick adds `factory:ready-to-merge` once (#23 C4) |
+| `review` / `review-recheck` + adversary delivered + open threads | `adversary-delivered->recheck-review` (stage `review-recheck`); past `max_review_turns` for a thread id → `review-turns->escalated`, no spawn (#23 C5) |
+| unreadable mergeability / thread read | `none`, `kind=ready-check status=fail` in the job log + stderr — fails closed, never labels (#23 C4) |
 | any phase + your `factory:abort` | `abort` |
 | `*-in-flight` (working label) | `none`; `stale-<stage>->factory:blocked` when the run is older than `stale_working_minutes` |
 | `terminal` (`factory:done` / `factory:blocked`) | `none` |
@@ -73,7 +80,9 @@ Steps, strictly in order (#13 s3/s5): re-verify the gate → find the PR by bran
 so a merge whose confirmation or teardown failed is retried instead of reporting "no open PR") →
 read checks → read unresolved review threads → `gh pr merge --squash` (skipped when the PR is
 already `MERGED`) → confirm `state == MERGED` → close the issue → add `factory:done` → **only
-then** remove `factory:review` and `factory:ready-to-merge` → mirror the linked Projects card →
+then** remove `factory:review`, `factory:ready-to-merge` and the consumed `factory:approve-merge`
+(one porcelain `gh issue edit`, `remove_labels()` — the single removal primitive, #23 C1/C2) →
+mirror the linked Projects card →
 log `kind=merge` with `merged pr=<n> sha=<mergeCommitSha>; checks=<none-reported|pass>;
 card=<done|none>` (`sha=none` when the sha is unreadable). The sha also goes into the ledger as
 `merge_sha`; it never enters the digest. Swapping the last two would leave a merged item

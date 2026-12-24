@@ -128,6 +128,16 @@ class PrecedenceTest(unittest.TestCase):
 
     def test_stage_order_below_ready_to_merge_unchanged(self):
         self.assertEqual(scan.phase_from_labels(["factory:review"]), "review")
+        # #23 C5 inserts factory:review-recheck between ready-to-merge and review; nothing
+        # else in #13's order moved, so await-merge stays reachable above every stage label.
+        self.assertEqual(scan.phase_from_labels(["factory:review-recheck"]), "review-recheck")
+        self.assertEqual(scan.phase_from_labels(["factory:review-recheck", "factory:review"]),
+                         "review-recheck")
+        self.assertEqual(scan.phase_from_labels(["factory:ready-to-merge",
+                                                 "factory:review-recheck"]), "await-merge")
+        self.assertEqual(scan.phase_from_labels(["factory:working-review-recheck",
+                                                 "factory:review-recheck"]),
+                         "review-recheck-in-flight")
         self.assertEqual(scan.phase_from_labels(["factory:coding"]), "coding")
         self.assertEqual(scan.phase_from_labels(["factory:spec"]), "spec")
         self.assertEqual(scan.phase_from_labels(["factory:spec-approval"]),
