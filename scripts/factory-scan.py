@@ -587,7 +587,10 @@ def _attempt_pids(entry, stage):
             try:
                 by_attempt.setdefault(int(k.split("-")[1]), v)
             except (IndexError, ValueError):
-                by_attempt.setdefault(0, v)
+                # Not a real attempt number. next_attempt() never returns 0, so bucketing a
+                # malformed key ("coding-x") at 0 invented an attempt the orchestrator never
+                # spawned and fed a bogus number into the duplicate report (#12 F2).
+                continue
     return dict(sorted(by_attempt.items()))
 
 
@@ -613,11 +616,19 @@ def run_output_idle(entry, minutes):
     return age > minutes
 
 
-def _duplicate_attempts(entry, stage):
-    """Attempts whose recorded pid survived the probe. >=2 means two workers really are
-    running the same stage; 1 is normal even with three pids in the tree."""
+def _duplicate_attempts(entry, stage, states=None):
+    """Attempts whose recorded pid survived the probe. >=2 means two DISTINCT processes
+    really are running the same stage; 1 is normal even with three pids in the tree.
+    Collapsed by pid: one process recorded under two attempt numbers counts once, so a
+    respawn that re-recorded the wrapper pid cannot escalate (#12 F1).
+    `states` (pid -> probe verdict) reuses an already-computed probe (#12 F3)."""
     atts = _attempt_pids(entry, stage)
-    live = {a: p for a, p in atts.items() if probe_pid(p)[0] != PROBE_DEAD}
+    live, seen = {}, set()
+    for a, p in atts.items():
+        verdict = states[p] if states is not None and p in states else probe_pid(p)
+        if verdict[0] != PROBE_DEAD and p not in seen:
+            seen.add(p)
+            live[a] = p
     return live
 
 
@@ -660,7 +671,10 @@ def reverify_before_spawn(cfg, key, led, stage=None):
     cands = _candidate_pids(entry, stage)
     if not cands:
         return True, "no recorded worker"
-    live_att = _duplicate_attempts(entry, stage)
+    # Probe each DISTINCT pid once and hand the verdicts to the duplicate check instead
+    # of re-probing the same handles (#12 F3).
+    states = {p: probe_pid(p) for p in set(_attempt_pids(entry, stage).values())}
+    live_att = _duplicate_attempts(entry, stage, states)
     if not live_att:
         # Every recorded pid for this stage died: nothing to suppress. max() over an empty
         # dict crashed the whole tick (ValueError: max() iterable argument is empty), seen
@@ -745,7 +759,7 @@ def scan_issues(cfg, repos, led):
                 else:
                     states = dict(probed)
                     state, reason = states.get(pid, (PROBE_UNKNOWN, "pid not probed"))
-                    dup = _duplicate_attempts(entry, stage)
+                    dup = _duplicate_attempts(entry, stage, states)
                     if len(dup) >= 2:
                         _record_duplicate(key, stage, dup[max(dup)], dup[min(dup)], entry, cfg)
                 # UNKNOWN is treated as alive, never dead; a dead item needs every pid dead.

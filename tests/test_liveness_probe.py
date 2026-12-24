@@ -417,6 +417,48 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(msg, "all recorded workers dead; spawn allowed")
         self.assertEqual(self._dup_lines(), [])
 
+    def test_same_live_pid_under_two_attempts_is_not_a_duplicate(self):
+        """#12 F1: one live process recorded under two attempt numbers must count once,
+        so a respawn that re-recorded the wrapper pid cannot reach factory:escalated."""
+        proc = _sleep_child()
+        try:
+            led = {KEY: {"pid": proc.pid, "coding_attempt": 2, "phase": "coding-in-flight",
+                         "attempt_pids": {"coding-1": proc.pid, "coding-2": proc.pid}}}
+            self.assertEqual(len(fs._duplicate_attempts(led[KEY], "coding")), 1)
+            ok, msg = fs.reverify_before_spawn(CFG, KEY, led, "coding")
+            self.assertFalse(ok)
+            self.assertIn("live/unknown", msg)
+            self.assertNotIn("duplicate", msg)
+            self.assertEqual(self._dup_lines(), [])
+            self.assertNotIn("duplicate_pid", led[KEY])
+        finally:
+            proc.terminate()
+            proc.wait()
+
+    def test_repeat_duplicate_escalates(self):
+        """#12 F4 / spec S5: the FIRST occurrence is logged, the repeat applies
+        factory:escalated — the path test_two_real_attempts never exercised."""
+        labelled = []
+        old_add = fs.add_label
+        fs.add_label = lambda repo, num, label: (labelled.append((repo, num, label)), (True, ""))[1]
+        try:
+            entry = {"pid": 111, "duplicate_count": 0}
+            fs._record_duplicate(KEY, "coding", 111, 99, entry, CFG)
+            self.assertEqual(labelled, [])                 # first: logged only
+            self.assertEqual(len(self._dup_lines()), 1)
+            fs._record_duplicate(KEY, "coding", 111, 99, entry, CFG)
+            self.assertEqual(labelled, [("aethen22org/software-factory", "5", fs.ESCALATED)])
+            self.assertEqual(entry["duplicate_count"], 2)
+            self.assertEqual(len(self._dup_lines()), 2)
+        finally:
+            fs.add_label = old_add
+
+    def test_malformed_attempt_key_is_dropped(self):
+        """#12 F2: an unparsable suffix must not become a synthetic attempt 0."""
+        led = {KEY: {"pid": None, "coding_attempt": 2,
+                     "attempt_pids": {"coding-x": 12345, "coding-2": 12345}}}
+        self.assertEqual(list(fs._attempt_pids(led[KEY], "coding")), [2])
+
     def test_no_kill_probe_outside_probe_pid(self):
         """os.kill(pid, 0) must live only inside probe_pid's POSIX branch."""
         path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
