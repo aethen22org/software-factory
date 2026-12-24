@@ -26,6 +26,11 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
+# factory_config.py lives beside this script in BOTH the repo copy and the runtime copy;
+# hyphenated names are not importable, so the scripts dir goes on sys.path first.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import factory_config                                 # noqa: E402
+
 # Set by main() from resolve_locations(); module-level so helpers keep their signatures.
 REPO_ROOT = None
 HERMES_HOME = None
@@ -47,30 +52,16 @@ _ENV_OVERRIDE = {"repo_root": "FACTORY_REPO", "config": "FACTORY_CONFIG",
 
 def _derived_repo_root():
     """Repo root from where this script lives: dirname(dirname(realpath(__file__)))."""
-    return os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    return factory_config.derived_repo_root(__file__)
 
 
 def _default_hermes_home():
-    home = os.environ.get("HERMES_HOME")
-    if home:
-        return home
-    local_appdata = os.environ.get("LOCALAPPDATA")
-    if local_appdata:
-        return os.path.join(local_appdata, "hermes")
-    return os.path.join(os.path.expanduser("~"), ".local", "share", "hermes")
+    return factory_config.default_hermes_home()
 
 
 def _expand(value, resolved):
     """Fill {key} placeholders from already-resolved keys; an unknown placeholder is an error."""
-    out = str(value)
-    for _ in range(3):
-        if "{" not in out:
-            break
-        for key, val in resolved.items():
-            out = out.replace("{" + key + "}", str(val))
-    if "{" in out:
-        raise ValueError(f"unresolved placeholder in config paths: {out}")
-    return out
+    return factory_config._expand(value, resolved)
 
 
 def _resolve_paths(cfg):
@@ -104,23 +95,13 @@ def _resolve_paths(cfg):
 
 
 def _find_config():
-    """Config candidates in precedence order; missing config raises naming every path tried."""
-    candidates = []
-    env_cfg = os.environ.get("FACTORY_CONFIG")
-    if env_cfg:
-        candidates.append(env_cfg)
-    env_repo = os.environ.get("FACTORY_REPO")
-    if env_repo:
-        candidates.append(os.path.join(env_repo, "config.yaml"))
-    candidates.append(os.path.join(_derived_repo_root(), "config.yaml"))
-    tried = []
-    for cand in candidates:
-        if cand in tried:
-            continue
-        tried.append(cand)
-        if os.path.isfile(cand):
-            return cand, parse_config(cand)
-    raise FileNotFoundError("config not found: " + "; ".join(tried))
+    """Config candidates in precedence order; only a factory config is accepted.
+
+    Shared rule in factory_config.find_config(): an existing candidate without owners/gate_owner
+    is rejected and the search continues, so Hermes' own config.yaml can never win for a runtime
+    copy. A missing or non-factory config raises naming every path tried, including the marker.
+    """
+    return factory_config.find_config(__file__)
 
 
 def resolve_locations():
@@ -269,34 +250,9 @@ def gh_json_pages(args, timeout=60):
 
 
 def parse_config(path):
-    """Stdlib-only YAML subset: nested maps of scalars, comments ignored.
-    yaml is not guaranteed in the interpreter that runs cron scripts, so no imports."""
-    root = {}
-    stack = [(-1, root)]                     # (indent of keys living in this dict, dict)
-    for raw in open(path, encoding="utf-8"):
-        line = raw.rstrip()
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip())
-        while len(stack) > 1 and indent <= stack[-1][0]:
-            stack.pop()
-        key, _, val = stripped.partition(":")
-        val = val.strip()
-        if " #" in val:                       # drop trailing inline comment
-            val = val.split(" #", 1)[0].strip()
-        cur = stack[-1][1]
-        if val == "":
-            child = {}
-            cur[key] = child
-            stack.append((indent, child))
-        elif val[0] in "\"'":                  # quoted scalar: "" is a real empty string
-            cur[key] = val.strip("\"'")
-        elif val.isdigit():
-            cur[key] = int(val)
-        else:
-            cur[key] = val.strip('"').strip("'")
-    return root
+    """Stdlib-only YAML subset (see factory_config.parse_config); kept as a module alias so
+    existing callers and tests keep working."""
+    return factory_config.parse_config(path)
 
 
 def add_label(repo, num, label):
@@ -880,11 +836,17 @@ def scan_issues(cfg, repos, led):
                 elif not started:
                     action = f"stale-orphan-{stage}"
                 else:
-                    age = (datetime.now(timezone.utc) -
-                           datetime.fromisoformat(started)).total_seconds() / 60
-                    limit = int(cfg.get("stale_working_minutes", 40))
-                    if age > limit and run_output_idle(entry, limit):
-                        action = f"stale-{stage}->{BLOCKED}"
+                    started_dt = _utc(started)
+                    if started_dt is None:
+                        # Unparseable stamp: age is UNKNOWN, so stay in-flight. Never raise,
+                        # never stale->blocked on a stamp we cannot measure (#16 C4).
+                        action = "none"
+                    else:
+                        age = (datetime.now(timezone.utc) -
+                               started_dt).total_seconds() / 60
+                        limit = int(cfg.get("stale_working_minutes", 40))
+                        if age > limit and run_output_idle(entry, limit):
+                            action = f"stale-{stage}->{BLOCKED}"
                 led[key] = entry          # pid_state cached; never affects the digest
             lines.append(f"{key} {phase} {action}")
             if action != "none":
@@ -960,7 +922,7 @@ def scan_projects(cfg, led):
 
 def log_progress(event):
     """Append-only job log, one JSON line per event. Read by scripts/daily-review.py."""
-    event.setdefault("ts", datetime.now(timezone.utc).isoformat())
+    event.setdefault("ts", utc_now())
     try:
         os.makedirs(os.path.dirname(PROGRESS), exist_ok=True)
         with open(PROGRESS, "a", encoding="utf-8") as fh:
@@ -1114,7 +1076,7 @@ def run_window_end(entry):
             return datetime.fromtimestamp(os.path.getmtime(out), timezone.utc).isoformat()
         except OSError:
             pass
-    return datetime.now(timezone.utc).isoformat()
+    return utc_now()
 
 
 def forged_labels_in_window(cfg, repo, num, started_iso, end_iso):
@@ -1182,14 +1144,30 @@ def _forge_escalate(cfg, key, repo, num, stage, forged, entry, led):
     return f"forge-{stage}"
 
 
+def utc_now():
+    """Single source for every timestamp this process writes. UTC-aware by construction;
+    never the host local clock (TZ/LC_TIME cannot leak a future stamp) (#16 C1)."""
+    return datetime.now(timezone.utc).isoformat()
+
+
 def _utc(ts):
-    """Parse an ISO timestamp into an aware datetime; None when unusable."""
+    """Parse an ISO timestamp into an aware datetime; None when unusable.
+
+    A stamp that parses but is NAIVE is treated as UTC (#16 C2), never rejected: the
+    orchestrator hand-writes state/ledger.json, and a naive stamp with a +00:00 suffix on a
+    UTC+1 host used to fail the delivery lower bound and respawn finished work. An aware stamp
+    is returned unchanged. No clock comparison here - pure parser, so run_window_end() and
+    forged_labels_in_window() semantics are untouched.
+    """
     if not ts:
         return None
     try:
-        return _parse_ts(ts)
+        parsed = _parse_ts(ts)
     except ValueError:
         return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def stage_delivered(cfg, repo, num, stage, labels, entry):
@@ -1201,9 +1179,10 @@ def stage_delivered(cfg, repo, num, stage, labels, entry):
     if stage == "triage":
         return "factory:awaiting-approval" in labels
     if stage == "spec":
-        started = _utc(entry.get("run_started_at"))
+        raw = entry.get("run_started_at")
+        started = _utc(raw)
         if started is None:
-            return True
+            return True                      # unusable stamp never respawns (#16 C3)
         ok, comments = gh_json_pages(
             ["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments",
              "--jq", '[.[] | select(.body | contains("<!-- factory-bot -->"))]'])
@@ -1211,6 +1190,14 @@ def stage_delivered(cfg, repo, num, stage, labels, entry):
             return True
         if not isinstance(comments, list):
             return True
+        if started > _utc(utc_now()):
+            # Future stamp: it cannot be a lower bound, so ordering is unverifiable. Drop the
+            # bound, collect on any bot-marked comment, and report the anomaly to the job log -
+            # never to the digest, which must stay byte-stable (#16 C3).
+            log_progress({"kind": "stamp-anomaly", "item": f"{repo}#{num}", "stage": stage,
+                          "run_started_at": raw, "now": utc_now(),
+                          "reason": "future stamp: delivery lower bound skipped"})
+            return bool(comments)
         for c in comments:
             created = _utc(c.get("created_at"))
             if created is not None and created >= started:
@@ -1302,7 +1289,7 @@ def spawn_stage_worker(cfg, item, led):
                   "pid": proc.pid, "run_out": out_path,
                   "attempt_pids": attempt_pids,
                   "worktree": wt_path,
-                  "run_started_at": datetime.now(timezone.utc).isoformat()})
+                  "run_started_at": utc_now()})
     led[key] = entry
     log_progress({"kind": "spawn", "item": key, "stage": stage, "status": "ok",
                   "worker": "strata", "attempt": attempt,
