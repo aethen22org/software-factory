@@ -16,6 +16,8 @@ Schema (one JSON object per line):
   error         short message, "" when ok
   note          optional context for the daily review
   attempt       per-stage attempt number (<stage>_attempt); omitted when not given
+  approved_by   gate owner whose label/comment the scan verified (#7); omitted when not given
+  approved_at   timestamp of that verified approval; omitted when not given
 
 Location precedence: FACTORY_PROGRESS env -> config.yaml paths.progress -> derived from
 this script's directory. No machine path in source; a missing config fails naming what was tried.
@@ -125,6 +127,8 @@ def main():
     p.add_argument("--note", default="")
     p.add_argument("--kind", default="stage")
     p.add_argument("--attempt", type=int, default=None)
+    p.add_argument("--approved-by", default="")
+    p.add_argument("--approved-at", default="")
     a = p.parse_args()
     event = {
         "ts": datetime.now(timezone.utc).isoformat(),
@@ -139,6 +143,12 @@ def main():
     }
     if a.attempt is not None:
         event["attempt"] = a.attempt
+    # #7 s4: who approved, from the scan's approval_meta (ordered, bot-comment verified).
+    # Additive - omitted when not given, so existing callers and daily-review.py are untouched.
+    if a.approved_by:
+        event["approved_by"] = a.approved_by
+    if a.approved_at:
+        event["approved_at"] = a.approved_at
     progress = resolve_progress()
     os.makedirs(os.path.dirname(progress), exist_ok=True)
     with open(progress, "a", encoding="utf-8") as fh:
