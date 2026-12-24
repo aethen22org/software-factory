@@ -26,6 +26,11 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
+# factory-config.py lives beside this script in BOTH the repo copy and the runtime copy;
+# hyphenated names are not importable, so the scripts dir goes on sys.path first.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import factory_config                                 # noqa: E402
+
 # Set by main() from resolve_locations(); module-level so helpers keep their signatures.
 REPO_ROOT = None
 HERMES_HOME = None
@@ -47,30 +52,16 @@ _ENV_OVERRIDE = {"repo_root": "FACTORY_REPO", "config": "FACTORY_CONFIG",
 
 def _derived_repo_root():
     """Repo root from where this script lives: dirname(dirname(realpath(__file__)))."""
-    return os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    return factory_config.derived_repo_root(__file__)
 
 
 def _default_hermes_home():
-    home = os.environ.get("HERMES_HOME")
-    if home:
-        return home
-    local_appdata = os.environ.get("LOCALAPPDATA")
-    if local_appdata:
-        return os.path.join(local_appdata, "hermes")
-    return os.path.join(os.path.expanduser("~"), ".local", "share", "hermes")
+    return factory_config.default_hermes_home()
 
 
 def _expand(value, resolved):
     """Fill {key} placeholders from already-resolved keys; an unknown placeholder is an error."""
-    out = str(value)
-    for _ in range(3):
-        if "{" not in out:
-            break
-        for key, val in resolved.items():
-            out = out.replace("{" + key + "}", str(val))
-    if "{" in out:
-        raise ValueError(f"unresolved placeholder in config paths: {out}")
-    return out
+    return factory_config._expand(value, resolved)
 
 
 def _resolve_paths(cfg):
@@ -104,23 +95,13 @@ def _resolve_paths(cfg):
 
 
 def _find_config():
-    """Config candidates in precedence order; missing config raises naming every path tried."""
-    candidates = []
-    env_cfg = os.environ.get("FACTORY_CONFIG")
-    if env_cfg:
-        candidates.append(env_cfg)
-    env_repo = os.environ.get("FACTORY_REPO")
-    if env_repo:
-        candidates.append(os.path.join(env_repo, "config.yaml"))
-    candidates.append(os.path.join(_derived_repo_root(), "config.yaml"))
-    tried = []
-    for cand in candidates:
-        if cand in tried:
-            continue
-        tried.append(cand)
-        if os.path.isfile(cand):
-            return cand, parse_config(cand)
-    raise FileNotFoundError("config not found: " + "; ".join(tried))
+    """Config candidates in precedence order; only a factory config is accepted.
+
+    Shared rule in factory_config.find_config(): an existing candidate without owners/gate_owner
+    is rejected and the search continues, so Hermes' own config.yaml can never win for a runtime
+    copy. A missing or non-factory config raises naming every path tried, including the marker.
+    """
+    return factory_config.find_config(__file__)
 
 
 def resolve_locations():
@@ -265,34 +246,9 @@ def gh_json_pages(args, timeout=60):
 
 
 def parse_config(path):
-    """Stdlib-only YAML subset: nested maps of scalars, comments ignored.
-    yaml is not guaranteed in the interpreter that runs cron scripts, so no imports."""
-    root = {}
-    stack = [(-1, root)]                     # (indent of keys living in this dict, dict)
-    for raw in open(path, encoding="utf-8"):
-        line = raw.rstrip()
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip())
-        while len(stack) > 1 and indent <= stack[-1][0]:
-            stack.pop()
-        key, _, val = stripped.partition(":")
-        val = val.strip()
-        if " #" in val:                       # drop trailing inline comment
-            val = val.split(" #", 1)[0].strip()
-        cur = stack[-1][1]
-        if val == "":
-            child = {}
-            cur[key] = child
-            stack.append((indent, child))
-        elif val[0] in "\"'":                  # quoted scalar: "" is a real empty string
-            cur[key] = val.strip("\"'")
-        elif val.isdigit():
-            cur[key] = int(val)
-        else:
-            cur[key] = val.strip('"').strip("'")
-    return root
+    """Stdlib-only YAML subset (see factory_config.parse_config); kept as a module alias so
+    existing callers and tests keep working."""
+    return factory_config.parse_config(path)
 
 
 def add_label(repo, num, label):

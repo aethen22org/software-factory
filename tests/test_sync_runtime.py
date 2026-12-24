@@ -53,7 +53,9 @@ def make_repo(tmp):
         with open(os.path.join(repo, *path.split("/")), "wb") as fh:
             fh.write(blob)
     with open(os.path.join(repo, "config.yaml"), "w", encoding="utf-8") as fh:
-        fh.write("default_branch: main\n")
+        # A factory control-plane config: the acceptance rule (#10) rejects anything without
+        # owners/gate_owner, so a fixture config has to declare one.
+        fh.write("gate_owner: aethen22\ndefault_branch: main\n")
     git(repo, "init", "-q", "-b", "main")
     git(repo, "add", "-A")
     git(repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "base")
@@ -193,8 +195,8 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         self.assertEqual(p2.returncode, 0)
         out = dec(p2.stdout)
         self.assertIn("DRIFT none", out)
-        self.assertIn("IGNORED-RUNTIME scripts/factory-config.yaml", out)
         self.assertIn("IGNORED-RUNTIME scripts/whatsapp-bridge/bridge.py", out)
+        self.assertNotIn("IGNORED-RUNTIME scripts/factory-config.yaml", out)   # generated, own key
         self.assertNotIn("STRAY-RUNTIME", out)
 
     def test_progress_line_carries_kind_sync_and_source_sha(self):
@@ -208,10 +210,11 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         self.assertEqual(rows[0]["kind"], "sync")
         self.assertTrue(rows[0]["note"].startswith("copied "))
         self.assertEqual(rows[0]["note"], f"copied scripts/alpha.py scripts/beta.py "
-                                          f"skills/software-factory/SKILL.md from {sha}")
+                                          f"skills/software-factory/SKILL.md from {sha}; "
+                                          f"marker copied")
         run_sync(self.repo, self.tmp)          # nothing to copy now
         rows2 = [json.loads(l) for l in open(env["FACTORY_PROGRESS"], encoding="utf-8") if l.strip()]
-        self.assertEqual(rows2[1]["note"], f"unchanged from {sha}")
+        self.assertEqual(rows2[1]["note"], f"unchanged from {sha}")   # marker unchanged: no churn
         self.assertEqual(rows2[1]["kind"], "sync")
 
 
@@ -235,7 +238,7 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         git(self.repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
             "commit", "-q", "-am", "local")
         with open(os.path.join(self.repo, "config.yaml"), "w", encoding="utf-8") as fh:
-            fh.write("default_branch: local-only\n")
+            fh.write("gate_owner: aethen22\ndefault_branch: local-only\n")
         p, env = run_sync(self.repo, self.tmp)
         self.assertEqual(p.returncode, 1)
         self.assertIn("no remote counterpart", dec(p.stderr))

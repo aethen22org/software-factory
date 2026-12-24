@@ -26,76 +26,33 @@ import os
 import sys
 from datetime import datetime, timezone
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import factory_config                                 # noqa: E402
+
 
 def _derived_repo_root():
     """Repo root from where this script lives: dirname(dirname(realpath(__file__)))."""
-    return os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    return factory_config.derived_repo_root(__file__)
 
 
 def _expand(value, resolved):
     """Fill {key} placeholders from already-resolved keys; an unknown placeholder is an error."""
-    out = str(value)
-    for _ in range(3):
-        if "{" not in out:
-            break
-        for key, val in resolved.items():
-            out = out.replace("{" + key + "}", str(val))
-    if "{" in out:
-        raise ValueError(f"unresolved placeholder in config paths: {out}")
-    return out
+    return factory_config._expand(value, resolved)
 
 
 def parse_config(path):
-    """Stdlib-only YAML subset: nested maps of scalars, comments ignored."""
-    root = {}
-    stack = [(-1, root)]
-    for raw in open(path, encoding="utf-8"):
-        line = raw.rstrip()
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip())
-        while len(stack) > 1 and indent <= stack[-1][0]:
-            stack.pop()
-        key, _, val = stripped.partition(":")
-        val = val.strip()
-        if " #" in val:
-            val = val.split(" #", 1)[0].strip()
-        cur = stack[-1][1]
-        if val == "":
-            child = {}
-            cur[key] = child
-            stack.append((indent, child))
-        elif val[0] in "\"'":                  # quoted scalar: "" is a real empty string
-            cur[key] = val.strip("\"'")
-        elif val.isdigit():
-            cur[key] = int(val)
-        else:
-            cur[key] = val.strip('"').strip("'")
-    return root
+    """Stdlib-only YAML subset (see factory_config.parse_config); module alias for callers."""
+    return factory_config.parse_config(path)
 
 
 def resolve_progress():
-    """FACTORY_PROGRESS -> config paths.progress -> {repo_root}/logs/progress.jsonl."""
+    """FACTORY_PROGRESS -> config paths.progress -> {repo_root}/logs/progress.jsonl.
+
+    Acceptance is the shared rule: only a config declaring owners/gate_owner counts, so a
+    runtime copy never logs into Hermes' home through Hermes' own config.yaml.
+    """
     derived_root = _derived_repo_root()
-    candidates = []
-    env_cfg = os.environ.get("FACTORY_CONFIG")
-    if env_cfg:
-        candidates.append(env_cfg)
-    env_repo = os.environ.get("FACTORY_REPO")
-    if env_repo:
-        candidates.append(os.path.join(env_repo, "config.yaml"))
-    candidates.append(os.path.join(derived_root, "config.yaml"))
-    tried, cfg = [], None
-    for cand in candidates:
-        if cand in tried:
-            continue
-        tried.append(cand)
-        if os.path.isfile(cand):
-            cfg = parse_config(cand)
-            break
-    if cfg is None:
-        raise FileNotFoundError("config not found: " + "; ".join(tried))
+    _config_path, cfg = factory_config.find_config(__file__)
     block = cfg.get("paths")
     block = block if isinstance(block, dict) else {}
     resolved = {"local_root": cfg.get("local_root") or derived_root}
