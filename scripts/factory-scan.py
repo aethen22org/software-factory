@@ -1418,11 +1418,7 @@ def merge_sha(cfg, repo, pr):
     ok, data = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "mergeCommit"])
     if ok and isinstance(data, dict):
         mc = data.get("mergeCommit") or {}
-        sha = str(mc.get("oid") or "")
-        if not sha:
-            # Older gh payloads carried the sha as mergeCommitSha; harmless defensive read.
-            sha = str(data.get("mergeCommitSha") or "")
-        return sha
+        return str(mc.get("oid") or "")
     return ""
 
 
@@ -1440,33 +1436,37 @@ def pr_checks(cfg, repo, pr):
 
 
 def open_threads(cfg, repo, pr):
-    """Unresolved inline review threads -> (ok, count). REST review comments carry no
-    thread-resolution flag, so a top-level inline comment counts as one open thread; any
-    resolved/isResolved key present is honoured. --json reviewThreads is GraphQL-only and
-    fails on gh's REST pr view (#20), so read the paginated api endpoint instead. A read
-    failure blocks the merge, never merges."""
-    ok, data = run(["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/comments"])
+    """Unresolved inline review threads -> (ok, count). Counted by THREAD identity: a top-level
+    inline review comment starts a thread and replies carry in_reply_to_id, so a thread with N
+    comments is ONE finding (#20 review F1). --json reviewThreads is GraphQL-only and fails on
+    gh's REST pr view (#20), so read the paginated api endpoint through gh_json_pages(), the
+    same machinery issue_events_actor_label() uses (spec 2).
+    REST review comments carry no thread-resolution flag, so a thread resolved in the UI still
+    counts as open. The error direction is over-count only, never under-count: an over-count
+    escalates to the gate owner instead of merging (#13 s6), while an under-count would merge an
+    item that must wait. Unreadable reads fail closed."""
+    args = ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/comments"]
+    ok, items = gh_json_pages(args)
     if not ok:
-        return False, f"review threads unreadable: {str(data)[:200]}"
-    if data is None:                       # empty body is unreadable, NOT a zero count (#20)
+        return False, f"review threads unreadable: {str(items)[:200]}"
+    if not isinstance(items, list):        # fail closed, never a zero count (spec 2)
         return False, "review comments missing from api read"
-    if isinstance(data, list):             # single JSON document
-        items = data
-    elif isinstance(data, dict):
-        items = data.get("comments") or []
-    elif isinstance(data, str):            # gh api --paginate concatenates page documents
-        try:
-            items = _decode_json_pages(data)
-        except (json.JSONDecodeError, ValueError) as e:
-            return False, f"review threads unreadable: {str(e)[:200]}"
-    else:
-        return False, "review comments missing from api read"
+    if not items:
+        # gh_json_pages collapses an empty stdout ((True, None) from run()) to [], the same
+        # shape as a genuine no-comment read (real gh 2.97 prints [] for that endpoint, so
+        # nothing on stdout really means the payload is missing). Fail closed on it.
+        rok, raw = run(args)
+        if not rok:
+            return False, f"review threads unreadable: {str(raw)[:200]}"
+        if raw is None:
+            return False, "review comments missing from api read"
     threads = 0
     for c in items:
-        if not isinstance(c, dict) or c.get("in_reply_to_id"):
-            continue                       # replies belong to their parent thread
-        if c.get("resolved") or c.get("isResolved"):
-            continue                       # resolved thread -> not open
+        if not isinstance(c, dict):        # an object page is an over-count, not a zero
+            threads += 1
+            continue
+        if c.get("in_reply_to_id"):
+            continue                       # replies fold into their parent thread
         threads += 1
     return True, threads
 
@@ -1544,10 +1544,13 @@ def merge_stage(cfg, item, led):
         return blocked(f"pr={pr} {threads}")
     if threads:
         _escalate_label(key, ESCALATED)
+        plain = (f"{threads} open review threads (counted by thread: one per top-level inline "
+                 "comment; REST review comments carry no resolution flag, so a thread already "
+                 "resolved in the UI still counts as open -- this can re-escalate a PR that is "
+                 "actually ready, never merge one that must wait)")
         log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "escalated",
-                      "worker": "hermes", "note": f"pr={pr} {threads} open review threads",
-                      **approver})
-        return False, f"{threads} open review threads"
+                      "worker": "hermes", "note": f"pr={pr} {plain}", **approver})
+        return False, plain
 
     if not already_merged:
         mok, mmsg = run(["gh", "pr", "merge", "--squash", "--repo", repo, str(pr)])

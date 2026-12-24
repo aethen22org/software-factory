@@ -73,8 +73,8 @@ class PrecedenceTest(unittest.TestCase):
             if "pr merge" in joined:
                 return self.merge if self.merge is not None else (True, "")
             if "pr view" in joined:
-                return True, (self.pr_view or {"reviewThreads": [], "state": "MERGED",
-                                           "mergeCommitSha": "abcdef0123456789"})
+                return True, (self.pr_view or {"state": "MERGED",
+                                               "mergeCommit": {"oid": "abcdef0123456789"}})
             if "pr list" in joined:
                 return True, (prs or [])
             if "/issues" in joined:

@@ -5,6 +5,11 @@ gh's REST `pr view` has no reviewThreads and no mergeCommitSha, so open_threads(
 paginated REST review-comments endpoint and merge_sha() reads mergeCommit.oid. These tests
 assert the COMMAND SHAPE as well as the parsed value: the old stub honored the wrong field
 names, which is why the suite was green while real gh could never supply them. No network.
+
+Fixtures carry ONLY keys the REST review-comment payload really sends (id, in_reply_to_id,
+path, line, body). `resolved`/`isResolved` are GraphQL thread fields, never present in a REST
+comment (#20 review F2), so nothing here fakes them; the resolution blindness is asserted as
+an over-count instead.
 """
 import importlib.util
 import os
@@ -106,6 +111,11 @@ class MergeFieldTest(unittest.TestCase):
         return [{"event": "labeled", "label": {"name": "factory:approve-merge"},
                  "actor": {"login": "Aethen22"}, "created_at": "2026-12-24T09:00:00Z"}]
 
+    def unpin_gate_verifier(self):
+        """Use the real actor-verified label check (#7/#15) instead of the pinned stub, so a
+        forge-guard regression is caught behind the gate (#20 review F5)."""
+        scan.issue_events_actor_label = self.orig["issue_events_actor_label"]
+
     # --- open_threads: endpoint shape -------------------------------------------------------
     def test_open_threads_uses_api_comments_endpoint(self):
         self.stub_gh(thread_read=(True, [{"id": 1, "in_reply_to_id": None}]))
@@ -117,17 +127,39 @@ class MergeFieldTest(unittest.TestCase):
         for c in self.calls_text():
             self.assertNotIn("reviewThreads", c)
 
-    def test_open_threads_counts_replies_and_resolved_as_zero(self):
+    def test_open_threads_counts_one_per_thread_and_replies_fold(self):
+        # A reply never opens a thread of its own.
         self.stub_gh(thread_read=(True, [{"id": 2, "in_reply_to_id": 101}]))
         self.assertEqual(scan.open_threads(CFG_M, REPO, 7), (True, 0))
-        self.stub_gh(thread_read=(True, [{"id": 3, "in_reply_to_id": None,
-                                          "resolved": True}]))
+        # One thread with three comments is ONE finding, not three (#20 review F1/F2).
+        self.stub_gh(thread_read=(True, [{"id": 10, "in_reply_to_id": None,
+                                          "path": "scripts/factory-scan.py", "line": 14,
+                                          "body": "finding"},
+                                         {"id": 11, "in_reply_to_id": 10, "body": "rebuttal"},
+                                         {"id": 12, "in_reply_to_id": 10, "body": "fix note"}]))
+        self.assertEqual(scan.open_threads(CFG_M, REPO, 7), (True, 1))
+        # A reply-only list counts as zero.
+        self.stub_gh(thread_read=(True, [{"id": 20, "in_reply_to_id": 5},
+                                         {"id": 21, "in_reply_to_id": 5}]))
         self.assertEqual(scan.open_threads(CFG_M, REPO, 7), (True, 0))
-        self.stub_gh(thread_read=(True, [{"id": 4, "in_reply_to_id": None,
-                                          "isResolved": True}]))
-        self.assertEqual(scan.open_threads(CFG_M, REPO, 7), (True, 0))
+        # Two distinct threads count as two.
+        self.stub_gh(thread_read=(True, [{"id": 5, "in_reply_to_id": None},
+                                         {"id": 6, "in_reply_to_id": None}]))
+        self.assertEqual(scan.open_threads(CFG_M, REPO, 7), (True, 2))
         self.stub_gh(thread_read=(True, []))
         self.assertEqual(scan.open_threads(CFG_M, REPO, 7), (True, 0))
+
+    def test_open_threads_over_counts_resolution_never_under_counts(self):
+        # REST review comments have no resolution key, so a thread resolved in the UI still
+        # counts as open: the read escalates rather than merging (#20 review F1). No fake
+        # `resolved`/`isResolved` key is fed, because gh never sends one on this endpoint.
+        self.stub_gh(thread_read=(True, [{"id": 30, "in_reply_to_id": None,
+                                          "path": "scripts/factory-scan.py", "line": 14,
+                                          "body": "resolved in the UI"}]))
+        self.assertEqual(scan.open_threads(CFG_M, REPO, 7), (True, 1))
+        # An unexpected object payload counts as one, never as zero.
+        self.stub_gh(thread_read=(True, {"comments": []}))
+        self.assertEqual(scan.open_threads(CFG_M, REPO, 7), (True, 1))
 
     def test_open_threads_fail_closed(self):
         self.stub_gh(thread_read=(False, "gh api: HTTP 500"))
@@ -138,6 +170,10 @@ class MergeFieldTest(unittest.TestCase):
         ok, msg = scan.open_threads(CFG_M, REPO, 7)
         self.assertFalse(ok)
         self.assertIn("review comments missing", msg)
+        self.stub_gh(thread_read=(True, "not json at all"))
+        ok, msg = scan.open_threads(CFG_M, REPO, 7)
+        self.assertFalse(ok)
+        self.assertIn("review threads unreadable", msg)
 
     # --- merge_sha: mergeCommit.oid -------------------------------------------------------
     def test_merge_sha_reads_merge_commit_oid(self):
@@ -150,6 +186,10 @@ class MergeFieldTest(unittest.TestCase):
             self.assertNotIn("reviewThreads", c)
         self.stub_gh(merge_commit={"mergeCommit": None})
         self.assertEqual(scan.merge_sha(CFG_M, REPO, 7), "")
+        # No mergeCommitSha fallback exists (#20 review F4), so a payload carrying only that
+        # key reads as "" rather than pretending a sha was found.
+        self.stub_gh(merge_commit={"mergeCommitSha": SHA})
+        self.assertEqual(scan.merge_sha(CFG_M, REPO, 7), "")
         self.stub_gh(merge_commit=(False, "gh pr view: HTTP 404"))
         self.assertEqual(scan.merge_sha(CFG_M, REPO, 7), "")
 
@@ -158,11 +198,12 @@ class MergeFieldTest(unittest.TestCase):
         labels = BUILD + ["factory:approve-merge"]
         self.stub_gh([issue_item(1, labels)], events=self.gate_events(),
                      thread_read=(True, []), merge_commit={"mergeCommit": {"oid": SHA}})
-        scan.issue_events_actor_label = self.orig["issue_events_actor_label"]
+        self.unpin_gate_verifier()
         led = {KEY: {"phase": "await-merge", "branch": "factory-software-factory-1"}}
         ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), led)
         self.assertTrue(ok, msg)
         seq = self.calls_text()
+        self.assertTrue(any("/events" in c for c in seq), seq)
         self.assertTrue(any(c.startswith("gh pr merge --squash") for c in seq), seq)
         i_merge = next(i for i, s in enumerate(seq) if "pr merge" in s)
         i_close = next(i for i, s in enumerate(seq) if "issue close" in s)
@@ -187,10 +228,13 @@ class MergeFieldTest(unittest.TestCase):
         labels = BUILD + ["factory:approve-merge"]
         self.stub_gh([issue_item(1, labels)], events=self.gate_events(),
                      thread_read=(False, "gh api: HTTP 500"))
+        self.unpin_gate_verifier()
         led = {KEY: {"phase": "await-merge", "branch": "factory-software-factory-1"}}
         ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), led)
         self.assertFalse(ok)
         self.assertIn("review threads unreadable", msg)
+        self.assertTrue(any("/events" in c for c in self.calls_text()),
+                        "the gate must run through the real actor-verified label check")
         self.assertNotIn("pr merge", " ".join(self.calls_text()))
         self.assertEqual(self.label_adds, [])
         self.assertNotIn("--remove-label", " ".join(self.calls_text()))
@@ -200,12 +244,18 @@ class MergeFieldTest(unittest.TestCase):
     def test_merge_stage_escalates_on_open_threads(self):
         labels = BUILD + ["factory:approve-merge"]
         self.stub_gh([issue_item(1, labels)], events=self.gate_events(),
-                     thread_read=(True, [{"id": 5, "in_reply_to_id": None},
-                                         {"id": 6, "in_reply_to_id": None}]))
+                     thread_read=(True, [{"id": 5, "in_reply_to_id": None,
+                                          "path": "scripts/factory-scan.py", "line": 14},
+                                         {"id": 6, "in_reply_to_id": None,
+                                          "path": "scripts/factory-scan.py", "line": 22}]))
+        self.unpin_gate_verifier()
         led = {KEY: {"phase": "await-merge", "branch": "factory-software-factory-1"}}
         ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), led)
         self.assertFalse(ok)
         self.assertIn("open review threads", msg)
+        self.assertIn("resolved in the UI still counts as open", msg)
+        self.assertTrue(any("/events" in c for c in self.calls_text()),
+                        "the gate must run through the real actor-verified label check")
         self.assertNotIn("pr merge", " ".join(self.calls_text()))
         self.assertEqual(self.label_adds, ["factory:escalated"])
         self.assertEqual([l["status"] for l in self.logs if l.get("kind") == "merge"],
