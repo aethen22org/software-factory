@@ -60,8 +60,15 @@ working_labels:
   coding: factory:working-coding
   review: factory:working-review
   adversary: factory:working-adversary
+  review-recheck: factory:working-review-recheck   # reviewer recheck after the adversary (#23 C5). Lock only: there is no factory:review-recheck phase label (#23 F3)
 
-max_review_turns: 3
+max_review_turns: 3            # per-thread rebuttal rounds; now actually read (#23 C5)
+
+# Labels a transition never prunes (#23 C3): typology and the terminal/escalated markers.
+# complexity-* is kept by prefix in prune_consumed(), and a live factory:working-* lock is
+# kept until the stale/cap path releases it. This is data, not a hardcoded list a worker
+# can widen. parse_config keeps a flow list as one string; _keep_labels() splits it.
+keep_labels: ["enhancement", "bugfix", "factory:done", "factory:blocked", "factory:escalated"]
 stale_working_minutes: 40            # a working label with no run output -> blocked + ping
 worker:
   coding: codex                      # Codex CLI inside Hermes

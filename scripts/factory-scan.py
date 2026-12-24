@@ -127,6 +127,12 @@ ESCALATED = "factory:escalated"
 REVIEW_LABEL = "factory:review"
 READY_TO_MERGE = "factory:ready-to-merge"
 APPROVE_MERGE = "factory:approve-merge"
+APPROVE_TRIAGE = "factory:approve-triage"
+APPROVE_SPEC = "factory:approve-spec"
+# No phase label for the reviewer recheck (#23 adversary F3). Nothing ever wrote
+# factory:review-recheck - the recheck transition adds only its lock - and the label is not in
+# the repo's label inventory, so porcelain gh issue edit cannot create it. The stage is
+# identified ONLY by factory:working-review-recheck -> review-recheck-in-flight.
 BOT_MARKER = "<!-- factory-bot -->"     # comments the pipeline posts must carry this
 STAGE_NAMES = {"triage", "spec", "coding", "review", "review-recheck", "adversary"}
 
@@ -160,6 +166,25 @@ PING_MARKER = "<!-- factory-bot ping -->"  # escalation notices: pipeline-author
 NO_CHECKS_TEXT = "no checks reported"
 
 ALL_FACTORY_PREFIX = "factory:"
+
+# Labels a transition consumes. main() prunes them only after that transition's write
+# succeeded, so a refused or failed spawn consumes nothing (#23 C2/C3). config.yaml
+# keep_labels is the never-drop list - data, not a hardcoded list - and complexity-* is
+# kept by prefix in _keep_labels()/prune_consumed().
+PRUNE_ON_KICKOFF = [QUEUED, WAIT_ACCEPT]
+PRUNE_ON_APPROVE_TRIAGE = ["factory:awaiting-approval", "factory:triage", APPROVE_TRIAGE]
+PRUNE_ON_APPROVE_SPEC = ["factory:spec-approval", "factory:spec", APPROVE_SPEC]
+
+# Action -> the stage it drives. Multi-word stages are spelled out, never split on '-' (#23 C5).
+ACTION_STAGE = {
+    "start-triage": "triage",
+    "kickoff->triage": "triage",
+    "approve-triage->spec": "spec",
+    "approve-spec->coding": "coding",
+    "adversary-delivered->recheck-review": "review-recheck",
+}
+TRANSITION_SPAWNS = ("start-triage", "kickoff->triage", "approve-triage->spec",
+                     "approve-spec->coding", "adversary-delivered->recheck-review")
 
 PROBE_ALIVE, PROBE_DEAD, PROBE_UNKNOWN = "alive", "dead", "unknown"
 # winnt.h defines STILL_ACTIVE as 259: GetExitCodeProcess returns it for a RUNNING process,
@@ -283,6 +308,25 @@ def add_label(repo, num, label):
     return run(["gh", "issue", "edit", str(num), "--repo", repo, "--add-label", label])
 
 
+def remove_label(repo, num, label):
+    """Porcelain, not raw REST: gh issue edit removes labels (#23 C1). Callers check the
+    current label set first, so an absent label is already-gone, never a failure; a real
+    gh failure is returned to the caller to log, never swallowed."""
+    return run(["gh", "issue", "edit", str(num), "--repo", repo, "--remove-label", label])
+
+
+def remove_labels(repo, num, labels):
+    """One gh issue edit with repeated --remove-label flags, so a prune costs one write
+    (#23 C1). Never a raw gh api DELETE/PUT: cron approval mode refuses those. -> (ok, msg)."""
+    wanted = [l for l in (labels or []) if l]
+    if not wanted:
+        return True, "nothing to remove"
+    args = ["gh", "issue", "edit", str(num), "--repo", repo]
+    for l in wanted:
+        args += ["--remove-label", l]
+    return run(args)
+
+
 def load_ledger():
     if os.path.exists(LEDGER):
         try:
@@ -384,6 +428,11 @@ def phase_from_labels(labels):
     # structurally unreachable while factory:review stayed on the issue.
     if READY_TO_MERGE in f:
         return "await-merge"
+    # #23 adversary F3: there is no factory:review-recheck phase label. The recheck transition
+    # writes only its lock (factory:working-review-recheck -> review-recheck-in-flight, matched
+    # by the working-* rule above), so this branch had no writer and the docs disagreed with the
+    # code. A stale/left-over factory:review-recheck now reads as plain `review`: #13's order
+    # holds (await-merge outranks the stage labels, so approve-merge->merge stays reachable).
     if REVIEW_LABEL in f:
         return "review"
     if "factory:coding" in f:
@@ -726,7 +775,7 @@ def reverify_before_spawn(cfg, key, led, stage=None):
     entry = led.get(key, {})
     if stage is None:
         phase = entry.get("phase") or ""
-        stage = phase.split("-")[0] if phase.endswith("-in-flight") else ""
+        stage = stage_from_phase(phase) if phase.endswith("-in-flight") else ""
     cands = _candidate_pids(entry, stage)
     if not cands:
         return True, "no recorded worker"
@@ -788,16 +837,20 @@ def scan_issues(cfg, repos, led):
             sig = gate_comment(repo, num, gate_owner, approve, cfg.get("revise_prefix", ""),
                                cfg.get("rerun_prefix", ""))
 
+            # prune/stage/thread ids travel with the item (#23 C2/C3/C5); main() applies the
+            # prune only after the transition's spawn actually succeeded.
+            action, prune, stage, seen_threads = "none", [], None, None
             if phase == "await-owner-acceptance" and sig and sig[0] == "kickoff":
-                action = "kickoff->triage"
+                action, prune, stage = "kickoff->triage", PRUNE_ON_KICKOFF, "triage"
             elif phase == "queued" and same_login(author, gate_owner):
-                action = "start-triage"        # your own issue starts the workflow without a comment
+                # your own issue starts the workflow without a comment
+                action, prune, stage = "start-triage", PRUNE_ON_KICKOFF, "triage"
             elif phase == "queued" and sig and sig[0] == "kickoff":
-                action = "kickoff->triage"
+                action, prune, stage = "kickoff->triage", PRUNE_ON_KICKOFF, "triage"
             elif phase == "await-triage-approval" and approved.get("triage"):
-                action = "approve-triage->spec"
+                action, prune, stage = "approve-triage->spec", PRUNE_ON_APPROVE_TRIAGE, "spec"
             elif phase == "await-spec-approval" and approved.get("spec"):
-                action = "approve-spec->coding"
+                action, prune, stage = "approve-spec->coding", PRUNE_ON_APPROVE_SPEC, "coding"
             elif phase == "await-merge" and (approved.get("merge") or (sig and sig[0] == "merge")):
                 # Label approvals are actor-verified; comment approvals go through gate_comment(),
                 # which already drops bot-authored and non-owner comments (#13 s4).
@@ -808,6 +861,13 @@ def scan_issues(cfg, repos, led):
                 action = "revise-spec"
             elif sig and sig[0] == "abort":
                 action = "abort"
+            elif phase == "review":
+                # The tick owns factory:ready-to-merge (#23 C4) and spawns a reviewer recheck
+                # when the adversary defended findings (#23 C5). Reads only, never a digest line.
+                # #23 F3: `review-recheck` is not a phase - the stage is only ever
+                # `review-recheck-in-flight` (its lock), handled by the in-flight branch below.
+                action, stage, seen_threads = _review_gate(cfg, repo, num, labels,
+                                                           led.get(key, {}), phase)
             elif phase == "untracked":
                 action = "label-queue"
             else:
@@ -816,7 +876,7 @@ def scan_issues(cfg, repos, led):
             entry = led.get(key, {})
             # in-flight: verify the worker process is actually alive, not just the label
             if phase.endswith("-in-flight"):
-                stage = phase.split("-")[0]
+                stage = stage_from_phase(phase)
                 # Probe every recorded pid for this stage, not just the current one:
                 # duplicate live pids from earlier attempts must be visible while in flight.
                 cands = _candidate_pids(entry, stage)
@@ -900,7 +960,8 @@ def scan_issues(cfg, repos, led):
             if action != "none":
                 work.append({"key": key, "repo": repo, "number": num, "phase": phase,
                              "action": action, "approved": approved, "signal": sig,
-                             "approval_meta": approval_meta, "labels": labels})
+                             "approval_meta": approval_meta, "labels": labels,
+                             "stage": stage, "prune": prune, "thread_ids": seen_threads})
     return lines, work
 
 
@@ -1098,6 +1159,10 @@ def stage_attempt(entry, stage):
     """Attempts spent on THIS stage. New key <stage>_attempt; a legacy entry's run_attempt
     counts only for the stage the entry itself recorded, so a messy spec never caps coding."""
     per = entry.get(f"{stage}_attempt")
+    if per is None:
+        # A multi-word stage also records the underscore spelling (review_recheck_attempt),
+        # so a hand-written ledger entry and next_attempt() agree (#23 C5).
+        per = entry.get(f"{stage.replace('-', '_')}_attempt")
     if per is not None:
         return int(per)
     legacy = entry.get("run_attempt")
@@ -1109,6 +1174,110 @@ def stage_attempt(entry, stage):
 
 def next_attempt(entry, stage):
     return stage_attempt(entry, stage) + 1
+
+
+def stage_from_phase(phase):
+    """Phase -> the stage holding the lock, verbatim for multi-word stages. Splitting on '-'
+    read `review-recheck-in-flight` as `review` and released the wrong lock (#23 C5)."""
+    p = str(phase or "")
+    if p.endswith("-in-flight"):
+        return p[: -len("-in-flight")]
+    return p
+
+
+def stage_from_action(action):
+    """Action -> the stage it drives, stripping the in-flight/collect/orphan/empty/cap/stale
+    affixes without splitting the stage name itself (#23 C5). '' for actions that drive none."""
+    a = str(action or "")
+    if a in ACTION_STAGE:
+        return ACTION_STAGE[a]
+    for pref in ("stale-orphan-", "orphan-", "empty-", "collect-", "cap-", "stale-"):
+        if a.startswith(pref):
+            return a[len(pref):].split("->")[0]
+    return ""
+
+
+def review_recheck_attempt(entry):
+    """Recheck spawns spent on this item - independent of review_attempt, so a long review
+    does not burn the recheck budget and vice versa (#23 C5)."""
+    return stage_attempt(entry, "review-recheck")
+
+
+def bump_finding_rounds(entry, ids):
+    """One round per still-open thread, counted at each recheck spawn (#23 C5). Keyed by the
+    top-level inline comment id (thread identity), so a fresh finding gets a fresh budget."""
+    rounds = dict(entry.get("finding_rounds") or {})
+    for i in ids or []:
+        rounds[str(i)] = int(rounds.get(str(i), 0)) + 1
+    return rounds
+
+
+def over_budget(entry, ids, limit):
+    """Thread ids whose rounds already reach limit (#23 C5): a finding re-raised past the
+    rebuttal budget escalates instead of spawning another recheck. Rounds are bumped at each
+    recheck spawn, so rounds == limit means the budget is spent - `> limit` would allow a
+    (limit + 1)-th recheck and escalate only one round later (adversary F1)."""
+    rounds = entry.get("finding_rounds") or {}
+    return sorted(str(i) for i in ids or [] if int(rounds.get(str(i), 0)) >= limit)
+
+
+def _keep_labels(cfg):
+    """config.yaml keep_labels (#23 C3). parse_config is a YAML subset whose scalars stay
+    strings, so an inline [a, b] arrives as one string: accept list, string or mapping."""
+    raw = cfg.get("keep_labels")
+    if isinstance(raw, list):
+        return {str(x) for x in raw}
+    if isinstance(raw, str):
+        # Quoted flow items arrive as '"enhancement"' from parse_config's scalar branch.
+        return {x.strip().strip('"').strip("'")
+                for x in raw.strip().strip("[]").split(",") if x.strip()}
+    if isinstance(raw, dict):
+        return {str(k) for k in raw}
+    return set()
+
+
+def _kept_label(label, cfg):
+    """Never dropped: keep_labels from config, complexity-* by prefix, and any live
+    factory:working-* lock - the stale/cap path releases locks, not prune_consumed (#23 C3)."""
+    if label in _keep_labels(cfg):
+        return True
+    return label.startswith("complexity-") or label.startswith("factory:working-")
+
+
+def prune_consumed(cfg, item, led):
+    """Drop gate labels this tick's successful transition consumed. Truth stays in the
+    events: a `labeled` event survives an `unlabeled`, so pruning must not weaken the #7
+    forge guard (#23 C2). Failure goes to stderr + the job log, never into the digest."""
+    labels = item.get("labels") or []
+    targets = [l for l in (item.get("prune") or [])
+               if l not in _keep_labels(cfg) and l in labels and not _kept_label(l, cfg)]
+    if not targets:
+        return True, "nothing to prune"
+    ok, msg = remove_labels(item["repo"], item["number"], targets)
+    if not ok:
+        for l in targets:
+            log_progress({"kind": "prune", "item": item["key"],
+                          "stage": item.get("stage") or "", "status": "fail", "worker": "none",
+                          "error": f"remove {l}: {str(msg)[:200]}"})
+        print(f"PRUNE-FAIL {item['key']} {' '.join(targets)}: {str(msg)[:200]}", file=sys.stderr)
+        return False, str(msg)
+    led[item["key"]] = {**led.get(item["key"], {}), "labels_pruned": targets}
+    print(f"PRUNED {item['key']} {' '.join(targets)}", file=sys.stderr)
+    return True, "pruned " + " ".join(targets)
+
+
+def release_lock(key, repo, num, label, stage):
+    """Release a lock label and never swallow the failure (#23 F5, same reporting shape as
+    prune_consumed and the merge teardown). A failed removal leaves factory:working-* present,
+    which outranks factory:blocked / factory:escalated in phase_from_labels, so the item re-stales
+    every tick with no trace: the failure goes to stderr + a kind=prune job-log line. -> (ok, msg).
+    """
+    ok, msg = remove_label(repo, num, label)
+    if not ok:
+        log_progress({"kind": "prune", "item": key, "stage": stage, "status": "fail",
+                      "worker": "none", "error": f"release {label}: {str(msg)[:200]}"})
+        print(f"PRUNE-FAIL {key} release {label}: {str(msg)[:200]}", file=sys.stderr)
+    return ok, msg
 
 
 def run_window_end(entry):
@@ -1176,10 +1345,16 @@ def _forge_escalate(cfg, key, repo, num, stage, forged, entry, led):
     """Post-run assertion: strip labels a worker applied inside its own run and hand the item to
     the gate owner. Tick-only writes -- a worker can never satisfy this by labelling itself, and
     it never touches approve-* the way a worker would. Returns the digest action."""
-    for lab in forged:
-        run(["gh", "issue", "edit", str(num), "--repo", repo, "--remove-label", lab])
-    run(["gh", "issue", "edit", str(num), "--repo", repo,
-         "--remove-label", f"factory:working-{stage}", "--add-label", ESCALATED])
+    if forged:
+        fok, fmsg = remove_labels(repo, num, forged)   # #23 C1: the single removal primitive
+        if not fok:                                    # #23 F5: a swallowed strip re-labels next tick
+            log_progress({"kind": "prune", "item": key, "stage": stage, "status": "fail",
+                          "worker": "none",
+                          "error": f"strip forged {' '.join(forged)}: {str(fmsg)[:200]}"})
+            print(f"PRUNE-FAIL {key} strip forged {' '.join(forged)}: {str(fmsg)[:200]}",
+                  file=sys.stderr)
+    release_lock(key, repo, num, f"factory:working-{stage}", stage)   # #23 C1 + F5
+    add_label(repo, num, ESCALATED)
     _post_comment(repo, num,
                   f"Stage {stage} applied {', '.join(forged)} inside its own run window "
                   f"(bot-marked comment at or after the label). The tick stripped those labels "
@@ -1224,6 +1399,8 @@ def stage_delivered(cfg, repo, num, stage, labels, entry):
     are PR review threads and a false respawn would double-post them. A gh failure never respawns."""
     if stage in ("review", "adversary", "merge"):
         return True
+    if stage == "review-recheck":
+        return True          # findings are PR review threads, same rationale (#23 C5)
     if stage == "triage":
         return "factory:awaiting-approval" in labels
     if stage == "spec":
@@ -1269,7 +1446,7 @@ def spawn_stage_worker(cfg, item, led):
     session ends, which left locks pointing at dead pids. start_new_session + breakaway
     puts the child outside the gateway's process group.
     """
-    stage = stage_from_action(item["action"])
+    stage = item.get("stage") or stage_from_action(item["action"])
     if not stage:
         return False, "no stage"
     key = item["key"]
@@ -1315,13 +1492,17 @@ def spawn_stage_worker(cfg, item, led):
         "\nLabel policy: never add, remove or re-add any factory:approve-* or factory:abort "
         "label. Approvals belong to the gate owner alone. If you apply one, the next tick strips "
         "it and escalates the item; your stage will not advance.")
+    # #23 C4: ready-to-merge is a gate the tick computes from mergeability + open threads.
+    ready_policy = ("\nNever add factory:ready-to-merge. The tick adds it only after the "
+                    "adversary delivered, gh reports mergeable=MERGEABLE with "
+                    "mergeStateStatus=CLEAN, and there are zero open review threads.")
     base = (
         f"Software Factory stage: {stage} for {key}.\n"
         f"Read the issue with gh (labels and comments are the state), produce the stage output, "
         f"post comments ending with <!-- factory-bot -->, update labels, then log the stage:\n"
         f"python scripts/factory-log.py --item {key} --stage {stage} --status ok --duration <s> --worker strata --attempt {attempt}\n"
         f"Work only inside {prompt_dir}. Never push to a default branch. execute_code is blocked "
-        f"in unattended runs - use terminal and file tools.{label_policy}{notes}")
+        f"in unattended runs - use terminal and file tools.{label_policy}{ready_policy}{notes}")
     body = identity + (item.get("prompt") or base)
     with open(prompt_path, "w", encoding="utf-8") as fh:
         fh.write(body)
@@ -1336,7 +1517,8 @@ def spawn_stage_worker(cfg, item, led):
     attempt_pids = dict(entry.get("attempt_pids") or {})
     attempt_pids[f"{stage}-{attempt}"] = proc.pid
     entry.update({"phase": f"{stage}-in-flight", "lock": f"factory:working-{stage}",
-                  f"{stage}_attempt": attempt, "stage": stage,
+                  f"{stage}_attempt": attempt, f"{stage.replace('-', '_')}_attempt": attempt,
+                  "stage": stage,
                   "pid": proc.pid, "run_out": out_path,
                   "attempt_pids": attempt_pids,
                   "worktree": wt_path,
@@ -1486,16 +1668,21 @@ def pr_checks(cfg, repo, pr):
     return True, "pass"
 
 
-def open_threads(cfg, repo, pr):
-    """Unresolved inline review threads -> (ok, count). Counted by THREAD identity: a top-level
-    inline review comment starts a thread and replies carry in_reply_to_id, so a thread with N
-    comments is ONE finding (#20 review F1). --json reviewThreads is GraphQL-only and fails on
-    gh's REST pr view (#20), so read the paginated api endpoint through gh_json_pages(), the
-    same machinery issue_events_actor_label() uses (spec 2).
+def thread_report(cfg, repo, pr):
+    """ONE read of repos/<repo>/pulls/<pr>/comments -> (ok, thread ids). Thread identity: a
+    top-level inline review comment starts a thread and replies carry in_reply_to_id, so the ids
+    are the top-level comments and len(ids) IS the open-thread count (#20 review F1).
+    #23 adversary F4 folds the ids out of that single read: open_threads() and thread_ids() each
+    GET the same endpoint per tick, so a review item cost 4 gh reads where the spec budgeted 3,
+    and the two reads could disagree if a comment landed between them. Same endpoint, same fold
+    rule, no new transport, never reviewThreads (#20).
     REST review comments carry no thread-resolution flag, so a thread resolved in the UI still
     counts as open. The error direction is over-count only, never under-count: an over-count
     escalates to the gate owner instead of merging (#13 s6), while an under-count would merge an
-    item that must wait. Unreadable reads fail closed."""
+    item that must wait. A payload entry we cannot attribute (not a dict, or a dict with no id)
+    becomes a synthetic key, so the count stays non-zero and the per-thread round budget still
+    escalates instead of looping forever. Unreadable reads fail closed: non-ok, non-list and
+    empty stdout never read as zero threads (spec 2)."""
     args = ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/comments"]
     ok, items = gh_json_pages(args)
     if not ok:
@@ -1511,15 +1698,136 @@ def open_threads(cfg, repo, pr):
             return False, f"review threads unreadable: {str(raw)[:200]}"
         if raw is None:
             return False, "review comments missing from api read"
-    threads = 0
+    ids = []
     for c in items:
         if not isinstance(c, dict):        # an object page is an over-count, not a zero
-            threads += 1
+            ids.append(f"unattributed-{len(ids)}")
             continue
         if c.get("in_reply_to_id"):
             continue                       # replies fold into their parent thread
-        threads += 1
-    return True, threads
+        cid = c.get("id")
+        ids.append(cid if cid is not None else f"unattributed-{len(ids)}")
+    return True, ids
+
+
+def open_threads(cfg, repo, pr):
+    """Unresolved inline review threads -> (ok, count), folded from thread_report()'s single
+    read (#23 F4). Count == len(ids): one per top-level inline comment, replies never open a
+    thread of their own. Fail-closed reason strings are unchanged (#20/#22 transport)."""
+    ok, ids = thread_report(cfg, repo, pr)
+    return (True, len(ids)) if ok else (False, ids)
+
+
+def thread_ids(cfg, repo, pr):
+    """Thread ids = thread identity, from thread_report()'s one read (#23 C5). Callers that need
+    count AND ids must call thread_report() directly - never both wrappers, that was the
+    duplicate read (#23 F4). No new transport, and never reviewThreads."""
+    return thread_report(cfg, repo, pr)
+
+
+def pr_mergeability(cfg, repo, pr):
+    """-> (ok, mergeable, merge_state) from real gh REST fields (#23 C4): --json
+    mergeable,mergeStateStatus. Unreadable reads fail CLOSED: no ready-to-merge, never a merge."""
+    ok, data = run(["gh", "pr", "view", str(pr), "--repo", repo,
+                    "--json", "mergeable,mergeStateStatus"])
+    if not ok or not isinstance(data, dict):
+        return False, None, None
+    return True, str(data.get("mergeable") or ""), str(data.get("mergeStateStatus") or "")
+
+
+
+
+
+def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None):
+    """-> (ok, add, reason). Add factory:ready-to-merge ONLY when the adversary delivered, the
+    PR is MERGEABLE with mergeStateStatus CLEAN and open_threads() == 0 (#23 C4). Reuses
+    pr_for_issue()/stage_delivered()/open_threads(); the scan may pass pr/threads it already
+    read. Unreadable reads fail closed: no label, kind=ready-check status=fail, stderr only."""
+    key = f"{repo}#{num}"
+
+    def fail(reason):
+        log_progress({"kind": "ready-check", "item": key,
+                      "stage": (entry or {}).get("stage") or "review", "status": "fail",
+                      "worker": "none", "error": str(reason)[:200]})
+        print(f"READY-CHECK-FAIL {key}: {str(reason)[:200]}", file=sys.stderr)
+        return False, False, str(reason)
+
+    if pr is None:
+        pok, pr, _merged = pr_for_issue(cfg, repo, num, entry)
+        if not pok:
+            return fail(pr)
+    if threads is None:
+        tok, threads = open_threads(cfg, repo, pr)
+        if not tok:
+            return fail(threads)
+    mok, mergeable, merge_state = pr_mergeability(cfg, repo, pr)
+    if not mok:
+        return fail(f"pr={pr} mergeability unreadable")
+    if int((entry or {}).get("adversary_attempt") or 0) <= 0:
+        return True, False, f"pr={pr} adversary not delivered"
+    if not stage_delivered(cfg, repo, num, "adversary", labels or [], entry or {}):
+        return True, False, f"pr={pr} adversary run not delivered"
+    if mergeable != "MERGEABLE" or merge_state != "CLEAN":
+        return True, False, f"pr={pr} mergeable={mergeable} mergeStateStatus={merge_state}"
+    if threads:
+        return True, False, f"pr={pr} open threads={threads}"
+    return True, True, f"pr={pr} MERGEABLE/CLEAN open threads=0"
+
+
+def _review_gate(cfg, repo, num, labels, entry, phase):
+    """C4 + C5 for review-phase items only - never a PR read for queued/triage/spec items.
+    -> (action, stage, thread ids). Zero open threads + delivered adversary + MERGEABLE/CLEAN
+    adds factory:ready-to-merge once; open threads drive a reviewer recheck, and a finding
+    re-raised past max_review_turns escalates instead of spawning.
+    Cost: THREE gh reads per tick (#23 F4) - pr_for_issue, thread_report (count and ids from the
+    same comments read), pr_mergeability - because ready_to_merge() is handed the pr/threads it
+    would otherwise re-read.
+    #23 F6: this gate runs for the `review` phase only (phase_from_labels has no
+    `review-recheck` phase - see F3), so spec C4's `await-merge` case is not re-checked here:
+    that item already carries factory:ready-to-merge and the single-writer guard below never
+    re-adds it. Behaviourally identical, and the merge gate re-verifies independently."""
+    key = f"{repo}#{num}"
+    pok, pr, _merged = pr_for_issue(cfg, repo, num, entry)
+    if not pok:
+        print(f"READY-CHECK-FAIL {key}: {str(pr)[:200]}", file=sys.stderr)
+        log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
+                      "worker": "none", "error": str(pr)[:200]})
+        return "none", None, None
+    tok, ids = thread_report(cfg, repo, pr)      # ONE read: count and ids (#23 F4)
+    if not tok:
+        print(f"READY-CHECK-FAIL {key}: {str(ids)[:200]}", file=sys.stderr)
+        log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
+                      "worker": "none", "error": str(ids)[:200]})
+        return "none", None, None
+    threads = len(ids)
+    if int(entry.get("adversary_attempt") or 0) > 0 and threads:
+        limit = int(cfg.get("max_review_turns", 3))
+        over = over_budget(entry, ids, limit)
+        if over:
+            _escalate_label(key, ESCALATED)
+            _post_comment(repo, num,
+                          f"Review recheck budget reached for thread id(s) {', '.join(over)} "
+                          f"(max_review_turns={limit}): that finding already spent its rebuttal "
+                          f"budget, so no further recheck was spawned. {ESCALATED} added - "
+                          f"decide whether to fix the finding, withdraw it, or abort.",
+                          suffix="review-turns-ping", marker=PING_MARKER)
+            log_progress({"kind": "review-turns", "item": key, "stage": "review-recheck",
+                          "status": "escalated", "worker": "none",
+                          "error": f"threads {','.join(over)} reach {limit} rounds"})
+            print(f"REVIEW-TURNS {key} threads {','.join(over)} >= {limit}: escalated, no spawn",
+                  file=sys.stderr)
+            return "review-turns->escalated", None, ids
+        return "adversary-delivered->recheck-review", "review-recheck", ids
+    rok, add, reason = ready_to_merge(cfg, repo, num, labels, entry, pr=pr, threads=threads)
+    if not rok:
+        return "none", None, ids
+    if add and READY_TO_MERGE not in (labels or []):
+        lok, lmsg = add_label(repo, num, READY_TO_MERGE)
+        print(f"READY-TO-MERGE {key} {reason} add={lok} {str(lmsg)[:120]}", file=sys.stderr)
+        if not lok:
+            log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
+                          "worker": "none", "error": f"add {READY_TO_MERGE}: {str(lmsg)[:200]}"})
+    return "none", None, ids
 
 
 def card_done(cfg, repo, num):
@@ -1556,6 +1864,77 @@ def card_done(cfg, repo, num):
            '{ singleSelectOptionId: "%s" } }) { item { id } } }' % (card, option.get("id")))
     mok, mmsg = graphql(mut, timeout=90)
     return ("done" if mok else f"failed: {str(mmsg)[:120]}"), mmsg
+
+
+def closed_issue_numbers(cfg, repos, led):
+    """-> {key: state} for CLOSED issues that have a ledger entry (#23 C6). Dedicated read:
+    the tick's listing has no state parameter, so GitHub's default (open) never returns a
+    closed issue. Only keys already in led are examined - no listing becomes work."""
+    out = {}
+    for repo in repos:
+        keys = [k for k in led if k.startswith(f"{repo}#")]
+        if not keys:
+            continue
+        ok, data = run(["gh", "api", "--paginate", f"repos/{repo}/issues?state=closed",
+                        "--jq", '[.[] | select(.pull_request == null) | {number, state}]'])
+        if not ok or not isinstance(data, list):
+            print(f"PURGE-READ-FAIL {repo}: {str(data)[:200]}", file=sys.stderr)
+            continue
+        closed = {int(d.get("number")) for d in data
+                  if isinstance(d, dict) and d.get("state") == "closed"
+                  and str(d.get("number") or "").isdigit()}
+        for k in keys:
+            r, _, n = k.partition("#")
+            if r == repo and n.isdigit() and int(n) in closed:
+                out[k] = "closed"
+    return out
+
+
+def _issue_labels(cfg, repo, num):
+    """Current label names on an issue -> list, or None when unreadable (#23 C6: an
+    unreadable read never purges)."""
+    ok, data = run(["gh", "api", f"repos/{repo}/issues/{num}", "--jq", "[.labels[].name]"])
+    if ok and isinstance(data, list):
+        return [l for l in data if isinstance(l, str)]
+    return None
+
+
+def purge_closed(cfg, led, closed_items):
+    """Drop ledger entries whose issue is CLOSED and whose run is finished and collected.
+    Never drops an entry holding a live pid or a lock (#23 C6). -> popped keys (sorted).
+    PROBE_UNKNOWN counts as alive; duplicate/escalated/await-merge entries and any terminal
+    entry with merge_sha unset stay re-findable (#13 s3)."""
+    popped = []
+    for key, state in sorted(closed_items.items()):
+        if state != "closed":
+            continue
+        entry = led.get(key) or {}
+        phase = entry.get("phase") or ""
+        if phase not in ("terminal", "blocked"):
+            continue                      # escalated / await-merge stay re-findable
+        if entry.get("duplicate_pid") or entry.get("duplicate_count"):
+            continue                      # duplicate workers are the gate owner's decision
+        if entry.get("lock"):
+            continue                      # a lock means a run is in flight
+        if phase == "terminal" and not entry.get("merge_sha"):
+            continue                      # teardown incomplete: keep the trail (#13 s3)
+        stage = entry.get("stage") or stage_from_phase(phase)
+        if any(probe_pid(p)[0] != PROBE_DEAD for p in _candidate_pids(entry, stage)):
+            continue                      # alive or unknown: never purge
+        if entry.get("run_out") and not run_finished(entry):
+            continue                      # finished-but-uncollected keeps run_out + pid trail
+        repo, _, n = key.partition("#")
+        labels = _issue_labels(cfg, repo, int(n)) if n.isdigit() else None
+        if labels is None or any(l.startswith("factory:working-") for l in labels):
+            continue                      # unreadable labels or a live lock label: keep
+        led.pop(key, None)
+        popped.append(key)
+        log_progress({"kind": "ledger-purge", "item": key, "stage": stage or "none",
+                      "status": "ok", "worker": "none",
+                      "note": f"closed issue, phase={phase}, run collected"})
+    if popped:
+        print(f"LEDGER-PURGE {len(popped)} {' '.join(popped)}", file=sys.stderr)
+    return sorted(popped)
 
 
 def merge_stage(cfg, item, led):
@@ -1624,8 +2003,19 @@ def merge_stage(cfg, item, led):
     sha = merge_sha(cfg, repo, pr)                   # S5 step 7 / S7: sha in the log line and ledger
     run(["gh", "issue", "close", str(num), "--repo", repo])
     add_label(repo, num, DONE)                       # terminal marker first
-    run(["gh", "issue", "edit", str(num), "--repo", repo,
-         "--remove-label", REVIEW_LABEL, "--remove-label", READY_TO_MERGE])   # only after done
+    # Confirmed MERGED only: this is where the approve-merge signal is consumed (#23 C2).
+    # The refused-write and not-confirmed paths above change NO labels, so await-merge stays
+    # retryable (#13 s3/s5) and merge_gate() still verifies approval from surviving events.
+    approve_label = (cfg.get("approve_labels") or {}).get("merge", APPROVE_MERGE)
+    drop = [REVIEW_LABEL, READY_TO_MERGE]
+    if approve_label in labels:
+        drop.append(approve_label)
+    tok, tmsg = remove_labels(repo, num, drop)       # only after done
+    if not tok:
+        for l in drop:
+            log_progress({"kind": "prune", "item": key, "stage": "merge", "status": "fail",
+                          "worker": "none", "error": f"remove {l}: {str(tmsg)[:200]}"})
+        print(f"PRUNE-FAIL {key} merge teardown: {str(tmsg)[:200]}", file=sys.stderr)
     card, _cmsg = card_done(cfg, repo, num)
     led[key] = {**entry, "phase": "terminal", "lock": None, "pr": pr, "merge_sha": sha}
     suffix = "; already-merged" if already_merged else ""   # retry of a partially torn-down merge
@@ -1670,6 +2060,51 @@ def main():
                     continue
             ok, msg = spawn_stage_worker(cfg, item, led)
             spawned.append({"key": item["key"], "ok": ok, "msg": msg})
+        elif item["action"] in TRANSITION_SPAWNS:
+            # The tick drives the transition: lock label first, spawn second, prune only after
+            # a spawn that succeeded (#23 C2/C3). A failed spawn changes no labels at all.
+            stage = item.get("stage") or stage_from_action(item["action"])
+            lock = (cfg.get("working_labels") or {}).get(stage, f"factory:working-{stage}")
+            lok, lmsg = add_label(item["repo"], item["number"], lock)
+            if not lok:
+                log_progress({"kind": "lock", "item": item["key"], "stage": stage,
+                              "status": "fail", "worker": "none", "error": str(lmsg)[:200]})
+                spawned.append({"key": item["key"], "ok": False, "msg": f"lock label failed: {lmsg}"})
+                continue
+            ok, msg = spawn_stage_worker(cfg, item, led)
+            spawned.append({"key": item["key"], "ok": ok, "msg": msg})
+            if not ok:
+                if str(msg).startswith("attempt cap reached"):
+                    # A transition spawn at the cap has no worker behind the lock we just added.
+                    # Rolling it back leaves the item in await-triage-approval / await-spec-approval
+                    # and re-fires the same transition every tick with no job-log line (#23 F2):
+                    # terminalise it like the in-flight cap path instead.
+                    release_lock(item["key"], item["repo"], item["number"], lock, stage)
+                    add_label(item["repo"], item["number"], BLOCKED)
+                    led[item["key"]] = {**led.get(item["key"], {}), "phase": "blocked",
+                                        "lock": None}
+                    log_progress({"kind": "stage", "item": item["key"], "stage": stage,
+                                  "status": "blocked", "worker": "none",
+                                  "error": f"attempt cap reached on transition, needs you"})
+                    capped.append(item["key"])
+                    print(f"CAPPED {item['key']} {stage}: {str(msg)[:200]}", file=sys.stderr)
+                    continue
+                # Nothing was consumed: undo the lock we added so the item keeps its prior
+                # state and the next tick retries (#23 C2). Re-probe first - if a worker is
+                # live for this stage, its lock stays, exactly like reverify_before_spawn.
+                rok2, _r2 = reverify_before_spawn(cfg, item["key"], led, stage)
+                if rok2:
+                    lok2, lmsg2 = release_lock(item["key"], item["repo"], item["number"],
+                                               lock, stage)   # #23 C1 + F5
+                    if lok2:
+                        print(f"LOCK-ROLLBACK {item['key']} {lock}: {str(msg)[:200]}",
+                              file=sys.stderr)
+                continue
+            pok, pmsg = prune_consumed(cfg, item, led)
+            print(f"PRUNE {item['key']} ok={pok} {pmsg}", file=sys.stderr)
+            if item["action"] == "adversary-delivered->recheck-review":
+                rounds = bump_finding_rounds(led.get(item["key"], {}), item.get("thread_ids") or [])
+                led[item["key"]] = {**led.get(item["key"], {}), "finding_rounds": rounds}
         elif item["action"] == "approve-merge->merge":
             # Orchestrator step, never a detached worker: there is no factory:working-merge
             # lock and spawn_stage_worker() derives stages only from orphan-/empty-. A refused
@@ -1677,20 +2112,22 @@ def main():
             mok, mmsg = merge_stage(cfg, item, led)
             merges.append({"key": item["key"], "ok": mok, "msg": mmsg})
         elif item["action"].startswith("stale"):
-            stage = item["phase"].split("-")[0]
+            stage = stage_from_phase(item["phase"])
             reason = ("lock label with no run_started_at and no live pid"
                       if item["action"].startswith("stale-orphan-")
                       else "run exceeded stale_working_minutes")
-            run(["gh", "issue", "edit", str(item["number"]), "--repo", item["repo"],
-                 "--remove-label", f"factory:working-{stage}", "--add-label", BLOCKED])
+            release_lock(item["key"], item["repo"], item["number"],
+                         f"factory:working-{stage}", stage)   # #23 C1 + F5
+            add_label(item["repo"], item["number"], BLOCKED)
             led[item["key"]] = {**led.get(item["key"], {}), "phase": "blocked", "lock": None}
             log_progress({"kind": "stage", "item": item["key"], "stage": stage,
                           "status": "blocked", "worker": "none", "error": reason})
             capped.append(item["key"])
         elif item["action"].startswith("cap-"):
-            stage = item["action"].split("-")[1]
-            run(["gh", "issue", "edit", str(item["number"]), "--repo", item["repo"],
-                 "--remove-label", f"factory:working-{stage}", "--add-label", BLOCKED])
+            stage = stage_from_action(item["action"])
+            release_lock(item["key"], item["repo"], item["number"],
+                         f"factory:working-{stage}", stage)   # #23 C1 + F5
+            add_label(item["repo"], item["number"], BLOCKED)
             led[item["key"]] = {**led.get(item["key"], {}), "phase": "blocked", "lock": None}
             log_progress({"kind": "stage", "item": item["key"], "stage": stage,
                           "status": "blocked", "worker": "none",
@@ -1699,8 +2136,8 @@ def main():
         elif item["action"].startswith("collect-") or item["action"] == "abort":
             # Cleanup only for a worker that finished (session footer) or an owner abort.
             # An orphan/empty respawn keeps its worktree: the worker's edits may still be there.
-            stage = (item["action"].split("-")[1] if item["action"].startswith("collect-")
-                     else (item.get("phase") or "").split("-")[0])
+            stage = (stage_from_action(item["action"]) if item["action"].startswith("collect-")
+                     else stage_from_phase(item.get("phase") or ""))
             ent = led.get(item["key"], {})
             wok, wmsg = remove_worker_worktree(cfg, item["key"], ent,
                                                abort=item["action"] == "abort")
@@ -1718,12 +2155,16 @@ def main():
                 if gone:
                     led[item["key"]] = {**ent, "worktree": None}
                     cleaned.append(item["key"])
-    if spawned or capped or cleaned or merges or _LIVENESS_CHANGED:
-        save_ledger(led)
     pending["spawned"] = spawned
     pending["capped"] = capped
     pending["worktree_cleaned"] = cleaned
     pending["merges"] = merges
+    # #23 C6: drop ledger entries whose issue is closed and whose run is finished/collected.
+    # stderr + job log only - never the digest, so digest_sha stays byte-stable on an idle tick.
+    popped = purge_closed(cfg, led, closed_issue_numbers(cfg, repos, led))
+    pending["popped"] = popped
+    if spawned or capped or cleaned or merges or popped or _LIVENESS_CHANGED:
+        save_ledger(led)
     os.makedirs(STATE, exist_ok=True)
     json.dump(pending, open(os.path.join(STATE, "pending.json"), "w",
                             encoding="utf-8"), indent=2)

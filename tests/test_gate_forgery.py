@@ -60,6 +60,15 @@ class ForgeryTest(LifecycleTest):
 
         scan.run = fake_run
         scan.issue_events_actor_label = self.orig["issue_events_actor_label"]
+        # LifecycleTest pins add_label to a no-op; _forge_escalate() now routes the lock
+        # release through remove_label() and the escalation through add_label() (#23 C1), so
+        # the write must be recorded in the same ordered sequence as the removals.
+        def fake_add_label(repo, num, label):
+            self.gh_calls.append(["gh", "issue", "edit", str(num), "--repo", repo,
+                                  "--add-label", label])
+            return True, ""
+
+        scan.add_label = fake_add_label
         return fake_run
 
     # --- spec S1: the approval verdict ---------------------------------------------------

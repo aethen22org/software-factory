@@ -128,6 +128,24 @@ class PrecedenceTest(unittest.TestCase):
 
     def test_stage_order_below_ready_to_merge_unchanged(self):
         self.assertEqual(scan.phase_from_labels(["factory:review"]), "review")
+        # #23 adversary F3: factory:review-recheck had no writer and is not in the repo's label
+        # inventory, so the precedence branch reading it is gone (see control-plane.md). The
+        # recheck stage is precedence-visible only through its LOCK (#23 C5), and #13's order
+        # still holds: await-merge outranks every stage label.
+        # Nothing writes that label, so alone it carries no state; with factory:review present
+        # the item reads as review (the recheck itself is only ever the lock phase below).
+        self.assertEqual(scan.phase_from_labels(["factory:review-recheck"]), "untracked")
+        self.assertEqual(scan.phase_from_labels(["factory:review-recheck", "factory:review"]),
+                         "review")
+        self.assertEqual(scan.phase_from_labels(["factory:ready-to-merge",
+                                                  "factory:review-recheck"]), "await-merge")
+        self.assertEqual(scan.phase_from_labels(["factory:working-review-recheck"]),
+                         "review-recheck-in-flight")
+        self.assertEqual(scan.phase_from_labels(["factory:working-review-recheck",
+                                                 "factory:ready-to-merge"]),
+                         "review-recheck-in-flight")
+        self.assertEqual(scan.stage_from_phase("review-recheck-in-flight"), "review-recheck")
+        self.assertFalse(hasattr(scan, "REVIEW_RECHECK"))   # no code holds that label
         self.assertEqual(scan.phase_from_labels(["factory:coding"]), "coding")
         self.assertEqual(scan.phase_from_labels(["factory:spec"]), "spec")
         self.assertEqual(scan.phase_from_labels(["factory:spec-approval"]),
