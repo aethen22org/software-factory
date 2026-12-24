@@ -1735,14 +1735,7 @@ def pr_mergeability(cfg, repo, pr):
     return True, str(data.get("mergeable") or ""), str(data.get("mergeStateStatus") or "")
 
 
-def thread_ids(cfg, repo, pr):
-    """Top-level inline comment ids = thread identity, same endpoint and same reply-fold rule
-    as open_threads() (#23 C5). No new transport, and never reviewThreads. -> (ok, ids)."""
-    ok, items = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/comments"])
-    if not ok or not isinstance(items, list):
-        return False, []
-    return True, [c.get("id") for c in items
-                  if isinstance(c, dict) and not c.get("in_reply_to_id")]
+
 
 
 def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None):
