@@ -22,6 +22,25 @@ import os
 
 MARKER_NAME = "factory-config.yaml"
 
+# Fallback sync surface (#27 §1) for a config that declares no sync_surface: the two prefixes
+# the factory has always installed, so existing installs keep working and --check output stays
+# comparable. One definition, shared by sync-runtime.py, so no module hardcodes its own list.
+DEFAULT_SYNC_SURFACE = [("scripts", "runtime_scripts"),
+                        ("skills/software-factory", "skill_dir")]
+
+
+def sync_surface(cfg):
+    """Repo prefix -> runtime destination key, from config.yaml sync_surface; sorted by prefix.
+
+    Optional: missing/empty returns DEFAULT_SYNC_SURFACE. A new routine dir is installed by
+    declaring it here (plus a paths: destination if it needs one), never by editing code.
+    Sorted output keeps every report line byte-stable across ticks.
+    """
+    block = cfg.get("sync_surface") if isinstance(cfg, dict) else None
+    if not isinstance(block, dict) or not block:
+        return sorted(DEFAULT_SYNC_SURFACE)
+    return sorted((str(k), str(v)) for k, v in block.items())
+
 
 def script_dir(script_file=None):
     """The directory this module (or the calling script) lives in."""

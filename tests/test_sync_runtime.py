@@ -184,9 +184,9 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertIn("STRAY-RUNTIME scripts/ghost.py", dec(p.stdout))
 
-    def test_runtime_only_files_are_ignored_not_blocking(self):
-        """F1: the runtime's own config, byte-code caches and other skills' subdirectories
-        are reported as IGNORED-RUNTIME and never block a sync."""
+    def test_user_owned_runtime_files_are_reported_not_blocking(self):
+        """F1/#27 §2: the runtime's own config, byte-code caches and other skills' subdirectories
+        are USER-CONFIG — reported for ownership, never written, never a sync blocker."""
         os.makedirs(os.path.join(self.rt, "__pycache__"), exist_ok=True)
         os.makedirs(os.path.join(self.rt, "whatsapp-bridge"), exist_ok=True)
         for path, blob in [("factory-config.yaml", b"default_branch: main\n"),
@@ -202,9 +202,13 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         self.assertEqual(p2.returncode, 0)
         out = dec(p2.stdout)
         self.assertIn("DRIFT none", out)
-        self.assertIn("IGNORED-RUNTIME scripts/whatsapp-bridge/bridge.py", out)
-        self.assertNotIn("IGNORED-RUNTIME scripts/factory-config.yaml", out)   # generated, own key
+        self.assertIn("USER-CONFIG scripts/whatsapp-bridge/bridge.py", out)
+        self.assertNotIn("USER-CONFIG scripts/factory-config.yaml", out)   # generated, own key
+        self.assertNotIn("IGNORED-RUNTIME", out)                           # bucket renamed (#27 §2)
         self.assertNotIn("STRAY-RUNTIME", out)
+        # the owner's file is left byte-identical: a sync never rewrites user content
+        self.assertEqual(open(os.path.join(self.rt, "whatsapp-bridge", "bridge.py"), "rb").read(),
+                         b"not factory\n")
 
     def test_progress_line_carries_kind_sync_and_source_sha(self):
         sha = git(self.repo, "rev-parse", "origin/main")
@@ -530,6 +534,211 @@ class NestedRuntimeWalkTest(unittest.TestCase):
         real = os.path.join(ROOT, "logs", "progress.jsonl")
         if os.path.isfile(real):
             self.assertNotIn(sha, open(real, encoding="utf-8").read())
+
+
+class SyncSurfaceTest(unittest.TestCase):
+    """#27 §1: which directories install is declared in config.yaml, not hardcoded."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fsf-surface27-")
+        self.repo = make_repo(self.tmp)
+        self.rt = os.path.join(self.tmp, "hermes", "scripts")
+        self.cfg = os.path.join(self.repo, "config.yaml")
+
+    def _declare(self, lines):
+        """Rewrite the fixture config's surface; the sync reads paths from the config file."""
+        with open(self.cfg, "w", encoding="utf-8") as fh:
+            fh.write("gate_owner: aethen22\ndefault_branch: main\n" + lines)
+
+    def _merge_dir(self, dir_name, file_name, blob):
+        """Add a repo dir and merge it, so the sync can install from origin/main."""
+        os.makedirs(os.path.join(self.repo, dir_name), exist_ok=True)
+        with open(os.path.join(self.repo, dir_name, file_name), "wb") as fh:
+            fh.write(blob)
+        git(self.repo, "add", dir_name)
+        git(self.repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-q", "-m", f"merge {dir_name}")
+        git(self.repo, "push", "-q", "origin", "main:main")
+
+    def test_undeclared_repo_dir_is_never_installed(self):
+        self._merge_dir("routines", "tool.py", b"not part of the surface\n")
+        p, _env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        self.assertFalse(os.path.exists(os.path.join(self.rt, "tool.py")))
+        self.assertFalse(os.path.exists(os.path.join(self.rt, "routines")))
+        p2, _env2 = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertNotIn("routines/tool.py", dec(p2.stdout))     # not drift, not noise
+        self.assertEqual(open(os.path.join(self.rt, "alpha.py"), "rb").read(), b"merged alpha\n")
+
+    def test_declared_dir_installs_without_editing_code(self):
+        self._merge_dir("routines", "tool.py", b"a new routine\n")
+        self._declare("sync_surface:\n  scripts: runtime_scripts\n  routines: runtime_scripts\n")
+        p, _env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        self.assertEqual(open(os.path.join(self.rt, "tool.py"), "rb").read(), b"a new routine\n")
+        self.assertEqual(open(os.path.join(self.rt, "alpha.py"), "rb").read(), b"merged alpha\n")
+        p2, _env2 = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(dec(p2.stdout).strip(), "DRIFT none")   # declared surface already matches
+
+    def test_skill_prefix_declared_by_key_still_installs(self):
+        self._declare("sync_surface:\n  skills/software-factory: skill_dir\n")
+        p, _env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        self.assertEqual(open(os.path.join(self.tmp, "hermes", "skills", "software-factory",
+                                           "SKILL.md"), "rb").read(), b"# merged skill\n")
+        # scripts is not declared, so no repo blob lands there — only the generated marker.
+        rt_files = sorted(os.listdir(self.rt))
+        self.assertEqual(rt_files, ["factory-config.yaml"])
+        p2, _env2 = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(dec(p2.stdout).strip(), "DRIFT none")   # marker generation is its own step
+
+    def test_unknown_destination_key_refuses_and_copies_nothing(self):
+        self._declare("sync_surface:\n  scripts: routines_dir\n")
+        p, env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 1)
+        err = dec(p.stderr)
+        self.assertIn("SYNC-FAILED SyncRefusedError", err)
+        self.assertIn("routines_dir", err)
+        self.assertIn("add it under paths:", err)
+        self.assertFalse(os.path.exists(os.path.join(env["HERMES_HOME"], "scripts")))
+
+    def test_unmerged_tracked_content_in_a_declared_prefix_refuses(self):
+        self._declare("sync_surface:\n  scripts: runtime_scripts\n  routines: runtime_scripts\n")
+        self._merge_dir("routines", "tool.py", b"merged routine\n")
+        with open(os.path.join(self.repo, "routines", "never-merged.py"), "wb") as fh:
+            fh.write(b"tracked, not merged\n")
+        git(self.repo, "add", "routines/never-merged.py")
+        p, env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("MISSING-IN-DEFAULT routines/never-merged.py", dec(p.stderr))
+        self.assertFalse(os.path.exists(os.path.join(env["HERMES_HOME"], "scripts")))
+
+
+class UserConfigOwnershipTest(unittest.TestCase):
+    """#27 §2: runtime content the repo never installed is USER-CONFIG — never written, never a
+    refusal, so a user's own file cannot block merged upgrades forever."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fsf-usercfg27-")
+        self.repo = make_repo(self.tmp)
+        self.rt = os.path.join(self.tmp, "hermes", "scripts")
+        self.hook = os.path.join(self.rt, "hooks", "myhook.py")
+        self.legacy = os.path.join(self.rt, "factory-scan.py.orig")
+        os.makedirs(os.path.join(self.rt, "hooks"), exist_ok=True)
+        with open(self.hook, "wb") as fh:
+            fh.write(b"user hook, must survive every sync\n")
+        with open(self.legacy, "wb") as fh:
+            fh.write(b"backup the owner kept\n")
+
+    def test_user_files_never_refuse_and_never_enter_stray(self):
+        p, _env = run_sync(self.repo, self.tmp)          # sync must succeed, not refuse
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        p2, _env2 = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p2.returncode, 0, dec(p2.stderr))
+        out = dec(p2.stdout)
+        self.assertIn("USER-CONFIG scripts/hooks/myhook.py", out)
+        self.assertIn("USER-CONFIG scripts/factory-scan.py.orig", out)
+        self.assertNotIn("STRAY-RUNTIME", out)
+        self.assertEqual(open(self.hook, "rb").read(), b"user hook, must survive every sync\n")
+        self.assertEqual(open(self.legacy, "rb").read(), b"backup the owner kept\n")
+
+    def test_check_lists_user_config_sorted_and_is_byte_stable(self):
+        first, _e1 = run_sync(self.repo, self.tmp, ["--check"])
+        second, _e2 = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(dec(first.stdout), dec(second.stdout))    # repeat ticks identical
+        out = dec(first.stdout)
+        lines = [l for l in out.splitlines() if l.startswith("USER-CONFIG")]
+        self.assertEqual(lines, sorted(lines))
+        self.assertEqual(len(lines), 2)
+        self.assertNotIn("2026", out)                              # no timestamps in reports
+
+    def test_repo_owned_divergent_runtime_file_still_refuses(self):
+        """Ownership rule keeps STRAY strict: a .py in a dir the default branch has is repo-owned."""
+        with open(os.path.join(self.rt, "ghost.py"), "wb") as fh:
+            fh.write(b"runtime ahead of main\n")
+        p, _env = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertIn("STRAY-RUNTIME scripts/ghost.py", dec(p.stdout))
+        self.assertIn("USER-CONFIG scripts/hooks/myhook.py", dec(p.stdout))
+        p2, env2 = run_sync(self.repo, self.tmp)
+        self.assertEqual(p2.returncode, 1)
+        self.assertIn("STRAY-RUNTIME scripts/ghost.py", dec(p2.stderr))
+        self.assertFalse(os.path.exists(os.path.join(env2["HERMES_HOME"], "skills")))
+
+
+class DriftPingTest(unittest.TestCase):
+    """#27 §3: the factory asks the owner instead of deciding — bot-marked report, drift log
+    line, and zero writes to user-owned paths."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fsf-ping27-")
+        self.repo = make_repo(self.tmp)
+        self.rt = os.path.join(self.tmp, "hermes", "scripts")
+        self.hook = os.path.join(self.rt, "hooks", "myhook.py")
+        os.makedirs(os.path.join(self.rt, "hooks"), exist_ok=True)
+        self.before = b"user hook, untouched by a ping\n"
+        with open(self.hook, "wb") as fh:
+            fh.write(self.before)
+
+    def test_dry_run_report_is_bot_marked_and_names_the_decision(self):
+        p, _env = run_sync(self.repo, self.tmp, ["--ping", f"{REPO}#27", "--dry-run"])
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        out = dec(p.stdout)
+        lines = out.splitlines()
+        self.assertEqual(lines[-1], f"drift-pinged item={REPO}#27 user_config=1")
+        self.assertEqual(lines[-2], "<!-- factory-bot -->")        # marker must be the last body line
+        self.assertIn("USER-CONFIG scripts/hooks/myhook.py", out)
+        self.assertIn("keep-runtime", out)
+        self.assertIn("adopt-repo", out)
+        self.assertIn("absent from origin/main", out)
+        self.assertIn("present (", out)                            # runtime state, size only
+
+    def test_ping_appends_one_kind_drift_line_per_file(self):
+        p, env = run_sync(self.repo, self.tmp, ["--ping", f"{REPO}#27", "--dry-run"])
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        rows = [json.loads(l) for l in open(env["FACTORY_PROGRESS"], encoding="utf-8") if l.strip()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kind"], "drift")
+        self.assertEqual(rows[0]["item"], f"{REPO}#27")
+        self.assertEqual(rows[0]["file"], "scripts/hooks/myhook.py")
+        self.assertEqual(rows[0]["decision"], "pending")
+        self.assertEqual(rows[0]["repo_state"], "absent from origin/main")
+        self.assertTrue(rows[0]["runtime_state"].startswith("present ("))
+
+    def test_ping_writes_nothing_to_user_owned_paths(self):
+        run_sync(self.repo, self.tmp, ["--ping", f"{REPO}#27", "--dry-run"])
+        self.assertEqual(open(self.hook, "rb").read(), self.before)
+        # and the runtime scripts dir gained no repo blobs either: ping runs the check path
+        self.assertFalse(os.path.exists(os.path.join(self.rt, "alpha.py")))
+
+    def test_ping_without_an_item_is_a_clear_failure(self):
+        p, _env = run_sync(self.repo, self.tmp, ["--ping", "not-an-item"])
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("--ping needs an item like repo#issue", dec(p.stderr))
+
+
+class SecretHygieneTest(unittest.TestCase):
+    """#27 §5: the template is committed, a real .env can never be, and no secret lands in git."""
+
+    def test_env_example_exists_with_placeholders_only(self):
+        example = os.path.join(ROOT, ".env.example")
+        self.assertTrue(os.path.isfile(example))
+        text = open(example, encoding="utf-8").read()
+        for var in ("HERMES_HOME", "GH_PROJECTS_TOKEN", "FACTORY_REPO", "FACTORY_CONFIG",
+                    "FACTORY_LEDGER", "FACTORY_PROGRESS"):
+            self.assertIn(f"{var}=", text)
+        self.assertNotIn("github_pat_", text)                      # no real PAT in the template
+        self.assertNotIn("ghp_", text)
+
+    def test_gitignore_excludes_env_but_keeps_the_example(self):
+        text = open(os.path.join(ROOT, ".gitignore"), encoding="utf-8").read()
+        self.assertIn(".env", text)
+        self.assertIn(".env.*", text)
+        self.assertIn("!.env.example", text)
+
+    def test_no_env_file_is_tracked(self):
+        tracked = git(ROOT, "ls-files")
+        self.assertNotIn(".env", tracked.splitlines())
+        self.assertIn(".env.example", tracked.splitlines())
 
 
 if __name__ == "__main__":
