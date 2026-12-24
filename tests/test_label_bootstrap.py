@@ -7,10 +7,16 @@ test 5 is a static guard that factory-scan.py never gained `gh label list` while
 daily-review.py did. No network: this module's own run() is stubbed, and config fixtures
 declare only `owners` + `working_labels`.
 """
+import contextlib
 import importlib.util
+import io
+import json
 import os
 import re
+import shutil
+import tempfile
 import unittest
+from datetime import datetime, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location("daily_review",
@@ -111,6 +117,50 @@ class LabelBootstrapTest(unittest.TestCase):
         self.assertEqual(imports, [])
         self.assertIn("gh label list", review_src)
         self.assertIn("def label_bootstrap", review_src)
+
+
+    def test_stall_does_not_abort_report_and_reaches_bootstrap(self):
+        """A stall must not kill the daily report (#28 C4).
+
+        The stuck list is built from Counter keys plus their counts; unpacking a 2-tuple
+        into `(i, s), n` raised ValueError before the label_bootstrap section ever ran.
+        No network: resolve_progress/find_config/run are stubbed, timestamps are recent.
+        """
+        tmp = tempfile.mkdtemp(prefix="daily-review-stall-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        progress = os.path.join(tmp, "progress.jsonl")
+        ts = datetime.now(timezone.utc).isoformat()
+        lines = [json.dumps({"ts": ts, "kind": "tick", "actionable": True, "errors": 0})]
+        for _ in range(review.STALL_TICKS):
+            lines.append(json.dumps({"ts": ts, "kind": "stage", "item": f"{REPO}#9",
+                                     "stage": "adversary", "status": "fail",
+                                     "duration_s": 200, "worker": "hermes",
+                                     "error": "budget expired"}))
+        with open(progress, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+
+        self.patch(stub(labels={REPO: LOCKS}))
+        real_resolve = review.resolve_progress
+        self.addCleanup(setattr, review, "resolve_progress", real_resolve)
+        review.resolve_progress = lambda: progress
+        real_argv = review.sys.argv
+        self.addCleanup(setattr, review.sys, "argv", real_argv)
+        review.sys.argv = ["daily-review.py", "--hours", "24"]
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            review.main()
+        text = out.getvalue()
+        self.assertIn("CHOKEPOINT:stalled", text)
+        self.assertIn(f"{REPO}#9/adversary={review.STALL_TICKS}", text)
+        self.assertIn("label_bootstrap repos=1 gaps=0 unknown=0", text)
+
+        report = os.path.join(tmp, "daily-report.json")
+        self.assertTrue(os.path.isfile(report), "daily-report.json not written")
+        with open(report, encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(data["stalled"], [f"{REPO}#9/adversary"])
+        self.assertIn("label_bootstrap", data)
 
 
 if __name__ == "__main__":

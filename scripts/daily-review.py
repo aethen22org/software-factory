@@ -228,7 +228,7 @@ def main():
               f"workers={dict(h['workers'])}{flag}")
 
     stall = Counter((e.get("item"), e.get("stage")) for e in stages)
-    stuck = [k for k, n in stall.items() if n >= STALL_TICKS]
+    stuck = [(k, n) for k, n in stall.items() if n >= STALL_TICKS]
     if stuck:
         print("CHOKEPOINT:stalled " + "; ".join(f"{i}/{s}={n}" for (i, s), n in sorted(stuck)))
     else:
@@ -259,7 +259,7 @@ def main():
                "health": {k: {"n": v["n"], "fail": v["fail"], "escalated": v["esc"],
                               "avg_s": round(v["dur"] / v["n"] if v["n"] else 0, 1)}
                           for k, v in health.items()},
-               "stalled": [f"{i}/{s}" for (i, s) in stuck],
+               "stalled": [f"{i}/{s}" for (i, s), n in stuck],
                "top_errors": [{"error": m, "count": n} for m, n in errs.most_common(8)],
                "label_bootstrap": lb},
               open(os.path.join(os.path.dirname(progress), "daily-report.json"), "w",

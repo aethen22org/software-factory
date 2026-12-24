@@ -11,7 +11,7 @@ that outlives the thing it described is a state error, not cosmetic debt.
 
 `scripts/factory-scan.py`:
 
-- `add_label(repo, num, label)` — `:258-260`, `gh issue edit --add-label`. **The only label
+- `add_label(repo, num, label)` — `:306-308`, `gh issue edit --add-label`. **The only label
   writer.** No removal helper exists.
 - Removals today are inline, three sites only: `:1576-1577` (merge teardown,
   `factory:review` + `factory:ready-to-merge`, after `factory:done`), `:1629-1630`
@@ -207,7 +207,7 @@ used `:1796`: one comments read yields the count and the ids) and `pr_mergeabili
 `ready_to_merge()` (`:1741`) is handed the pr/threads it would otherwise re-read. Never for
 queued/triage/spec items.
 
-- `add` → `add_label(repo, num, READY_TO_MERGE)` (single writer, `:258`), once per
+- `add` → `add_label(repo, num, READY_TO_MERGE)` (single writer, `:306`), once per
   transition (guarded by `READY_TO_MERGE not in labels`).
 - `mergeable == "DIRTY"` or `mergeStateStatus == "BLOCKED"`/`"BEHIND"`/`"UNKNOWN"` → **no
   label**, item keeps waiting: adversary in flight stays in flight, adversary delivered with
