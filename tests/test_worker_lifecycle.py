@@ -294,6 +294,49 @@ class LifecycleTest(unittest.TestCase):
         self.assertFalse(os.path.exists(wt))
         self.assertIsNone(saved[KEY].get("worktree"))
 
+    # 10. spawned-run paths are normalised once at ledger write (issue #33): spawn
+    # command, ledger entry and collect must read the same spelling, or a live worker
+    # with an unreadable run_out is classified orphan->respawn while attempt n runs.
+    def test_spawn_records_forward_slash_paths(self):
+        led = {KEY: self.entry()}
+        ok, msg = scan.spawn_stage_worker(CFG, {"key": KEY, "repo": REPO, "number": 1,
+                                                "action": "orphan-coding->respawn",
+                                                "signal": None}, led)
+        self.assertTrue(ok, msg)
+        run_out, wt = led[KEY]["run_out"], led[KEY]["worktree"]
+        for p in (run_out, wt):
+            self.assertNotIn("\\", p, f"backslash recorded: {p}")
+            self.assertNotIn("//", p, f"doubled separator recorded: {p}")
+        # The spawn command uses the recorded spelling too. The stub stores the
+        # positional-args tuple, so the command list is pos[0].
+        pos, kwargs = self.popen_calls[-1]
+        cmd = pos[0]
+        prompt = scan.posix_path(os.path.join(scan.STATE,
+                                              "aethen22org-software-factory-1-coding-1.prompt"))
+        self.assertEqual(cmd[cmd.index("--query-file") + 1], prompt)
+        self.assertEqual(kwargs["cwd"], wt)
+        self.assertTrue(os.path.isdir(wt))          # worktree really exists at the recorded path
+        self.assertTrue(os.path.isfile(run_out))    # transcript opened at the recorded path
+        prompt_body = open(prompt, encoding="utf-8").read()
+        self.assertIn(f"Work only inside {wt}", prompt_body)
+        # Worker writes its first line: readers consume the RECORDED value, not a guess.
+        with open(run_out, "a", encoding="utf-8") as fh:
+            fh.write("worker output line\n")
+        self.assertFalse(scan.run_output_idle(led[KEY], 5))
+        self.assertFalse(scan.run_finished(led[KEY]))       # no footer yet -> in flight, not orphan
+        with open(run_out, "a", encoding="utf-8") as fh:
+            fh.write("\nResume this session\nSession: proc_test\n")
+        self.assertTrue(scan.run_finished(led[KEY]))        # footer -> collect, not respawn
+        wok, wmsg = scan.remove_worker_worktree(CFG, KEY, led[KEY])
+        self.assertTrue(wok, wmsg)                          # git accepts the recorded path
+        self.assertFalse(os.path.exists(wt))
+        # The job log line carries the same path; digest stays byte-stable (#23 C6).
+        spawn = [l for l in self.logs if l.get("kind") == "spawn"]
+        self.assertEqual(spawn[0]["worktree"], wt)
+        a, _ = scan.scan_issues(CFG, [REPO], led)
+        b, _ = scan.scan_issues(CFG, [REPO], led)
+        self.assertEqual("\n".join(sorted(a)), "\n".join(sorted(b)))
+
 
 if __name__ == "__main__":
     unittest.main()

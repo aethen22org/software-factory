@@ -119,6 +119,21 @@ def resolve_locations():
     return cfg, paths
 
 
+def posix_path(p):
+    """One forward-slash spelling for every path the factory records (#33).
+
+    normpath FIRST, so a repo_root ending with a separator (config.yaml paths.repo_root
+    is "C:/github/software-factory/") never yields a doubled separator through
+    os.path.join; then forward-slash, because git-bash strips backslashes in spawn
+    commands and prompt text, and ledger values are read back by collect/worktree
+    teardown that must see the exact spelling the spawn command used. Windows accepts
+    forward-slash absolute paths natively, so this is a spelling change, not semantics.
+    """
+    if not p:
+        return ""
+    return os.path.normpath(str(p)).replace("\\", "/")
+
+
 QUEUED = "factory:queued"
 WAIT_ACCEPT = "factory:waiting-acceptance"
 DONE = "factory:done"
@@ -1081,9 +1096,11 @@ def default_ref(cfg, repo_root):
 
 
 def worker_worktree(key):
-    """runs/wt-<safe>, using the same slug as the prompt and output files."""
+    """runs/wt-<safe>, using the same slug as the prompt and output files. Normalised
+    (#33): every caller - git worktree add/remove, ledger, os.path.exists - sees one
+    forward-slash spelling, never the backslash form collect cannot read."""
     safe = key.replace("/", "-").replace("#", "-")
-    return os.path.join(RUNS, f"wt-{safe}") if RUNS else ""
+    return posix_path(os.path.join(RUNS, f"wt-{safe}")) if RUNS else ""
 
 
 def _registered_worktree(repo_root, wt_path):
@@ -1455,8 +1472,8 @@ def spawn_stage_worker(cfg, item, led):
     if attempt > MAX_STAGE_ATTEMPTS:
         return False, f"attempt cap reached ({attempt})"
     safe = key.replace("/", "-").replace("#", "-")
-    prompt_path = os.path.join(STATE, f"{safe}-{stage}-{attempt}.prompt")
-    out_path = os.path.join(RUNS, f"{safe}-{stage}-{attempt}.out")
+    prompt_path = posix_path(os.path.join(STATE, f"{safe}-{stage}-{attempt}.prompt"))
+    out_path = posix_path(os.path.join(RUNS, f"{safe}-{stage}-{attempt}.out"))
     os.makedirs(STATE, exist_ok=True)
     os.makedirs(RUNS, exist_ok=True)
     wt_path = worker_worktree(key)
@@ -1486,8 +1503,8 @@ def spawn_stage_worker(cfg, item, led):
         log_progress({"kind": "worktree", "item": key, "stage": stage, "status": "fail",
                       "worker": "none", "error": wt_msg})
         return False, f"worktree unavailable: {wt_msg}"
-    work_dir = wt_path
-    prompt_dir = work_dir.replace("\\", "/")   # git-bash mangles backslashes in prompt text
+    work_dir = posix_path(wt_path)   # #33: ledger, spawn command and prompt share one spelling
+    prompt_dir = work_dir             # git-bash mangles backslashes in prompt text
     label_policy = (
         "\nLabel policy: never add, remove or re-add any factory:approve-* or factory:abort "
         "label. Approvals belong to the gate owner alone. If you apply one, the next tick strips "
@@ -1508,7 +1525,7 @@ def spawn_stage_worker(cfg, item, led):
         fh.write(body)
     try:
         proc = subprocess.Popen(
-            ["hermes", "chat", "--query-file", prompt_path.replace("\\", "/"),
+            ["hermes", "chat", "--query-file", prompt_path,
              "--oneshot", "-s", "software-factory", "--run-budget", str(run_budget(cfg, stage))],
             stdout=open(out_path, "w", encoding="utf-8"), stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, start_new_session=True, cwd=work_dir)
