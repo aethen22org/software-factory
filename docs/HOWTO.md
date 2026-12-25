@@ -12,6 +12,49 @@ Decisions locked in: scope = every repo owned by `aethen22` + every repo and Pro
 
 Keep the Hermes gateway running — cron only fires while it is alive, and GitHub never calls this machine.
 
+### 1.1 Working-label bootstrap (six locks, before the first tick)
+
+Every stage takes a lock label while it runs, and `gh issue edit --add-label` **silently fails** for
+a label the repo does not have — `add_label()` (`scripts/factory-scan.py:306`) reports that failure
+rather than pretending success, so the item never gets its lock or its phase label. Bootstrap is an
+**orchestrator/setup step, never a worker's porcelain**: a detached worker cannot create labels
+(`gh label create` is not approved worker porcelain; raw `gh api` POST/PUT/DELETE is refused in cron
+approval mode). `gh label create` errors when the label already exists — treat that as success
+(`|| true`), or restyle it with `gh label edit`. A newly created repo inherits no labels, so re-run
+this whenever a repo is created (`triage` -> `new_repo`, approved, created under `aethen22org`).
+
+The six locks are the values of `config.yaml working_labels` (`config.yaml:66-72`), one per stage:
+
+- `gh label create factory:working-triage --repo "$repo" --color "#0e7a6f" || true`
+- `gh label create factory:working-spec --repo "$repo" --color "#0e7a6f" || true`
+- `gh label create factory:working-coding --repo "$repo" --color "#0e7a6f" || true`
+- `gh label create factory:working-review --repo "$repo" --color "#0e7a6f" || true`
+- `gh label create factory:working-adversary --repo "$repo" --color "#0e7a6f" || true`
+- `gh label create factory:working-review-recheck --repo "$repo" --color "#0e7a6f" || true`
+
+For every watched repo (`<repo>` = a `nameWithOwner` from `owners:` in `config.yaml:2-4`, resolved
+by `gh repo list aethen22 --json nameWithOwner` and `gh api orgs/aethen22org/repos` — the same two
+reads `repo_list()` uses, `scripts/factory-scan.py:346-363`):
+
+```bash
+for repo in $(gh repo list aethen22 --json nameWithOwner --jq '[.[].nameWithOwner]') \
+            $(gh api orgs/aethen22org/repos --jq '[.[].full_name]'); do
+  for lock in factory:working-triage factory:working-spec factory:working-coding \
+              factory:working-review factory:working-adversary factory:working-review-recheck; do
+    gh label create "$lock" --repo "$repo" --color "#0e7a6f" \
+      --description "stage in flight: $lock" || true   # already exists is a no-op
+  done
+done
+```
+
+The daily job reports what is missing without touching GitHub: `scripts/daily-review.py` reads
+`gh label list --repo <repo> --json name` for each watched repo and prints
+`label_bootstrap repos=<n> gaps=<total> unknown=<k>`, plus one sorted `label-bootstrap missing
+<repo> <label>` line per gap and `label-bootstrap unknown <repo> <short error>` for a repo whose
+read failed. It runs on the daily path only — never the tick — so the monitor digest stays
+byte-stable (#23 C6), and it fails closed: an unreadable read is reported `unknown`, never as
+"nothing missing".
+
 ## 2. Control plane
 
 The control plane is a repository: **`aethen22org/software-factory`**, cloned to `C:\github\software-factory`.
@@ -89,10 +132,10 @@ Matching rules: trimmed, case-insensitive, whole comment body must equal the str
 
 1. Enumerate repos for both owners.
 2. Any open issue with no `factory:*` label gets one immediately: `factory:queued` if you opened it, `factory:waiting-acceptance` if someone else did. This is the first step, and it is the reason the scan never re-queues something an agent is already handling. An issue **you** opened goes straight to triage; someone else's waits for your `I accept this, software factory start working`.
-3. Phase comes from the label set. A `factory:working-*` label means "agent in flight" → the item is reported as `*-in-flight` with action `none`, so the orchestrator never wakes a second worker for it.
+3. Phase comes from the label set. A stage lock label means "agent in flight" → the item is reported as `*-in-flight` with action `none`, so the orchestrator never wakes a second worker for it.
 4. Gate signals are checked only against your tags (actor-verified) and your exact comments.
 5. Output is a sorted digest with no timestamps. Hermes' `monitor` gate compares it with the previous tick: identical output = no agent run at all (zero tokens). Your own tag is what changes the digest and wakes the pipeline.
-6. Stale lock: a `factory:working-*` label with no run output older than `stale_working_minutes` (40) flips to `factory:blocked` and pings you, so a crashed worker can't lock an item forever.
+6. Stale lock: a stage lock label with no run output older than `stale_working_minutes` (40) flips to `factory:blocked` and pings you, so a crashed worker can't lock an item forever.
 7. Transition pruning (#23 C2/C3): after a spawn or merge succeeds, the tick drops the labels that transition consumed — including the `factory:approve-*` tag it just acted on. `config.yaml keep_labels`, `complexity-*` and a live lock are never dropped, and a failed or refused write drops nothing. Prune and ledger-purge results go to stderr and `logs/progress.jsonl`, never into the digest, so `digest_sha` stays byte-stable on an idle tick (#23 C6).
 
 ## 6. Stages

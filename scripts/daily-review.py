@@ -75,6 +75,105 @@ def resolve_progress():
     return os.environ.get("FACTORY_PROGRESS") or progress_value or os.path.join(repo_root, "logs", "progress.jsonl")
 
 
+def run(args, timeout=60):
+    """gh CLI call -> (ok, parsed json or text). Never raises: a transport error, a non-zero
+    exit or unparsable output is (False, message). Deliberately NOT imported from
+    factory-scan.py — the tick stays untouched (#23 C6) and tests patch this module's run().
+    Decoded as utf-8 with errors='replace': the daily job runs on a locale host where gh can
+    emit CP850/latin-1 bytes (tasklist, accented descriptions), and a decode error must not
+    take the whole report down."""
+    try:
+        p = subprocess.run(args, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
+    except Exception as e:                                   # noqa: BLE001
+        return False, f"{type(e).__name__}: {e}"
+    if p.returncode != 0:
+        return False, (p.stderr or p.stdout).strip()[:400]
+    body = p.stdout.strip()
+    if not body:
+        return True, None
+    try:
+        return True, json.loads(body)
+    except json.JSONDecodeError:
+        return True, body
+
+
+def watched_repos(cfg):
+    """Repos derived from `owners:` in config.yaml — gh repo list <personal> --json
+    nameWithOwner plus gh api orgs/<org>/repos --jq "[.[].full_name]", the same two reads
+    repo_list() uses (scripts/factory-scan.py:346-363). -> (sorted list, error list)."""
+    owners = cfg.get("owners") or {}
+    repos, errs = [], []
+    ok, data = run(["gh", "repo", "list", owners.get("personal", "aethen22"),
+                    "--json", "nameWithOwner"])
+    if ok and isinstance(data, list):
+        repos += [r["nameWithOwner"] for r in data
+                  if isinstance(r, dict) and r.get("nameWithOwner")]
+    else:
+        errs.append(f"personal repos: {str(data)[:120]}")
+    org = owners.get("org")
+    if org:
+        ok, data = run(["gh", "api", f"orgs/{org}/repos", "--jq", "[.[].full_name]"])
+        if ok and isinstance(data, list):
+            repos += [r for r in data if isinstance(r, str) and r]
+        else:
+            errs.append(f"org repos: {str(data)[:120]}")
+    return sorted(set(repos)), errs
+
+
+def label_bootstrap(cfg):
+    """For each watched repo: gh label list --repo <repo> --json name, compared with the
+    working_labels: values. -> {"repos": n, "gaps": {repo: [missing labels sorted]},
+    "unknown": [repos sorted], "unknown_errors": {repo: short error}}.
+
+    Fail-closed: a repo whose label read fails, exits non-zero or is unparsable goes to
+    'unknown' — never reported as zero gaps, and never suppressing the other repos. A config
+    with no working_labels marks every repo unknown rather than claiming nothing is missing.
+    Daily path only: the tick's monitor digest must stay byte-stable (#23 C6), and a review
+    tick is already exactly three gh reads (#23 C4/F4)."""
+    working = cfg.get("working_labels")
+    wanted = (sorted(v for v in working.values() if isinstance(v, str) and v)
+              if isinstance(working, dict) else [])
+    repos, list_errs = watched_repos(cfg)
+    gaps, unknown_errors = {}, {}
+    if not wanted:
+        for r in repos:
+            unknown_errors[r] = "config.yaml declares no working_labels"
+    else:
+        for r in repos:
+            ok, data = run(["gh", "label", "list", "--repo", r, "--json", "name"])
+            if not ok or not isinstance(data, list):
+                unknown_errors[r] = (str(data)[:120]
+                                     or "gh label list returned no readable payload")
+                continue
+            have = {d.get("name") for d in data if isinstance(d, dict) and d.get("name")}
+            missing = sorted(w for w in wanted if w not in have)
+            if missing:
+                gaps[r] = missing
+    if not repos and list_errs:
+        for e in list_errs:
+            unknown_errors[f"repo-list:{e.split(':', 1)[0]}"] = e[:120]
+    unknown = sorted(unknown_errors)
+    return {"repos": len(repos), "gaps": gaps, "unknown": unknown,
+            "unknown_errors": {r: unknown_errors[r] for r in unknown}}
+
+
+def bootstrap_lines(lb):
+    """The output contract: summary line first, then sorted gap lines, then sorted unknown
+    lines, and 'label-bootstrap gaps none' only when there is no gap AND no unknown. No
+    timestamps, deterministic ordering, so the daily report diffs cleanly."""
+    total = sum(len(v) for v in lb["gaps"].values())
+    lines = [f"label_bootstrap repos={lb['repos']} gaps={total} unknown={len(lb['unknown'])}"]
+    for repo in sorted(lb["gaps"]):
+        for label in lb["gaps"][repo]:
+            lines.append(f"label-bootstrap missing {repo} {label}")
+    for repo in lb["unknown"]:
+        lines.append(f"label-bootstrap unknown {repo} {lb['unknown_errors'].get(repo, '')}")
+    if total == 0 and not lb["unknown"]:
+        lines.append("label-bootstrap gaps none")
+    return lines
+
+
 def load(progress):
     if not os.path.isfile(progress):
         return []
@@ -132,6 +231,7 @@ def drift_summary(recent, audit):
 
 def main():
     progress = resolve_progress()
+    _config_path, cfg = factory_config.find_config(__file__)
     p = argparse.ArgumentParser()
     p.add_argument("--hours", type=int, default=24)
     a = p.parse_args()
@@ -175,7 +275,7 @@ def main():
               f"workers={dict(h['workers'])}{flag}")
 
     stall = Counter((e.get("item"), e.get("stage")) for e in stages)
-    stuck = [k for k, n in stall.items() if n >= STALL_TICKS]
+    stuck = [(k, n) for k, n in stall.items() if n >= STALL_TICKS]
     if stuck:
         print("CHOKEPOINT:stalled " + "; ".join(f"{i}/{s}={n}" for (i, s), n in sorted(stuck)))
     else:
@@ -199,15 +299,26 @@ def main():
     print(f"drift pending_owner_decisions={summary['pending_user_decisions']} "
           f"files={len(summary['files'])}")
 
+    # working-label bootstrap (#28 C4): daily path only, never the tick. Fail-closed —
+    # anything unreadable is reported as unknown, never as "gaps none".
+    try:
+        lb = label_bootstrap(cfg)
+    except Exception as e:                                   # noqa: BLE001
+        lb = {"repos": 0, "gaps": {}, "unknown": ["bootstrap-check"],
+              "unknown_errors": {"bootstrap-check": f"{type(e).__name__}: {e}"[:120]}}
+    for line in bootstrap_lines(lb):
+        print(line)
+
     # machine-readable tail for the agent
     os.makedirs(os.path.dirname(progress), exist_ok=True)
     json.dump({"window_hours": a.hours, "ticks": len(ticks), "stages": len(stages),
                "health": {k: {"n": v["n"], "fail": v["fail"], "escalated": v["esc"],
                               "avg_s": round(v["dur"] / v["n"] if v["n"] else 0, 1)}
                           for k, v in health.items()},
-               "stalled": [f"{i}/{s}" for (i, s) in stuck],
+               "stalled": [f"{i}/{s}" for (i, s), n in stuck],
                "top_errors": [{"error": m, "count": n} for m, n in errs.most_common(8)],
-               "drift": summary},
+               "drift": summary,
+               "label_bootstrap": lb},
               open(os.path.join(os.path.dirname(progress), "daily-report.json"), "w",
                    encoding="utf-8"), indent=2)
 
