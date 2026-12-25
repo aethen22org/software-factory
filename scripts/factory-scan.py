@@ -137,13 +137,11 @@ BOT_MARKER = "<!-- factory-bot -->"     # comments the pipeline posts must carry
 STAGE_NAMES = {"triage", "spec", "coding", "review", "review-recheck", "adversary"}
 
 
-def stage_from_action(action):
-    """Stage carried by orphan-/empty-/rerun- actions. Splitting on '-' would turn
-    `rerun-review-recheck` into `review`, so strip the prefix and drop any ->target."""
-    for prefix in ("orphan-", "empty-", "rerun-"):
-        if action.startswith(prefix):
-            return action[len(prefix):].split("->")[0].split(":")[0]
-    return ""
+# ONE stage_from_action(), defined below next to stage_from_phase() (#31 C1). This module used
+# to carry a second copy that won at import time with a prefix tuple missing `rerun-`, so
+# `rerun-coding` resolved to "" and spawn_stage_worker() refused every rerun with "no stage".
+# Keep the single definition multi-word-safe: splitting on '-' turns `rerun-review-recheck`
+# into `review`, and splitting on ':' never applied, since actions are built as `rerun-<stage>`.
 
 
 def run_budget(cfg, stage):
@@ -946,15 +944,54 @@ def scan_issues(cfg, repos, led):
 
             # The owner can force a stage that is not in flight -- e.g. an attempt that expired
             # its run budget, removed its own lock and recommended a rerun or a split. Without
-            # this the item sits at `review none` forever.
+            # this the item sits at `review none` forever. Two rules now bound it (#31): the
+            # signal is consumed once the attempt it drove delivers, and a rerun never outranks
+            # an actor-verified merge gate.
             if sig and str(sig[0]).startswith("rerun:"):
                 _rest = str(sig[0])[6:]
                 _rstage, _sep, _scope = _rest.partition(":")
                 if _rstage in STAGE_NAMES and not phase.endswith("-in-flight"):
-                    action = f"rerun-{_rstage}"
-                    entry["scope"] = _scope.strip()
-                    entry["rerun_signal_id"] = sig[1]
-                    led[key] = entry
+                    if action == "approve-merge->merge":
+                        # Precedence is most-advanced-state-wins: the merge gate is further along
+                        # than a forced rerun. Silently rewriting this action made #27 unreachable
+                        # for merge_stage() forever (#31 C3) - report the conflict instead and
+                        # leave the merge transition intact.
+                        lines.append(f"{key} {phase} rerun-conflict {_rstage}")
+                        if not entry.get("rerun_conflict_reported"):
+                            actor = (approval_meta.get("merge") or {}).get("actor") or gate_owner
+                            body = (
+                                "Rerun request cannot run: this item already has an "
+                                "actor-verified merge approval.\n\n"
+                                f"- Merge gate: `{APPROVE_MERGE}` approved by {actor}; the tick "
+                                f"merges the PR once threads are zero and checks are green.\n"
+                                f"- Ignored rerun request: stage {_rstage}, comment {sig[1]}.\n\n"
+                                "A merge gate is more advanced state than a forced rerun, so it "
+                                "wins. Options: let the merge run, or post the abort phrase on "
+                                "this issue to stop it. A rerun after the merge is moot - closed "
+                                "items are never scanned again.\n"
+                            )
+                            cok, _cm = _post_comment(repo, num, body, suffix="rerun-conflict")
+                            if cok:
+                                entry["rerun_conflict_reported"] = True
+                                log_progress({"kind": "rerun-conflict", "item": key,
+                                              "stage": _rstage, "status": "conflict",
+                                              "worker": "none",
+                                              "note": f"rerun {sig[1]} vs merge approval {actor}"})
+                        led[key] = entry
+                    elif rerun_consumed(cfg, repo, num, _rstage, labels, entry, sig[1]):
+                        # The forced attempt already delivered: drop the stale scope so the phase
+                        # action below spawns clean work, not the old split.
+                        entry["scope"] = ""
+                        led[key] = entry
+                    else:
+                        action = f"rerun-{_rstage}"
+                        entry["scope"] = _scope.strip()
+                        entry["rerun_signal_id"] = sig[1]
+                        # Record the attempt this signal drives. spawn_stage_worker() writes the
+                        # same next_attempt() into <stage>_attempt later in the tick, so the two
+                        # agree; a refused or capped spawn leaves the signal live for retry.
+                        entry["rerun_attempt"] = next_attempt(entry, _rstage)
+                        led[key] = entry
 
             lines.append(f"{key} {phase} {action}")
             if action != "none":
@@ -1187,11 +1224,14 @@ def stage_from_phase(phase):
 
 def stage_from_action(action):
     """Action -> the stage it drives, stripping the in-flight/collect/orphan/empty/cap/stale
-    affixes without splitting the stage name itself (#23 C5). '' for actions that drive none."""
+    affixes without splitting the stage name itself (#23 C5). '' for actions that drive none.
+    `rerun-` belongs here too (#31 C1): the owner's forced attempt is a spawn action, and with
+    the prefix missing the dispatcher saw `rerun-coding` while this helper returned '', so
+    spawn_stage_worker() refused it with "no stage" and nothing ever ran."""
     a = str(action or "")
     if a in ACTION_STAGE:
         return ACTION_STAGE[a]
-    for pref in ("stale-orphan-", "orphan-", "empty-", "collect-", "cap-", "stale-"):
+    for pref in ("stale-orphan-", "orphan-", "empty-", "collect-", "cap-", "stale-", "rerun-"):
         if a.startswith(pref):
             return a[len(pref):].split("->")[0]
     return ""
@@ -1436,6 +1476,63 @@ def stage_delivered(cfg, repo, num, stage, labels, entry):
             return True
         return isinstance(prs, list) and any(p.get("headRefName") == branch for p in prs)
     return True
+
+
+def rerun_delivered(cfg, repo, num, stage, labels, entry):
+    """Strict delivery probe for rerun consumption -> True / False / None.
+
+    `stage_delivered()` is deliberately fail-open: a gh hiccup must never respawn a finished
+    stage. Consumption needs the opposite direction - an unreadable read returns None and the
+    signal stays live, so a network blip can never spend the owner's forced attempt (#31 C2).
+    The attempt cap (MAX_STAGE_ATTEMPTS) is the backstop when ordering stays unverifiable.
+    """
+    if stage in ("review", "adversary", "review-recheck"):
+        return True          # findings are PR review threads, same rationale as stage_delivered
+    if stage == "triage":
+        return "factory:awaiting-approval" in labels   # labels already in hand: no gh read
+    if stage == "spec":
+        started = _utc(entry.get("run_started_at"))
+        if started is None:
+            return None      # no lower bound -> delivery unverifiable, never consumed
+        ok, comments = gh_json_pages(
+            ["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments",
+             "--jq", '[.[] | select(.body | contains("<!-- factory-bot -->"))]'])
+        if not ok or not isinstance(comments, list):
+            return None
+        for c in comments:
+            created = _utc(c.get("created_at"))
+            if created is not None and created >= started:
+                return True
+        return False
+    if stage == "coding":
+        branch = entry.get("branch") or f"factory-{repo.rsplit('/', 1)[-1]}-{num}"
+        ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "open",
+                       "--json", "headRefName"])
+        if not ok or not isinstance(prs, list):
+            return None      # fail closed: a failed PR read is not evidence of a delivered PR
+        return any(p.get("headRefName") == branch for p in prs)
+    return None
+
+
+def rerun_consumed(cfg, repo, num, stage, labels, entry, signal_id):
+    """Did THIS rerun comment drive an attempt that actually delivered?
+
+    A rerun signal is spent only when all three hold: the ledger records the same comment id
+    (a newer comment is a fresh request, not a stale one), the attempt the signal drove ran
+    (`stage_attempt >= rerun_attempt`), and the artifact is positively observed on GitHub.
+    Anything else keeps the signal live so the forced attempt still happens."""
+    if entry.get("rerun_signal_id") != signal_id:
+        return False
+    rec = entry.get("rerun_attempt")
+    if rec is None:
+        return False
+    try:
+        rec = int(rec)
+    except (TypeError, ValueError):
+        return False
+    if stage_attempt(entry, stage) < rec:
+        return False
+    return rerun_delivered(cfg, repo, num, stage, labels, entry) is True
 
 
 def spawn_stage_worker(cfg, item, led):
