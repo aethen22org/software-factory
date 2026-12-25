@@ -6,6 +6,7 @@ HERMES_HOME, FACTORY_CONFIG and FACTORY_PROGRESS at a throwaway fixture repo.
 
 Run from the repo root: python -m unittest discover -s tests
 """
+import ast
 import contextlib
 import importlib.util
 import io
@@ -16,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -81,6 +84,14 @@ def sync_env(repo, tmp):
     return dict(os.environ, FACTORY_REPO=repo, HERMES_HOME=os.path.join(tmp, "hermes"),
                 FACTORY_CONFIG=os.path.join(repo, "config.yaml"),
                 FACTORY_PROGRESS=os.path.join(tmp, "progress.jsonl"))
+
+
+def merge_fixture(repo):
+    """Publish the fixture's declarations and sources to its private bare origin."""
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+        "commit", "-q", "-m", "merge surface")
+    git(repo, "push", "-q", "origin", "main:main")
 
 
 def run_sync(repo, tmp, args=()):
@@ -583,9 +594,10 @@ class SyncSurfaceTest(unittest.TestCase):
         self.cfg = os.path.join(self.repo, "config.yaml")
 
     def _declare(self, lines):
-        """Rewrite the fixture config's surface; the sync reads paths from the config file."""
+        """Only a merged config grants a write destination."""
         with open(self.cfg, "w", encoding="utf-8") as fh:
             fh.write("gate_owner: aethen22\ndefault_branch: main\n" + lines)
+        merge_fixture(self.repo)
 
     def _merge_dir(self, dir_name, file_name, blob):
         """Add a repo dir and merge it, so the sync can install from origin/main."""
@@ -649,6 +661,271 @@ class SyncSurfaceTest(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("MISSING-IN-DEFAULT routines/never-merged.py", dec(p.stderr))
         self.assertFalse(os.path.exists(os.path.join(env["HERMES_HOME"], "scripts")))
+
+
+class HermesSurfaceTest(unittest.TestCase):
+    """#35: all writes and both live stores live inside the fake profile."""
+
+    definitions = ("runtime/cron-tick.yaml", "runtime/cron-daily-review.yaml",
+                   "runtime/hermes-config.fragment.yaml")
+    skill = ("skills/strata-first/SKILL.md", "skills/strata-first/scripts/strata.py")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="fsf35-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.repo = make_repo(tmp.name)
+        self.src = Path(self.repo)
+        self.env = sync_env(self.repo, self.tmp)
+        self.progress = Path(self.env["FACTORY_PROGRESS"])
+        self.home = Path(self.env["HERMES_HOME"])
+        self.runtime = self.home / "runtime/software-factory"
+        self.cfg = self.src / "config.yaml"
+        self.live = self.home / "config.yaml"
+        self.jobs = self.home / "cron/jobs.json"
+
+    def fixture(self, omit=()):
+        for name in (*self.definitions, *self.skill, ".env.example", "config.yaml"):
+            if name in omit:
+                continue
+            path = self.src / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(Path(ROOT, name).read_bytes())
+        merge_fixture(self.repo)
+        self.jobs.parent.mkdir(parents=True)
+        self.live.write_bytes(Path(ROOT, self.definitions[2]).read_bytes())
+        jobs = []
+        for name in self.definitions[:2]:
+            job = sync_mod.factory_config.parse_config(Path(ROOT, name))["job"]
+            job["schedule"] = {k[9:]: job.pop(k) for k in list(job) if k.startswith("schedule_")}
+            job["enabled"] = job["enabled"] == "true"
+            job["prompt"] = job["prompt"].replace("{repo_root}", self.repo).strip()
+            job["workdir"] = self.repo
+            jobs.append(job)
+        self.jobs.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+
+    def cli(self, *args, status=0):
+        p, _ = run_sync(self.repo, self.tmp, args)
+        self.assertEqual(p.returncode, status, dec(p.stderr) + dec(p.stdout))
+        return dec(p.stderr if status else p.stdout).strip()
+
+    def blob(self, path):
+        ok, data = sync_mod._git(self.repo, ["show", "origin/main:" + path])
+        self.assertTrue(ok, data)
+        return data
+
+    def mapping(self, target, key="innocent", source="runtime"):
+        self.cfg.write_text(f"gate_owner: aethen22\npaths:\n  {key}: '{target}'\n"
+                            f"sync_surface:\n  scripts: runtime_scripts\n  {source}: {key}\n",
+                            encoding="utf-8")
+        merge_fixture(self.repo)
+
+    def no_install(self):
+        self.assertFalse((self.home / "scripts/alpha.py").exists())
+        self.assertFalse((self.home / "scripts/factory-config.yaml").exists())
+        self.assertFalse(self.progress.exists())
+
+    def test_strata_skill_and_helper_install_separately(self):
+        self.fixture()
+        (self.src / self.skill[0]).write_bytes(b"not merged")
+        self.cli()
+        for name in (*self.skill, "skills/software-factory/SKILL.md"):
+            self.assertEqual((self.home / name).read_bytes(), self.blob(name))
+        self.assertEqual(self.cli("--check"), "DRIFT none")
+
+    def test_unknown_mapping_refuses_before_writing(self):
+        self.cfg.write_text("gate_owner: owner\nsync_surface:\n  scripts: runtime_scripts\n"
+                            "  skills/strata-first: undeclared_skill\n")
+        merge_fixture(self.repo)
+        self.assertIn("undeclared_skill", self.cli(status=1))
+        self.no_install()
+
+    def test_protected_roots_and_descendants(self):
+        for rel in ("", "/runtime", "/runtime/private", "/runtime/software-factory-other",
+                    "/cron", "/cron/jobs.json", "/config.yaml", "/.env"):
+            with self.subTest(path=rel):
+                self.mapping("{hermes_home}" + rel)
+                line = "DESTINATION-PROTECTED runtime "
+                self.assertIn(line, self.cli("--check"))
+                self.assertIn(line, self.cli(status=1))
+                self.no_install()
+                self.assertFalse(self.home.exists())
+
+    def test_install_and_repair_definitions_but_never_live_stores(self):
+        self.fixture()
+        before = self.live.read_bytes(), self.jobs.read_bytes()
+        self.cli()
+        for name in self.definitions:
+            with self.subTest(name=name):
+                path = self.runtime / Path(name).name
+                self.assertEqual(path.read_bytes(), self.blob(name))
+                path.write_bytes(b"edited definition")
+                self.assertEqual(self.cli("--check"), "DRIFT " + name)
+                self.cli()
+                self.assertEqual(path.read_bytes(), self.blob(name))
+                self.assertEqual(self.cli("--check"), "DRIFT none")
+        self.assertEqual((self.live.read_bytes(), self.jobs.read_bytes()), before)
+
+    def test_missing_assertion_informational_until_tracked_and_unmerged(self):
+        name = self.definitions[0]
+        self.fixture(omit=[name])
+        self.assertIn("ASSERT-MISSING " + name, self.cli("--check"))
+        self.cli()
+        before = self.progress.read_bytes()
+        (self.home / "scripts/alpha.py").unlink()
+        (self.src / name).write_bytes(b"job: not-merged\n")
+        git(self.repo, "add", name)
+        check = self.cli("--check")
+        self.assertIn("ASSERT-MISSING " + name, check)
+        self.assertIn("MISSING-IN-DEFAULT " + name, check)
+        self.assertIn("MISSING-IN-DEFAULT " + name, self.cli(status=1))
+        self.assertEqual(self.progress.read_bytes(), before)
+        self.assertFalse((self.home / "scripts/alpha.py").exists())
+
+    def test_mixed_assertion_only_and_clean_pings(self):
+        self.fixture()
+        owner = self.home / "skills/strata-first/scripts/notes.md"
+        owner.parent.mkdir(parents=True)
+        owner.write_bytes(b"private")
+        live = self.live.read_bytes()
+        self.live.write_bytes(b"agent:\n  reasoning_effort: private\n")
+        argv = [SYNC_SCRIPT, "--ping", REPO + "#35"]
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(sync_mod, "post_ping") as post, contextlib.redirect_stdout(io.StringIO()) as out:
+            argv.append("--dry-run")
+            sync_mod.main()
+            for phrase in ("USER-CONFIG skills/strata-first/scripts/notes.md", "present (7 bytes)",
+                           "ASSERTION DRIFT", "adopt-live", "change-runtime", "drift_rows=0"):
+                self.assertIn(phrase, out.getvalue())
+            post.assert_not_called()
+            self.no_install()
+            argv.pop()
+            sync_mod.main()
+            post.assert_called_once()
+            body = post.call_args.args[1]
+            self.assertTrue(body.endswith("<!-- factory-bot -->"))
+            self.assertNotIn("private", body + self.progress.read_text())
+            rows = [json.loads(row) for row in self.progress.read_text().splitlines()]
+            self.assertEqual([r["file"] for r in rows], [self.definitions[2], "skills/strata-first/scripts/notes.md"])
+            self.assertTrue(all(r["kind"] == "drift" and r["decision"] == "pending" for r in rows))
+            self.assertEqual(owner.read_bytes(), b"private")
+            owner.unlink()
+            sync_mod.main()
+            self.assertEqual(post.call_count, 2)
+            self.assertIn("ASSERTION DRIFT", post.call_args.args[1])
+            self.assertEqual(len(self.progress.read_text().splitlines()), 3)
+            self.live.write_bytes(live)
+            sync_mod.main()
+            self.assertIn("comment=none", out.getvalue())
+            self.assertEqual(post.call_count, 2)
+            self.assertFalse(self.runtime.exists())
+
+    def test_head_pins_declarations_ownership_and_strata_route(self):
+        def head(name):
+            return git(ROOT, "show", "HEAD:" + name)
+        cfg = sync_mod.factory_config.parse_config_text(head("config.yaml"))
+        self.assertEqual(cfg["sync_surface"], dict(sync_mod.DEFAULT_SURFACE, **{
+            "skills/strata-first": "strata_skill_dir", "runtime": "factory_runtime",
+            ".env.example": "factory_env_example"}))
+        self.assertEqual(cfg["assert_surface"], {name: "live_jobs" if "cron-" in name else "live_config"
+                                                 for name in self.definitions})
+        for name in ("config.yaml", "docs/HOWTO.md", "skills/software-factory/SKILL.md",
+                     "skills/software-factory/references/control-plane.md"):
+            text = head(name)
+            for term in ("#35 routines and runtimes exception", "daily-review", "post-merge",
+                         "assert_surface", "factory_env_example", "runtime/software-factory/", "--ping"):
+                self.assertIn(term, text, name)
+        for name in self.definitions[:2]:
+            job = sync_mod.factory_config.parse_config_text(head(name))["job"]
+            self.assertIn("{repo_root}", job["prompt"])
+            self.assertNotIn("C:/github", job["prompt"])
+        self.assertNotRegex(head(".env.example"), r"(?m)^\s*GH_TOKEN=")
+        self.assertNotIn("scripts/factory-config.yaml", git(ROOT, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
+        self.assertIn("${HERMES_SKILL_DIR}", head(self.skill[0]))
+        route = sync_mod.factory_config.parse_config_text(head(self.definitions[2]))["providers"]["strata-local"]
+        pins = {n.targets[0].id: ast.literal_eval(n.value) for n in ast.parse(head(self.skill[1])).body
+                if isinstance(n, ast.Assign)}
+        self.assertEqual((pins["ENDPOINT"], pins["MODEL"]), (route["base_url"], route["model"]))
+
+    def test_template_is_one_file_not_a_directory_or_owner_file(self):
+        self.fixture()
+        sentinel = self.home / ".env"
+        sentinel.write_bytes(b"fixture only")
+        self.cli()
+        template = self.runtime / ".env.example"
+        self.assertTrue(template.is_file())
+        template.write_bytes(b"stale")
+        self.assertEqual(self.cli("--check"), "DRIFT .env.example")
+        self.assertEqual(self.cli(), "synced .env.example")
+        self.assertEqual(template.read_bytes(), self.blob(".env.example"))
+        self.assertEqual(sentinel.read_bytes(), b"fixture only")
+        self.assertEqual(self.cli("--check"), "DRIFT none")
+
+    def test_owner_extras_vs_tracked_unmerged_counterparts(self):
+        self.fixture()
+        self.cli()
+        for root in (self.runtime, self.home / "skills/strata-first"):
+            for suffix in ("py", "md", "yaml", "bak"):
+                (root / ("notes." + suffix)).write_bytes(b"owner")
+        self.cli()
+        check = self.cli("--check")
+        self.assertEqual(check.count("USER-CONFIG "), 8)
+        for root, prefix, name in ((self.runtime, "runtime", "new.yaml"),
+                                   (self.home / "skills/strata-first", "skills/strata-first", "new.py")):
+            self.assertEqual((root / "notes.py").read_bytes(), b"owner")
+            rel = prefix + "/" + name
+            (self.src / rel).write_bytes(b"ahead")
+            git(self.repo, "add", rel)
+            (root / name).write_bytes(b"ahead")
+            self.assertIn("STRAY-RUNTIME " + rel, self.cli("--check"))
+            self.assertIn("STRAY-RUNTIME " + rel, self.cli(status=1))
+
+    def test_preflight_guards_aliases_escapes_redirects_and_collisions(self):
+        (self.src / "template").write_bytes(b"example")
+        for target in ("{hermes_home}/../outside", "{repo_root}/outside", "{hermes_home}/scripts/../config.yaml",
+                       "{hermes_home}/scripts/alpha.py", "{hermes_home}/scripts/factory-config.yaml",
+                       "{hermes_home}/cron/jobs.json"):
+            with self.subTest(target=target):
+                self.mapping(target, source="template")
+                self.assertIn("DESTINATION-PROTECTED", self.cli(status=1))
+                self.no_install()
+        self.mapping("{hermes_home}/templates/example", source="template")
+        self.home.mkdir()
+        outside = self.src / "outside"
+        outside.mkdir()
+        link = self.home / "templates"
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(outside)],
+                           capture_output=True, check=True)
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        self.assertIn("DESTINATION-PROTECTED template", self.cli("--check"))
+        self.assertIn("DESTINATION-PROTECTED template", self.cli(status=1))
+        self.assertEqual(list(outside.iterdir()), [])
+        self.no_install()
+
+    def test_unmerged_mapping_refuses_and_dirty_definitions_cannot_mask_live_drift(self):
+        self.fixture()
+        cfg = self.cfg.read_bytes()
+        self.cfg.write_bytes(cfg.replace(b"/skills/strata-first", b"/skills/wrong"))
+        self.assertIn("unmerged paths", self.cli(status=1))
+        self.no_install()
+        self.cfg.write_bytes(cfg)
+        git(self.repo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        name = self.definitions[2]
+        dirty = self.live.read_bytes().replace(b"effort: max", b"effort: low")
+        self.live.write_bytes(dirty)
+        self.runtime.mkdir(parents=True)
+        installed = self.runtime / Path(name).name
+        installed.write_bytes(dirty)
+        (self.src / name).write_bytes(dirty)
+        git(self.repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qam", "local only")
+        with mock.patch.dict(os.environ, self.env):
+            result = sync_mod.sync()
+        self.assertEqual(result["sha"], git(self.repo, "rev-parse", "origin/main"))
+        self.assertEqual(result["assertions"], [f"ASSERT-DRIFT {name} agent.reasoning_effort expected=max live=low"])
+        self.assertEqual(installed.read_bytes(), self.blob(name))
+        self.assertEqual(self.live.read_bytes(), dirty)
 
 
 class UserConfigOwnershipTest(unittest.TestCase):

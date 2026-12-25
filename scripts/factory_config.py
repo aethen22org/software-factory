@@ -42,6 +42,12 @@ def sync_surface(cfg):
     return sorted((str(k), str(v)) for k, v in block.items())
 
 
+def assert_surface(cfg):
+    """Optional extra comparisons for installed definitions, never write grants."""
+    block = cfg.get("assert_surface") if isinstance(cfg, dict) else None
+    return sorted((str(k), str(v)) for k, v in block.items()) if isinstance(block, dict) else []
+
+
 def script_dir(script_file=None):
     """The directory this module (or the calling script) lives in."""
     return os.path.dirname(os.path.realpath(script_file or __file__))
@@ -76,34 +82,89 @@ def _expand(value, resolved):
 
 
 def parse_config(path):
-    """Stdlib-only YAML subset: nested maps of scalars, comments ignored.
-    yaml is not guaranteed in the interpreter that runs cron scripts, so no imports."""
-    root = {}
-    stack = [(-1, root)]                     # (indent of keys living in this dict, dict)
     with open(path, encoding="utf-8") as fh:
-        for raw in fh:
-            line = raw.rstrip()
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
+        return parse_config_text(fh.read())
+
+
+def _scalar(value):
+    # Flow lists deliberately stay strings: the scan's _keep_labels splits them.
+    if value.startswith(("'", '"')):
+        end = value.rfind(value[0])
+        if end == 0:
+            raise ValueError("unterminated quoted scalar")
+        return value[1:end]
+    value = value.partition(" #")[0].rstrip()
+    if value.startswith("[") and not value.endswith("]"):
+        raise ValueError("unterminated flow value")
+    return int(value) if value.isdigit() else value
+
+
+def parse_config_text(text):
+    """The same stdlib YAML subset for working files, live settings and Git blobs.
+
+    Tokenize literal blocks before discarding comments/blank lines. Support both
+    indented sequences and the indentless sequences emitted by YAML dumpers.
+    """
+    lines = text.splitlines()
+    tokens = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        body = line.strip()
+        if not body or body.startswith("#") or body in ("---", "..."):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if body.startswith("- "):
+            item = body[2:].strip()
+            if (": " not in item and not item.endswith(":")) or item.startswith(("'", '"')):
+                tokens.append((indent, None, _scalar(item)))
                 continue
-            indent = len(line) - len(line.lstrip())
-            while len(stack) > 1 and indent <= stack[-1][0]:
-                stack.pop()
-            key, _, val = stripped.partition(":")
-            val = val.strip()
-            if " #" in val:                   # drop trailing inline comment
-                val = val.split(" #", 1)[0].strip()
-            cur = stack[-1][1]
-            if val == "":
-                child = {}
-                cur[key] = child
-                stack.append((indent, child))
-            elif val[0] in "\"'":              # quoted scalar: "" is a real empty string
-                cur[key] = val.strip("\"'")
-            elif val.isdigit():
-                cur[key] = int(val)
-            else:
-                cur[key] = val.strip('"').strip("'")
+            tokens.append((indent, None, None))
+            indent += 2
+            body = item
+        key, sep, value = body.partition(":")
+        if not sep or not key:
+            raise ValueError("expected a mapping entry")
+        value = value.strip()
+        if value.partition(" #")[0].rstrip() in ("|", "|-"):
+            block = []
+            margin = None
+            while i < len(lines):
+                raw = lines[i]
+                if raw.strip():
+                    depth = len(raw) - len(raw.lstrip())
+                    if depth <= indent:
+                        break
+                    margin = margin or depth
+                block.append(raw[margin:] if raw.strip() else "")
+                i += 1
+            value = "\n".join(block).rstrip("\n") + ("" if value.startswith("|-") else "\n")
+        else:
+            value = _scalar(value) if value and not value.startswith("#") else None
+        tokens.append((indent, key.strip(), value))
+
+    root = {}
+    stack = [(-1, root)]
+    for i, (indent, key, value) in enumerate(tokens):
+        while indent <= stack[-1][0]:
+            stack.pop()
+        parent = stack[-1][1]
+        if isinstance(parent, list) and key is not None:
+            # End of an indentless sequence at the same level as its key.
+            stack.pop()
+            parent = stack[-1][1]
+        if value is None:
+            following = tokens[i + 1] if i + 1 < len(tokens) else (-1, None, None)
+            sequence = following[1] is None and following[0] >= indent and key is not None
+            value = [] if sequence else {}
+            stack.append((indent - int(sequence and following[0] == indent), value))
+        if key is None:
+            if not isinstance(parent, list):
+                raise ValueError("unexpected sequence entry")
+            parent.append(value)
+        else:
+            parent[key] = value
     return root
 
 

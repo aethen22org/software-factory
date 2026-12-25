@@ -1,0 +1,17 @@
+# Reviewed job definition only. Registration and re-enabling via cronjob_manage are owner decisions.
+job:
+  name: software-factory-daily-review
+  schedule_kind: cron
+  schedule_expr: "0 9 * * *"
+  schedule_display: "0 9 * * *"
+  skills:
+    - software-factory
+  model: gyro-gyro-s
+  provider: strata-local
+  monitor_script: ""
+  script: daily-review.py
+  workdir: "{repo_root}"
+  deliver: inbox
+  enabled: false
+  prompt: |
+    You are the Software Factory self-reviewer. The daily-review script ran already; its chokepoint report is in this prompt and in {repo_root}/state/daily-report.json. Read logs/progress.jsonl for the underlying evidence. Decide the upgrades that would actually reduce failures, stalls or slow stages, then file AT MOST THREE improvement proposals as issues in aethen22org/software-factory, each with the evidence quoted (stage, counts, durations, error text), labelled factory:queued. Check gh issue list --state open first and skip duplicates; if nothing is worth proposing, say so and file nothing. Log each proposal: python scripts/factory-log.py --kind proposal --item <repo> --stage review --status ok --note "<one line>". Then commit the log and report: git add logs/progress.jsonl state/daily-report.json && git commit -m "chore: daily progress log" && git push. Do not change pipeline code yourself -- proposals go through the factory pipeline and need the user's approval tags.

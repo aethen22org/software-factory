@@ -9,7 +9,7 @@ request that changed the factory, and before trusting any behaviour claim.
 
   sync-runtime.py            # copy the declared sync surface, read from the default branch
   sync-runtime.py --check    # report drift against those blobs without writing
-  sync-runtime.py --ping <repo#issue> [--dry-run]   # report USER-CONFIG drift to the owner;
+  sync-runtime.py --ping <repo#issue> [--dry-run]   # ask about owner files and live drift;
                                                 # --dry-run previews only: no comment, no rows
 
 Which directories count is declarative, not hardcoded (#27 §1): config.yaml `sync_surface:`
@@ -21,17 +21,14 @@ unchanged; only where the bytes come from is. Sync refuses when HEAD is not the 
 branch: zero files copied, zero progress lines. --check is a report and never exits 1 for a
 non-default HEAD.
 
-Ownership (#27 §2): a runtime file under a destination that the repo does not own is
-USER-CONFIG — reported, never copied over, never a sync refusal. Only repo-owned content
-ahead of the merged default branch (MISSING-IN-DEFAULT / STRAY-RUNTIME) refuses, so a user's
-own file can never block upgrades forever. The factory asks, it never decides (§3): --ping
-posts one bot-marked comment naming each file and the decision needed, and appends one
-kind=drift line per file — but only when there is user-owned drift to ask about, so a clean
-runtime gets no comment at all. --dry-run previews the report and writes nothing: neither a
-comment nor a job-log row. Nothing here writes to a user-owned path.
+Ownership (#27, #35): refuse unsafe mappings and unmerged content before copying. Unmapped
+owner files and live assertion drift are report-only. The orchestrator's --ping asks about
+those decisions in one bot-marked comment and appends one kind=drift line per path. A clean
+runtime gets no comment. --dry-run previews only. No operation edits the live stores.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -39,6 +36,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import factory_config                                 # noqa: E402
+import runtime_surface                                # noqa: E402
 
 # Source prefix in the default branch -> runtime destination key from resolve_locations().
 # Config-driven (#27 §1); this list is only the fallback for a config with no sync_surface.
@@ -47,6 +45,8 @@ DEFAULT_SURFACE = factory_config.DEFAULT_SYNC_SURFACE
 # Runtime directories that are never installed content: byte-code caches and git metadata.
 # The runtime walk prunes them so a cached .py can never look like STRAY-RUNTIME (#9).
 JUNK_DIRS = {"__pycache__", ".git"}
+PROTECTED_DESTINATIONS = {"config.yaml", ".env", "cron", "runtime"}
+RUNTIME_EXCEPTION = ("runtime", "software-factory")
 
 
 class SyncRefusedError(RuntimeError):
@@ -84,47 +84,55 @@ def _surface(cfg):
     return factory_config.sync_surface(cfg)
 
 
-def resolve_locations():
+def resolve_locations(cfg=None):
     """env -> config paths: -> derived. Returns repo root, hermes home, runtime destinations.
 
     Acceptance is the shared rule (factory_config.find_config): only a config declaring owners
     or gate_owner counts, so a runtime copy never accepts Hermes' own config.yaml.
     """
     derived_root = _derived_repo_root()
-    _config_path, cfg = factory_config.find_config(__file__)
+    if cfg is None:
+        _config_path, cfg = factory_config.find_config(__file__)
     block = cfg.get("paths")
     block = block if isinstance(block, dict) else {}
-    resolved = {"local_root": cfg.get("local_root") or derived_root}
-
-    def pick(key, default):
-        value = block.get(key) or ""          # empty in config = use the derived default
-        if value:
-            value = _expand(value, resolved)
-        chosen = os.environ.get(
-            {"repo_root": "FACTORY_REPO", "config": "FACTORY_CONFIG",
-             "progress": "FACTORY_PROGRESS", "hermes_home": "HERMES_HOME"}.get(key, "")) or value or default
-        resolved[key] = chosen
-        return chosen
-
-    repo_root = pick("repo_root", derived_root)
-    hermes_home = pick("hermes_home", _default_hermes_home())
-    paths = {
-        "repo_root": repo_root,
-        "hermes_home": hermes_home,
-        "runtime_scripts": pick("runtime_scripts", os.path.join(hermes_home, "scripts")),
-        "skill_dir": os.path.join(hermes_home, "skills", "software-factory"),
-        "progress": pick("progress", os.path.join(repo_root, "logs", "progress.jsonl")),
-        # Optional top-level key; empty means "discover from origin/HEAD".
-        "default_branch": str(cfg.get("default_branch") or ""),
+    paths = {"local_root": cfg.get("local_root") or derived_root}
+    overrides = {"repo_root": "FACTORY_REPO", "config": "FACTORY_CONFIG",
+                 "progress": "FACTORY_PROGRESS", "ledger": "FACTORY_LEDGER",
+                 "hermes_home": "HERMES_HOME"}
+    defaults = {
+        "repo_root": derived_root, "hermes_home": _default_hermes_home(),
+        "runtime_scripts": "{hermes_home}/scripts",
+        "skill_dir": "{hermes_home}/skills/software-factory",
+        "progress": "{repo_root}/logs/progress.jsonl",
     }
+    # Resolve references before their consumers even for out-of-order declarations.
+    def resolve(key, chain=()):
+        if key in paths:
+            return
+        if key in chain or (key not in block and key not in defaults):
+            raise ValueError(f"unresolved placeholder in config paths: {{{key}}}")
+        value = ((os.environ.get(overrides[key]) if key in overrides else None)
+                 or block.get(key) or defaults.get(key, ""))
+        for ref in re.findall(r"\{([^{}]+)\}", str(value)):
+            resolve(ref, chain + (key,))
+        paths[key] = _expand(value, paths)
+
+    for key in (*defaults, *block):
+        resolve(key)
     surface = _surface(cfg)
     destinations = {}
-    for prefix, key in surface:
-        if key not in paths:
+    assertions = factory_config.assert_surface(cfg)
+    for prefix, key in surface + assertions:
+        if not paths.get(key):
             raise SyncRefusedError(
-                f"sync_surface {prefix} declares destination '{key}', which resolves to "
+                f"surface {prefix} declares destination '{key}', which resolves to "
                 f"none of: {', '.join(sorted(paths))}; add it under paths:")
+        if any(part in ("", ".", "..", ".env") for part in prefix.split("/")) or "\\" in prefix:
+            raise SyncRefusedError(f"invalid surface path {prefix}")
+    for prefix, key in surface:
         destinations[prefix] = paths[key]
+    paths["default_branch"] = str(cfg.get("default_branch") or "")
+    paths["assert_surface"] = assertions
     paths["surface"] = surface
     paths["destinations"] = destinations
     return paths
@@ -200,10 +208,11 @@ def default_files(repo_root, default, surface=None):
     editing this code.
     """
     prefixes = [p for p, _dst in (surface or DEFAULT_SURFACE)]
-    ok, out = _git_text(repo_root, ["ls-tree", "-r", "--name-only", default, "--"] + prefixes)
+    ok, out = _git(repo_root, ["--literal-pathspecs", "ls-tree", "-rz", "--name-only",
+                               default, "--"] + prefixes)
     if not ok:
         raise GitError(f"cannot list {default}: git ls-tree failed ({out})")
-    names = [line for line in out.splitlines() if line.strip()]
+    names = out.decode("utf-8").strip("\0").split("\0") if out else []
     # Same prune as _walk_paths(): junk committed on the default branch must never be
     # installed into the runtime, nor counted as a real changed blob (#9 review F1).
     return [n for n in names if not any(part in JUNK_DIRS for part in n.split("/"))]
@@ -220,7 +229,7 @@ def head_branch(repo_root):
 
 def _dest_prefix(name, surface):
     """Which sync_surface entry a default-branch blob path belongs to."""
-    for prefix, _dst in surface:
+    for prefix, _dst in sorted(surface, key=lambda pair: -len(pair[0])):
         if name == prefix or name.startswith(prefix + "/"):
             return prefix
     return None
@@ -236,10 +245,11 @@ def _walk_paths(base):
     """
     out = []
     for root, dirs, files in os.walk(base, followlinks=False):
-        dirs[:] = [d for d in dirs if d not in JUNK_DIRS]
+        dirs[:] = [d for d in dirs if d not in JUNK_DIRS
+                   and not runtime_surface.redirected(os.path.join(root, d))]
         for f in files:
             full = os.path.join(root, f)
-            if not os.path.isfile(full):
+            if runtime_surface.redirected(full) or not os.path.isfile(full):
                 continue
             out.append(os.path.relpath(full, base).replace("\\", "/"))
     return out
@@ -253,12 +263,11 @@ def _tracked_paths(repo_root, surface=None):
     (__pycache__/*.pyc, a scratch probe) can never be installed, because the sync reads
     blobs from the default branch, so treating it as drift blocks sync forever (review F1).
     """
-    out = []
-    for prefix, _dst in (surface or DEFAULT_SURFACE):
-        ok, txt = _git_text(repo_root, ["ls-files", "--", prefix])
-        if not ok:
-            raise GitError(f"cannot list tracked files: git ls-files -- {prefix} failed ({txt})")
-        out += [line for line in txt.splitlines() if line.strip()]
+    prefixes = [p for p, _ in (surface or DEFAULT_SURFACE)]
+    ok, raw = _git(repo_root, ["--literal-pathspecs", "ls-files", "-z", "--"] + prefixes)
+    if not ok:
+        raise GitError(f"cannot list tracked files: git ls-files failed ({raw})")
+    out = raw.decode("utf-8").strip("\0").split("\0") if raw else []
     # Junk never names a drift path, in either direction (same filter as default_files()).
     return [p for p in out if not any(part in JUNK_DIRS for part in p.split("/"))]
 
@@ -276,19 +285,133 @@ def _runtime_only(path, default_dirs):
     return bool(d) and d not in default_dirs
 
 
-def sync(check_only=False):
-    """Copy default-branch blobs into the runtime; report drift against those blobs.
+def _canonical(path):
+    return os.path.normcase(os.path.abspath(path))
 
-    Returns {changed, missing_in_default, stray_runtime, user_config, sha, default,
-    head, refused, local_ref, marker, surface, destinations}. Refusal (off-default HEAD,
-    tracked content that is not in <default>, repo-owned runtime content ahead of what was
-    merged, or a default with no remote counterpart) happens BEFORE any copy, so a refused
-    run touches zero files and logs zero progress lines. Untracked checkout artifacts and
-    user-owned runtime files are reported, never refused (#27 §2).
+
+def _allowed(home, path, is_file):
+    """Validate every component before descending. Never follow a redirected destination."""
+    if not os.path.isabs(path) or ".." in path.replace("\\", "/").split("/"):
+        return False
+    try:
+        root, target = _canonical(home), _canonical(path)
+        if target == root or os.path.commonpath([root, target]) != root:
+            return False
+        parts = tuple(os.path.relpath(target, root).split(os.sep))
+        if parts[0] in PROTECTED_DESTINATIONS and parts[:2] != RUNTIME_EXCEPTION:
+            return False
+        if is_file and parts == RUNTIME_EXCEPTION:
+            return False
+        if runtime_surface.redirected(root):
+            return False
+        current = root
+        for part in parts:
+            if (part == ".env" or part.endswith((" ", ".")) or ":" in part or
+                    (hasattr(os.path, "isreserved") and os.path.isreserved(part))):
+                return False
+            current = os.path.join(current, part)
+            if runtime_surface.redirected(current):
+                return False
+            if os.path.lexists(current):
+                if current == target and is_file:
+                    if not os.path.isfile(current):
+                        return False
+                elif not os.path.isdir(current):
+                    return False
+        # Also exclude alternate spellings such as Windows short-name aliases.
+        return _canonical(os.path.realpath(target)) == os.path.join(
+            _canonical(os.path.realpath(root)), *parts)
+    except (OSError, ValueError):
+        return False
+
+
+def _install_plan(paths, names):
+    """One final-path index for exact files, directory contents and the generated marker.
+
+    Include tracked, not-yet-merged names for ownership checks, NOT for copying. Directory
+    roots may coincide, but two blobs may never claim one path or a parent of another blob.
     """
-    paths = resolve_locations()
+    home = paths["hermes_home"]
+    files, roots, protected = {}, {}, set()
+
+    def register(prefix, path, source=None):
+        key = _canonical(path)
+        if not _allowed(home, path, source is not None):
+            protected.add(f"DESTINATION-PROTECTED {prefix} {path}")
+        elif source is None:
+            roots.setdefault(key, []).append(prefix)
+        elif key in files:
+            protected.add(f"DESTINATION-PROTECTED {prefix} {path} (also {files[key][0]})")
+        else:
+            files[key] = (source, path)  # preserve original case for the actual copy
+
+    if not _allowed(home, paths["runtime_scripts"], False):
+        protected.add(f"DESTINATION-PROTECTED marker {paths['runtime_scripts']}")
+    register("marker", os.path.join(paths["runtime_scripts"], factory_config.MARKER_NAME),
+             factory_config.MARKER_NAME)
+    for prefix, root in paths["destinations"].items():
+        if prefix not in names:
+            register(prefix, root)
+    for name in sorted(names):
+        prefix = _dest_prefix(name, paths["surface"])
+        path = paths["destinations"][prefix]
+        if name != prefix:
+            path = os.path.join(path, name[len(prefix) + 1:])
+        register(prefix, path, name)
+    for path in files.keys() | roots.keys():
+        parent = path if path in roots else os.path.dirname(path)
+        while parent != os.path.dirname(parent):
+            if parent in files:
+                protected.add(f"DESTINATION-PROTECTED {files[parent][0]} {parent} (directory collision)")
+                break
+            parent = os.path.dirname(parent)
+    return files, roots, sorted(protected)
+
+
+def _ownership(files, roots, merged):
+    """Classify each installed path once, including exact files inside a mapped directory."""
+    stray = {name for name, path in files.values() if name not in merged
+             and name != factory_config.MARKER_NAME and os.path.isfile(path)}
+    user, seen = {}, set(files)
+    default_dirs = {os.path.dirname(n).replace("\\", "/") for n in merged}
+    legacy = dict(DEFAULT_SURFACE)
+    for root in sorted(roots, key=len, reverse=True):
+        for rel in _walk_paths(root):
+            full = _canonical(os.path.join(root, rel))
+            if full in seen:
+                continue
+            seen.add(full)
+            # Keep the legacy script/skill rule (#27). New surfaces own exact names only.
+            old = [f"{p}/{rel}" for p in roots[root] if p in legacy]
+            owned = next((p for p in old if not _runtime_only(p, default_dirs)), None)
+            if owned:
+                stray.add(owned)
+            else:
+                user[f"{roots[root][0]}/{rel}"] = full
+    return sorted(stray), user
+
+
+def _blob(repo, sha, name):
+    ok, blob = _git(repo, ["show", f"{sha}:{name}"])
+    if not ok:
+        raise GitError(f"git show {sha}:{name} failed ({blob})")
+    return blob
+
+
+def _validate_progress(paths):
+    """The job log is outside the profile; don't allow append writes into live stores."""
+    home = _canonical(os.path.realpath(paths["hermes_home"]))
+    progress = _canonical(os.path.realpath(paths["progress"]))
+    if (progress == home or progress.startswith(home + os.sep) or
+            os.path.basename(progress) == ".env" or runtime_surface.redirected(paths["progress"])):
+        raise SyncRefusedError(f"DESTINATION-PROTECTED progress {paths['progress']}")
+
+
+def sync(check_only=False):
+    """Preflight the whole install, then compare and repair from a single remote commit."""
+    _, local = factory_config.find_config(__file__)
+    paths = resolve_locations(local)
     repo_root = paths["repo_root"]
-    surface = paths["surface"]
     default = resolve_default_branch(repo_root, paths["default_branch"])
     head = head_branch(repo_root)
     refused = _bare(head) != _bare(default)
@@ -298,81 +421,70 @@ def sync(check_only=False):
     if local_ref and not check_only:
         raise SyncRefusedError(f"{default} has no remote counterpart; refusing to sync")
 
-    sha = default_sha(repo_root, default)
-    names = default_files(repo_root, default, surface)
-    dest_of = paths["destinations"]
-    default_set = set(names)
-    default_dirs = {os.path.dirname(n).replace("\\", "/") for n in names}
+    # Even when origin/HEAD is missing, never read the local branch of the same name.
+    remote = "refs/remotes/origin/" + _bare(default)
+    sha = default_sha(repo_root, default if local_ref else remote)
+    config_blob = _blob(repo_root, sha, "config.yaml")
+    merged = factory_config.parse_config_text(config_blob.decode("utf-8"))
+    if not factory_config.is_factory_config(merged):
+        raise SyncRefusedError("default branch has no factory config")
+    approved = resolve_locations(merged)
+    if not check_only:
+        for key in ("sync_surface", "assert_surface", "paths", "local_root", "default_branch"):
+            if local.get(key) != merged.get(key):
+                raise SyncRefusedError(f"unmerged {key} declaration; nothing copied")
+        paths = approved
+        _validate_progress(paths)
 
-    # Two blocking buckets (repo-owned only), plus an informational ownership bucket.
-    # Never silent skips.
-    missing_in_default = sorted(p for p in _tracked_paths(repo_root, surface) if p not in default_set)
-    stray_runtime, user_config = [], []
-    # One walk per destination: several prefixes can share one destination (a routine dir
-    # installed beside the scripts), so every prefix owning that dir gets a chance to match the
-    # file before it is called drift. Walking per prefix would report the same file twice.
-    dest_prefixes = {}
-    for prefix, dst in dest_of.items():
-        dest_prefixes.setdefault(dst, []).append(prefix)
-    for dst, prefixes in dest_prefixes.items():
-        if not os.path.isdir(dst):
-            continue
-        for rel in _walk_paths(dst):
-            candidates = [f"{p}/{rel}" for p in prefixes]
-            if any(c in default_set for c in candidates):
-                continue                        # installed blob, byte-compared below
-            owned = [c for c in candidates if not _runtime_only(c, default_dirs)]
-            if owned:
-                stray_runtime.append(owned[0])  # repo-owned content ahead of what was merged
-            else:
-                user_config.append(candidates[0])   # user-owned: named under the first prefix
-    stray_runtime = sorted(stray_runtime)
-    # The runtime marker is generated by this sync, not a repo blob: it gets its own result key
-    # and is never reported as noise.
-    user_config = sorted(p for p in user_config
-                         if os.path.basename(p) != factory_config.MARKER_NAME)
-    if not check_only and (missing_in_default or stray_runtime):
-        detail = (" ".join(f"MISSING-IN-DEFAULT {p}" for p in missing_in_default)
-                  + " " + " ".join(f"STRAY-RUNTIME {p}" for p in stray_runtime)).strip()
-        raise SyncRefusedError(f"unmerged content, nothing copied: {detail}")
+    surface = paths["surface"]
+    names = set(default_files(repo_root, sha, surface))
+    missing = set(_tracked_paths(repo_root, surface)) - names
+    empty = sorted(p for p, _ in surface if not any(n == p or n.startswith(p + "/") for n in names))
+    files, roots, protected = _install_plan(paths, names | missing)
+    if protected and not check_only:
+        raise SyncRefusedError("; ".join(protected))
+    stray, user = _ownership(files, roots, names) if not protected else ([], {})
+    if not check_only and (missing or stray):
+        detail = [f"MISSING-IN-DEFAULT {p}" for p in sorted(missing)]
+        detail.extend(f"STRAY-RUNTIME {p}" for p in stray)
+        raise SyncRefusedError("unmerged content, nothing copied: " + " ".join(detail))
 
-    changed = []
-    for name in sorted(names):
-        prefix = _dest_prefix(name, surface)
-        if prefix is None:
-            continue
-        ok, blob = _git(repo_root, ["show", f"{default}:{name}"])
-        if not ok:
-            raise GitError(f"git show {default}:{name} failed ({blob})")
-        rel = name[len(prefix) + 1:]
-        dst = os.path.join(dest_of[prefix], rel)
-        if os.path.isfile(dst) and open(dst, "rb").read() == blob:
-            continue
-        changed.append(name)
-        if not check_only:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(dst, "wb") as fh:
-                fh.write(blob)
-
-    # One explicit step, outside the blob loop: the runtime marker is GENERATED from the
-    # merged config.yaml so the runtime copy resolves the factory config instead of Hermes'
-    # own. It never aborts a sync that already installed scripts.
-    marker = _sync_marker(repo_root, default, paths["runtime_scripts"], check_only)
-    return {"changed": changed, "missing_in_default": missing_in_default,
-            "stray_runtime": stray_runtime, "user_config": user_config,
+    # An assertion may be declared before its install source exists. Only merged
+    # definition bytes count, even if the installed file and working tree agree.
+    artifacts = {a for a, _ in paths["assert_surface"]}
+    available = names
+    if artifacts - names:
+        available = names | set(default_files(repo_root, sha, paths["assert_surface"]))
+    definitions = {a: _blob(repo_root, sha, a) for a in sorted(artifacts & available)}
+    assertions = runtime_surface.audit(paths, definitions)
+    changed, marker = [], None
+    if not protected:
+        for name, dst in sorted(files.values()):
+            if name not in names:
+                continue
+            blob = definitions[name] if name in definitions else _blob(repo_root, sha, name)
+            if os.path.isfile(dst):
+                with open(dst, "rb") as fh:
+                    if fh.read() == blob:
+                        continue
+            changed.append(name)
+            if not check_only:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst, "wb") as fh:
+                    fh.write(blob)
+        marker = _sync_marker(config_blob, paths["runtime_scripts"], check_only)
+    return {"changed": changed, "missing_in_default": sorted(missing),
+            "stray_runtime": stray, "user_config": sorted(user), "user_paths": user,
+            "assertions": assertions, "protected": protected, "empty": empty,
             "sha": sha, "default": default, "head": head,
             "refused": refused, "local_ref": local_ref, "marker": marker,
-            "surface": surface, "destinations": dest_of}
+            "surface": surface, "destinations": paths["destinations"],
+            "progress": approved["progress"], "hermes_home": approved["hermes_home"]}
 
 
-def _sync_marker(repo_root, default, runtime_scripts, check_only=False):
+def _sync_marker(blob, runtime_scripts, check_only=False):
     """Marker state vs the merged blob: copied | unchanged | drift | missing | failed: <msg>."""
     marker_path = os.path.join(runtime_scripts, factory_config.MARKER_NAME)
-    ok, blob = _git(repo_root, ["show", f"{default}:config.yaml"])
-    if not ok:
-        return f"failed: git show {default}:config.yaml ({blob})"
-    if not isinstance(blob, bytes):
-        return f"failed: unreadable blob ({type(blob).__name__})"
     if not os.path.isdir(runtime_scripts):
         if check_only:
             return "missing"
@@ -404,17 +516,26 @@ def json_line(d):
     return json.dumps(d, sort_keys=True) + "\n"
 
 
-def _runtime_file(path, dest_of):
+def _runtime_file(full):
     """Runtime bytes behind a repo-relative surface path, as a size summary only: a drift
     report must not dump the owner's file content into an issue comment or the job log."""
-    prefix, _sep, rel = path.partition("/")
-    full = os.path.join(dest_of.get(prefix, ""), rel)
-    if not os.path.isfile(full):
+    if not full or not os.path.isfile(full):
         return "absent from runtime"
     try:
         return f"present ({os.path.getsize(full)} bytes)"
     except OSError as e:
         return f"present (unreadable: {type(e).__name__})"
+
+
+def _decisions(result):
+    """One safe summary per path for both the issue and the job log. Drop values here."""
+    states = {path: (f"absent from {result['default']}", _runtime_file(full))
+              for path, full in result["user_paths"].items()}
+    for line in result["assertions"]:
+        code, path = line.split()[:2]
+        repo = "absent from" if code == "ASSERT-MISSING" else "declared in"
+        states[path] = (f"{repo} {result['default']}", code)
+    return states
 
 
 def ping_report(item, result, dest_of):
@@ -424,17 +545,21 @@ def ping_report(item, result, dest_of):
     with the owner's own token, so without the marker a comment quoting a gate phrase would
     read as the owner's approval.
     """
-    files = sorted(result["user_config"])
-    lines = [f"Runtime drift needs your decision for {item}: {len(files)} user-owned "
-             "file(s) under the sync surface. The repo never writes these; nothing was "
-             "copied by this report.", ""]
-    for path in files:
-        lines.append(f"USER-CONFIG {path} - repo: absent from {result['default']}; "
-                     f"runtime: {_runtime_file(path, dest_of)}")
-    lines.append("")
-    lines.append("Decide per file: keep-runtime (leave it; sync ignores it forever) or "
-                 "adopt-repo (commit it in the repo so sync owns the bytes). To install a "
-                 "new routine dir, declare it in config.yaml sync_surface.")
+    states = _decisions(result)
+    lines = [f"Runtime drift needs your decision for {item}. Nothing was copied.", ""]
+    for path in result["user_config"]:
+        repo, live = states[path]
+        lines.append(f"USER-CONFIG {path} - repo: {repo}; runtime: {live}")
+    if result["user_config"]:
+        lines.append("Decide per file: keep-runtime (leave it) or adopt-repo "
+                     "(review a commit making the repo own it).")
+    if result["assertions"]:
+        lines.extend(["", "ASSERTION DRIFT"])
+        for path in sorted(set(states) - set(result["user_config"])):
+            repo, live = states[path]
+            lines.append(f"{path} - repo: {repo}; runtime: {live}")
+        lines.append("Decide per definition: adopt-live (review a sanitized repo change) "
+                     "or change-runtime (owner changes the setting or job).")
     lines.append("<!-- factory-bot -->")
     return "\n".join(lines)
 
@@ -443,11 +568,10 @@ def log_drift(item, result, dest_of, progress):
     """One kind=drift line per surfaced user-owned file, appended sorted by file so repeat
     runs stay comparable (#27 §3). Returns how many lines were written."""
     rows = []
-    for path in sorted(result["user_config"]):
+    for path, (repo, live) in sorted(_decisions(result).items()):
         rows.append({"ts": datetime.now(timezone.utc).isoformat(), "kind": "drift",
                      "item": item, "file": path,
-                     "repo_state": f"absent from {result['default']}",
-                     "runtime_state": _runtime_file(path, dest_of),
+                     "repo_state": repo, "runtime_state": live,
                      "decision": "pending"})
     if rows:
         os.makedirs(os.path.dirname(progress), exist_ok=True)
@@ -499,7 +623,7 @@ def _opt(args, flag):
 
 def main():
     args = sys.argv[1:]
-    check = "--check" in args
+    check = "--check" in args or "--dry-run" in args
     item = _opt(args, "--ping")
     # --ping reports and asks: it runs the check path so no runtime content is ever written.
     result = sync(check or item is not None)
@@ -507,26 +631,29 @@ def main():
         dest_of = result["destinations"]
         files = sorted(result["user_config"])
         dry = "--dry-run" in args
-        if not files:
-            # §3 asks only when drift touches user-owned content. With nothing user-owned there
-            # is no decision to make, so a clean runtime gets no comment at all (#29 review F2).
+        if not files and not result["assertions"]:
             print(f"drift-pinged item={item} user_config=0 comment=none")
             return
         body = ping_report(item, result, dest_of)
         # A dry-run previews the report: it writes neither the comment nor the job log, so a
         # preview cannot append drift rows the owner was never shown and inflate the daily
         # review's pending_user_decisions (#29 review F1).
-        if not dry:
-            log_drift(item, result, dest_of, resolve_locations()["progress"])
         if dry:
             print(body)
         else:
+            _validate_progress(result)
             post_ping(item, body)
+            log_drift(item, result, dest_of, result["progress"])
         print(f"drift-pinged item={item} user_config={len(files)}"
               + (" dry-run=yes drift_rows=0" if dry else ""))
         return
     if check:
-        print("DRIFT " + (" ".join(result["changed"]) if result["changed"] else "none"))
+        if not result["protected"]:
+            print("DRIFT " + (" ".join(result["changed"]) if result["changed"] else "none"))
+        for line in result["protected"]:
+            print(line)
+        for prefix in result["empty"]:
+            print(f"SURFACE-EMPTY {prefix}")
         for rel in result["missing_in_default"]:
             print(f"MISSING-IN-DEFAULT {rel}")
         for rel in result["stray_runtime"]:
@@ -543,8 +670,12 @@ def main():
                   f"{result['default']}:config.yaml")
         elif result["marker"] == "missing":
             print(f"MARKER-MISSING {factory_config.MARKER_NAME} absent from runtime scripts")
+        for line in result["assertions"]:
+            print(line)
         return
-    progress = resolve_locations()["progress"]
+    progress = result["progress"]
+    for prefix in result["empty"]:
+        print(f"SURFACE-EMPTY {prefix}")
     os.makedirs(os.path.dirname(progress), exist_ok=True)
     note = (f"copied {' '.join(result['changed'])} from {result['sha']}"
             if result["changed"] else f"unchanged from {result['sha']}")

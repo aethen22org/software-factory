@@ -1,0 +1,14 @@
+# Factory dependencies only. Install this definition under runtime/software-factory/;
+# compare it with the live config.yaml, never merge it. The owner chooses the main model.
+providers:
+  strata-local:
+    base_url: http://127.0.0.1:47831/v1
+    model: gyro-gyro-s
+fallback_providers:
+  - provider: strata-local
+    model: gyro-gyro-s
+agent:
+  reasoning_effort: max
+skills:
+  auto_load:
+    - strata-first

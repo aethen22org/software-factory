@@ -1,0 +1,197 @@
+"""Read-only comparisons of merged factory definitions with two Hermes stores (#35)."""
+import hashlib
+import json
+import os
+import re
+import stat
+
+import factory_config
+
+CONFIG = "runtime/hermes-config.fragment.yaml"
+TICK = "runtime/cron-tick.yaml"
+DAILY = "runtime/cron-daily-review.yaml"
+LIVE_STORES = {"live_config": "config.yaml", "live_jobs": "cron/jobs.json"}
+CONFIG_FIELDS = ("providers.strata-local.base_url", "providers.strata-local.model",
+                 "agent.reasoning_effort")
+JOB_FIELDS = ("schedule_kind", "schedule_minutes", "schedule_expr", "schedule_display",
+              "skills", "model", "provider", "script", "monitor_script", "workdir",
+              "deliver", "enabled", "prompt")
+
+
+def normalize_prompt(text, repo_root=""):
+    """Normalize path spelling, not words or URL schemes. Do not expand arbitrary braces."""
+    text = text.replace("{repo_root}", str(repo_root)).replace("\\", "/")
+    text = re.sub(r"\b([A-Za-z]:)/{2,}", r"\1/", text)
+    text = re.sub(r"(?<![:/\s])/{2,}", "/", text)
+    return "\n".join(line.rstrip() for line in text.splitlines()).rstrip()
+
+
+def _get(obj, key):
+    for field in key.split("."):
+        obj = obj.get(field) if isinstance(obj, dict) else None
+    return obj
+
+
+def _safe(value):
+    """Never serialize mappings, prompts, arbitrary URLs or credential-bearing fields."""
+    if value is None:
+        return "absent"
+    if isinstance(value, (str, bool, int)):
+        text = str(value)
+        if re.fullmatch(r"[\w. /:*+-]{0,100}", text, re.ASCII) and "://" not in text:
+            return text or '""'
+        if re.fullmatch(r"https?://[A-Za-z0-9.:-]+(?:/v\d+)?/?", text):
+            return text
+    return "redacted"
+
+
+def _difference(artifact, field, expected, actual):
+    return (f"ASSERT-DRIFT {artifact} {field} expected={_safe(expected)} "
+            f"live={_safe(actual)}")
+
+
+def _list(value):
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str) and value.startswith("[") and value.endswith("]"):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return [s.strip().strip("'\"") for s in value[1:-1].split(",") if s.strip()]
+    return []
+
+
+def assert_config_fragment(declared, live_cfg, artifact=CONFIG):
+    """Only dependency keys are public. Extra providers, skills and model choices are private."""
+    lines = []
+    for key in CONFIG_FIELDS:
+        expected, actual = _get(declared, key), _get(live_cfg, key)
+        if expected is not None and actual != expected:
+            lines.append(_difference(artifact, key, expected, actual))
+    for key in ("skills.auto_load", "fallback_providers"):
+        have = _list(_get(live_cfg, key))
+        for required in _list(_get(declared, key)):
+            if key == "fallback_providers" and isinstance(required, dict):
+                fields = {k: required[k] for k in ("provider", "model") if k in required}
+                if any(isinstance(v, dict) and all(v.get(k) == val for k, val in fields.items())
+                       for v in have):
+                    continue
+                required = "/".join(str(v) for v in fields.values())
+            elif required in have:
+                continue
+            lines.append(_difference(artifact, key, required, None))
+    return sorted(lines)
+
+
+def _job_value(key, value, repo_root):
+    if key in ("script", "monitor_script") and value is None:
+        return ""
+    if key == "enabled" and value is not None:
+        return str(value).lower()
+    if key == "skills" and value is not None:
+        return _list(value)
+    if key in ("prompt", "workdir") and isinstance(value, str):
+        value = normalize_prompt(value, repo_root)
+        if key == "prompt":
+            return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+    return value
+
+
+def assert_cron_job(declared, jobs_json, repo_root="", artifact=None):
+    job = declared.get("job", declared)
+    name = job.get("name")
+    artifact = artifact or (DAILY if name == "software-factory-daily-review" else TICK)
+    jobs = jobs_json.get("jobs") if isinstance(jobs_json, dict) else jobs_json
+    if not isinstance(jobs, list):
+        raise ValueError("missing job list")
+    found = [j for j in jobs if isinstance(j, dict) and name and j.get("name") == name]
+    if len(found) != 1:
+        return [f"ASSERT-DRIFT {artifact} job=" + ("ambiguous" if found else "absent")]
+    live = found[0]
+    lines = []
+    for key in JOB_FIELDS:
+        if key not in job:
+            continue
+        actual = live.get(key)
+        if key.startswith("schedule_"):
+            nested = _get(live, key.replace("schedule_", "schedule."))
+            if actual is None or (nested is not None and nested != job[key]):
+                actual = nested
+        expected = _job_value(key, job[key], repo_root)
+        actual = _job_value(key, actual, repo_root)
+        if actual != expected:
+            # Never include paths, delivery addresses, skill lists or untrusted prompt text.
+            if key not in ("schedule_kind", "schedule_minutes", "schedule_expr", "schedule_display",
+                           "model", "provider", "enabled", "prompt"):
+                lines.append(f"ASSERT-DRIFT {artifact} {key} mismatch")
+            else:
+                lines.append(_difference(artifact, key, expected, actual))
+    return sorted(lines)
+
+
+def redirected(path):
+    """Reject symlinks, reparse points (including junctions), and hard-linked files."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return (stat.S_ISLNK(info.st_mode) or
+            bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT) or
+            (not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1))
+
+
+def _load_store(home, key):
+    if redirected(home):
+        raise ValueError("redirected profile")
+    path = home
+    for part in LIVE_STORES[key].split("/"):
+        path = os.path.join(path, part)
+        if redirected(path):
+            raise ValueError("redirected live store")
+    if not os.path.isfile(path):
+        raise ValueError("missing live store")
+    if key == "live_config":
+        cfg = factory_config.parse_config(path)
+        if not cfg:
+            raise ValueError("empty live config")
+        return cfg
+    with open(path, encoding="utf-8") as fh:
+        document = json.load(fh)
+    if not isinstance(document, dict) or not isinstance(document.get("jobs"), list):
+        raise ValueError("malformed job store")
+    return document
+
+
+def audit(paths, definitions):
+    """Read only the two fixed stores, once each. Missing definitions need no live read."""
+    home = paths["hermes_home"]
+    stores, lines = {}, []
+    for artifact, key in paths["assert_surface"]:
+        blob = definitions.get(artifact)
+        if blob is None:
+            lines.append(f"ASSERT-MISSING {artifact}")
+            continue
+        try:
+            declared = factory_config.parse_config_text(blob.decode("utf-8"))
+            if not declared or (key == "live_jobs" and not _get(declared, "job.name")):
+                raise ValueError("invalid definition")
+        except (ValueError, TypeError):
+            lines.append(f"ASSERT-MISSING {artifact}")
+            continue
+        target = paths.get(key, "")
+        try:
+            if key not in LIVE_STORES or os.path.normcase(os.path.abspath(target)) != os.path.normcase(
+                    os.path.abspath(os.path.join(home, LIVE_STORES[key]))):
+                raise ValueError("not an allowed live store")
+            if key not in stores:
+                stores[key] = None
+                stores[key] = _load_store(home, key)
+            if stores[key] is None:
+                raise ValueError("unreadable store")
+            if key == "live_config":
+                lines.extend(assert_config_fragment(declared, stores[key], artifact))
+            else:
+                lines.extend(assert_cron_job(declared, stores[key], paths["repo_root"], artifact))
+        except (ValueError, OSError, TypeError, RecursionError):
+            lines.append(f"ASSERT-TARGET-MISSING {artifact} target={target}")
+    return sorted(lines)

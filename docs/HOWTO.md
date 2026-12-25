@@ -67,6 +67,9 @@ software-factory/
   scripts/factory-log.py            appends one JSON line per job event
   scripts/daily-review.py           chokepoint report from the log
   scripts/sync-runtime.py           repo -> Hermes runtime (--check reports drift)
+  scripts/runtime_surface.py        read-only live comparisons
+  runtime/*.yaml                    two job definitions and the factory config fragment
+  skills/strata-first/              local routing skill and helper
   skills/software-factory/SKILL.md  the pipeline both cron jobs load
   logs/progress.jsonl               append-only job log, committed daily
   docs/HOWTO.md, SETUP-MANUAL.md    this file and the human setup list
@@ -75,11 +78,17 @@ software-factory/
 
 Scope is derived each tick (`gh repo list aethen22` + `gh api orgs/aethen22org/repos`), so a new repo is watched automatically — no hand-maintained allowlist. Nothing outside those owners is touched, and every clone/new repo lands in `C:\github` only.
 
-Every stage run must log itself (`python scripts/factory-log.py --item … --stage … --status … --duration … --worker …`). The daily job (`software-factory-daily-review`, 9am) runs `daily-review.py` on that log, files up to three improvement issues in this repo with the evidence quoted, commits the log, and pushes. Those issues travel through the same pipeline, so an upgrade needs your approval tags; after a merge the tick runs `sync-runtime.py` so the runtime picks it up.
+Every stage run must log itself (`python scripts/factory-log.py --item … --stage … --status … --duration … --worker …`). When enabled, the 9am daily job uses that log to file up to three improvement issues in this repo with the evidence quoted.
 
 Config discovery accepts only a factory config — one that declares `owners` or `gate_owner` — so a runtime copy can never read Hermes' own `config.yaml`. `sync-runtime.py` **generates** `$HERMES_HOME/scripts/factory-config.yaml` from the merged `config.yaml`; never hand-edit that marker, edit the repo's `config.yaml` instead. To point the factory at another host use the override env vars (`FACTORY_REPO`, `FACTORY_CONFIG`, `FACTORY_LEDGER`, `FACTORY_PROGRESS`, `HERMES_HOME`), which still beat the `paths:` block; `sync-runtime.py --check` reports `MARKER-DRIFT` / `MARKER-MISSING` for the marker without refusing. The marker is generated, never committed, so the repo tracks `config.yaml` and nothing else under that name. Guidance is the same rule: anything the runtime `SKILL.md` carries that `main` does not is reverted by the next sync, so orchestrator rules belong in the tracked blob (#27 attempt 2).
 
-**What the sync installs is declared in `config.yaml sync_surface:`** (repo prefix -> destination key from `paths:`). A dir you do not declare is never installed; adding a routine dir is a config edit, not a code change (#27 §1). `--check` reports runtime content by ownership: repo-owned drift (`MISSING-IN-DEFAULT`, `STRAY-RUNTIME`) refuses, while `USER-CONFIG` — files the repo never installed, such as another skill's directory or a backup you kept — is reported only and never written, so your own files cannot stall upgrades (#27 §2). When drift touches user-owned config, the orchestrator runs `sync-runtime.py --ping <repo#issue>`: it posts one bot-marked comment naming each file and asks you to decide (`keep-runtime` or `adopt-repo`) instead of deciding for you, and appends a `kind=drift` line to the job log (#27 §3); with nothing user-owned it posts nothing (`comment=none`), and `--dry-run` previews the report without writing the comment or the log rows. Answering is yours — delete/keep the file, or commit it in the repo so the sync owns it. `daily-review.py` includes that audit and reports `drift pending_owner_decisions` (#27 §4). Secrets stay in `.env`, never in git: `.gitignore` excludes `.env`/`.env.*` and keeps `.env.example` as the committed template (#27 §5).
+**#35 routines and runtimes exception.** A software-factory issue or an owner-approved daily-review proposal can change factory files in Hermes through the same approval gates. Only the post-merge orchestrator runs `python scripts/sync-runtime.py` from the updated default branch, confirms `kind=sync` and runs `--check`. The remote default commit supplies both `sync_surface` mappings and file contents. Neither workers nor the daily audit install anything.
+
+`runtime_scripts`, `skill_dir` and `strata_skill_dir` install the scripts and separate factory and Strata skills. `factory_runtime` installs the definitions in `$HERMES_HOME/runtime/software-factory/`, and `factory_env_example` installs just `.env.example` there. The profile root, `.env`, `config.yaml`, `cron/` and all other `runtime/` paths stay protected. `assert_surface` compares the same merged YAML against `live_config` and `live_jobs`; it never applies settings or registers jobs.
+
+`DRIFT` lists bytes sync can repair. `MISSING-IN-DEFAULT`, `STRAY-RUNTIME` and `DESTINATION-PROTECTED` block writes. `SURFACE-EMPTY` means a prefix matched nothing. For `USER-CONFIG`, choose `keep-runtime` or `adopt-repo`; sync never overwrites it. For `ASSERT-DRIFT`, `ASSERT-MISSING` or `ASSERT-TARGET-MISSING`, choose `adopt-live` (review a sanitized repo change) or `change-runtime` (owner changes the setting or job). Neither type of decision blocks an install.
+
+Only the orchestrator runs `--ping <repo#issue>`: one bot-marked comment and a drift row per path, nothing for zero decisions. Workers never run live assertions or `--ping`, even with `--dry-run` (preview only). The daily audit prints `declared_surface install=5 assert=3` and `drift pending_owner_decisions`, counting each path once across live and recent logged findings, latest answer wins.
 
 ## 3. Tag taxonomy
 
@@ -167,21 +176,14 @@ Neither worker adds `factory:ready-to-merge` — the tick computes it from merge
 
 ## 7. Cron job
 
-```python
-cronjob_manage(action="create", name="software-factory-tick",
-  schedule="every 10m", monitor="factory-scan.py",
-  skills=["software-factory"], workdir="C:\\github\\software-factory",
-  prompt="Read state/pending.json. Advance at most one stage per item. Spawn detached runs for long stages. Log every stage with scripts/factory-log.py. Never merge without an approve-merge signal from Aethen22 and green gh pr checks.",
-  catch_up=True, deliver="inbox")
+Use the tracked job definitions as comparison data, not commands. The audit matches by name, never by machine-local ID, and expands `{repo_root}` only for comparison.
 
-cronjob_manage(action="create", name="software-factory-daily-review",
-  schedule="every day at 9am", script="daily-review.py",
-  skills=["software-factory"], workdir="C:\\github\\software-factory",
-  prompt="Read the chokepoint report and logs/progress.jsonl. File at most three improvement issues in aethen22org/software-factory with evidence. Commit logs/progress.jsonl and push.",
-  catch_up=True, deliver="inbox")
-```
+| Definition | Job | Schedule | Script | Declared state |
+|---|---|---|---|---|
+| `runtime/cron-tick.yaml` | `software-factory-tick` | every 1m | monitor `factory-scan.py` | enabled |
+| `runtime/cron-daily-review.yaml` | `software-factory-daily-review` | `0 9 * * *` | `daily-review.py` | paused |
 
-Both jobs exist: tick `bdea959e7355` (last run ok), daily review `6eb72e451792` (next 09:00 tomorrow). `catch_up=True` runs the tick once on return after the machine was off, so a backlog created while offline gets picked up by the next scan.
+Only the owner registers or resumes jobs via `cronjob_manage`. Review prompts before changing a job: these snapshots do not override the skill's current spawn, budget, log-path or default-branch rules.
 
 ## 8. Dry-run before trusting it
 

@@ -8,7 +8,9 @@ report lines, not a stub.
 
 Run from the repo root: python -m unittest discover -s tests
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -16,11 +18,13 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
 
 try:
-    from test_sync_runtime import ROOT, dec, git, make_repo, sync_env
+    from test_sync_runtime import ROOT, _load, dec, git, make_repo, merge_fixture, sync_env
 except ImportError:                                  # imported as tests.test_daily_review
-    from tests.test_sync_runtime import ROOT, dec, git, make_repo, sync_env
+    from tests.test_sync_runtime import ROOT, _load, dec, git, make_repo, merge_fixture, sync_env
 
 REVIEW_SCRIPT = os.path.join(ROOT, "scripts", "daily-review.py")
 REPO = "aethen22org/software-factory"
@@ -156,6 +160,95 @@ class DriftAuditFailureTest(unittest.TestCase):
                            env=env, capture_output=True)
         self.assertEqual(p.returncode, 0, dec(p.stderr))
         self.assertIn("drift audit failed: sync-runtime.py not installed", dec(p.stdout))
+
+
+class LiveDecisionTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="fsf-daily35-")
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(make_repo(tmp.name))
+        self.env = sync_env(str(self.repo), tmp.name)
+        self.review = _load("daily35", REVIEW_SCRIPT)
+        self.review.watched_repos = lambda cfg: ([], [])
+        self.home = Path(self.env["HERMES_HOME"])
+        self.home.mkdir()
+        self.progress = self.env["FACTORY_PROGRESS"]
+        self.cfg = self.repo / "config.yaml"
+        self.cfg.write_bytes(Path(ROOT, "config.yaml").read_bytes())
+        (self.repo / "runtime").mkdir()
+        (self.repo / "runtime/hermes-config.fragment.yaml").write_text(
+            "agent:\n  reasoning_effort: max\nskills:\n  auto_load: [strata-first]\n")
+        (self.repo / "runtime/cron-tick.yaml").write_text("job:\n  name: tick\n")
+        merge_fixture(self.repo)
+
+    def run_report(self):
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, "argv", [REVIEW_SCRIPT]), \
+                contextlib.redirect_stdout(buf):
+            self.review.main()
+        return buf.getvalue(), report(None, self.env)["drift"]
+
+    def test_live_findings_without_log_and_clean_recheck(self):
+        (self.home / "config.yaml").write_text("agent:\n  reasoning_effort: low\n")
+        (self.home / "my-file").write_bytes(b"not under a destination")
+        out, drift = self.run_report()
+        self.assertIn("ASSERT-DRIFT runtime/hermes-config.fragment.yaml", out)
+        self.assertIn("ASSERT-TARGET-MISSING runtime/cron-tick.yaml", out)
+        self.assertIn("ASSERT-MISSING runtime/cron-daily-review.yaml", out)
+        self.assertIn("drift pending_owner_decisions=3 files=3", out)
+        self.assertEqual(drift, {"pending_user_decisions": 3, "files": [
+            "runtime/cron-daily-review.yaml", "runtime/cron-tick.yaml", "runtime/hermes-config.fragment.yaml"]})
+        (self.home / "cron").mkdir()
+        (self.home / "cron/jobs.json").write_text('{"jobs":[{"name":"tick"},{"name":"daily"}]}')
+        (self.home / "config.yaml").write_bytes((self.repo / "runtime/hermes-config.fragment.yaml").read_bytes())
+        (self.repo / "runtime/cron-daily-review.yaml").write_text("job:\n  name: daily\n")
+        merge_fixture(self.repo)
+        out, drift = self.run_report()
+        self.assertIn("drift pending_owner_decisions=0 files=0", out)
+        self.assertEqual(drift, {"pending_user_decisions": 0, "files": []})
+
+    def test_counts_declarations_and_separates_install_diagnostics(self):
+        out, _ = self.run_report()
+        self.assertIn("SURFACE-EMPTY skills/strata-first", out)
+        self.assertIn("SURFACE-EMPTY .env.example", out)
+        for name in (".env.example", "skills/strata-first/SKILL.md", "skills/strata-first/scripts/strata.py",
+                     "scripts/daily-review.py", "scripts/runtime_surface.py", "scripts/sync-runtime.py",
+                     "scripts/factory_config.py", "runtime/cron-daily-review.yaml"):
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_bytes(Path(ROOT, name).read_bytes())
+        merge_fixture(self.repo)
+        out, drift = self.run_report()
+        self.assertEqual(out, self.run_report()[0])
+        self.assertIn("declared_surface install=5 assert=3", out)
+        self.assertNotIn("SURFACE-EMPTY", out)
+        byte_line = next(line for line in out.splitlines() if "DRIFT .env.example" in line)
+        for name in git(str(self.repo), "ls-files").splitlines():
+            if name != "config.yaml":
+                self.assertIn(name, byte_line)
+        self.assertEqual(drift["pending_user_decisions"], 3)
+        self.cfg.write_text(self.cfg.read_text(encoding="utf-8").replace(
+            "{hermes_home}/skills/strata-first", "{hermes_home}/cron"), encoding="utf-8")
+        self.assertIn("DESTINATION-PROTECTED skills/strata-first", self.run_report()[0])
+
+    def test_count_once_honor_answers_expiry_and_failed_check(self):
+        (self.home / "config.yaml").write_text("agent:\n  reasoning_effort: low\n")
+        (self.home / "scripts").mkdir()
+        (self.home / "scripts/owner notes.txt").write_bytes(b"mine")
+        for file in ("runtime/hermes-config.fragment.yaml", "runtime/cron-tick.yaml",
+                     "scripts/owner notes.txt", "scripts/log-only"):
+            for decision in ("pending", "pending", "keep-runtime"):
+                append(self.progress, {"kind": "drift", "ts": _utc(), "file": file, "decision": decision})
+        append(self.progress, {"kind": "drift", "ts": "2020-01-01T00:00:00+00:00", "file": "old"})
+        append(self.progress, {"kind": "drift", "ts": _utc(), "file": "scripts/log-only"})
+        out, drift = self.run_report()
+        self.assertIn("drift pending_owner_decisions=2 files=5", out)
+        self.assertNotIn("old", drift["files"])
+        with mock.patch.object(self.review.subprocess, "run", side_effect=OSError("failed child")):
+            out, drift = self.run_report()
+        self.assertIn("drift audit failed", out)
+        self.assertIn("label_bootstrap repos=", out)
+        self.assertEqual(drift["pending_user_decisions"], 1)
+        self.assertIn("failed child", drift["failed"])
 
 
 class SurfaceConfigTest(unittest.TestCase):
