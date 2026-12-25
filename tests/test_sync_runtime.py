@@ -363,7 +363,7 @@ class WorkerWorktreeTest(unittest.TestCase):
         ok, msg = self._spawn(led)
         self.assertTrue(ok, msg)
         self.assertEqual(msg, "spawned coding attempt 1 pid 4242")
-        wt = os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1")
+        wt = scan.posix_path(os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1"))
         self.assertEqual(self.popen_calls[0][1]["cwd"], wt)
         self.assertEqual(led[KEY]["worktree"], wt)
         self.assertTrue(os.path.isdir(os.path.join(wt, "scripts")))      # real checkout
