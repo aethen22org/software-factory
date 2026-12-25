@@ -164,6 +164,40 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         self.assertIn("MISSING-IN-DEFAULT scripts/unmerged.py", dec(p2.stderr))
         self.assertFalse(os.path.exists(os.path.join(env2["HERMES_HOME"], "scripts")))
 
+    def test_skill_guidance_installs_from_default_and_branch_only_guidance_refuses(self):
+        """#27 adversary F1: the runtime skill copy comes from the merged blob, so guidance
+        tracked on a stage branch but never merged is reported and refuses - it can never be
+        installed, which is the guarantee a default-branch pin is meant to provide."""
+        merged_rel = "skills/software-factory/references/merged-rule.md"
+        with open(os.path.join(self.repo, *merged_rel.split("/")), "wb") as fh:
+            fh.write(b"merged guidance blob\n")
+        git(self.repo, "add", merged_rel)
+        git(self.repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-q", "-m", "merged guidance")
+        git(self.repo, "push", "-q", "origin", "main:main")
+
+        branch_rel = "skills/software-factory/references/branch-only.md"
+        with open(os.path.join(self.repo, *branch_rel.split("/")), "wb") as fh:
+            fh.write(b"tracked on a branch, never merged\n")
+        git(self.repo, "add", branch_rel)
+
+        p, _env = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        self.assertIn(f"MISSING-IN-DEFAULT {branch_rel}", dec(p.stdout))
+
+        p2, env2 = run_sync(self.repo, self.tmp)
+        self.assertEqual(p2.returncode, 1, dec(p2.stderr))
+        self.assertIn(f"MISSING-IN-DEFAULT {branch_rel}", dec(p2.stderr))
+        self.assertFalse(os.path.exists(os.path.join(env2["HERMES_HOME"], "skills")))
+
+        git(self.repo, "rm", "-q", "--cached", branch_rel)
+        os.remove(os.path.join(self.repo, *branch_rel.split("/")))
+        p3, _env3 = run_sync(self.repo, self.tmp)
+        self.assertEqual(p3.returncode, 0, dec(p3.stderr))
+        # what lands in the runtime is the default-branch blob, byte for byte
+        self.assertEqual(open(os.path.join(self.skill, "references", "merged-rule.md"),
+                              "rb").read(), b"merged guidance blob\n")
+
     def test_untracked_checkout_artifact_does_not_block_sync(self):
         """F1: __pycache__ and scratch files in the checkout are local artifacts. The sync
         reads blobs, so they can never be installed and must not fail the sync forever."""
@@ -791,7 +825,13 @@ class SecretHygieneTest(unittest.TestCase):
 class RuntimeContentIsRepoContentTest(unittest.TestCase):
     """#27 attempt 2: content the runtime actually runs must be tracked in the repo. Guidance
     that lives only under $HERMES_HOME is reverted by the next sync, so the repo blob - not the
-    working tree - is the contract, and the generated marker must never become a repo blob."""
+    working tree - is the contract, and the generated marker must never become a repo blob.
+
+    These pins read HEAD, the branch's own tracked blob (the merge candidate under review).
+    A `origin/main:` pin would be red on this branch - main has no spawn-ordering rule yet -
+    while the guarantee it aims at is enforced by the install path itself: sync reads default
+    blobs and refuses on MISSING-IN-DEFAULT, pinned by
+    SyncFromDefaultBranchTest.test_skill_guidance_installs_from_default_and_branch_only_guidance_refuses."""
 
     def test_repo_skill_md_carries_the_spawn_ordering_rule(self):
         blob = git(ROOT, "show", "HEAD:skills/software-factory/SKILL.md")
@@ -801,6 +841,17 @@ class RuntimeContentIsRepoContentTest(unittest.TestCase):
         self.assertIn("runs/<key>-<stage>-<n>.out", blob)
         # An interim note is a runtime patch: tracked guidance is permanent, so the tag must go.
         self.assertNotIn("not in main yet", blob)
+
+    def test_repo_blobs_keep_the_drift_ping_orchestrator_only(self):
+        """#27 adversary F2: a stage worker must not run --ping. The rule has to be in the blob
+        workers actually load (SKILL.md), not only in the on-demand reference."""
+        blob = git(ROOT, "show", "HEAD:skills/software-factory/SKILL.md")
+        self.assertIn("orchestrator-only", blob)
+        self.assertIn("a stage worker never runs it, not even with `--dry-run`", blob)
+        ref = git(ROOT, "show", "HEAD:skills/software-factory/references/control-plane.md")
+        self.assertIn("Workers never run `--ping`", ref)
+        spec = git(ROOT, "show", "HEAD:docs/specs/issue-27.md")
+        self.assertIn("orchestrator-invoked", spec)
 
     def test_repo_skill_md_documents_generated_marker_and_tracked_guidance(self):
         blob = git(ROOT, "show", "HEAD:skills/software-factory/SKILL.md")

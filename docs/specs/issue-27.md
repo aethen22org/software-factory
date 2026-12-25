@@ -53,7 +53,8 @@ When drift touches user-owned content the factory reports and asks; it never dec
 
 - `sync-runtime.py --check` prints sorted `USER-CONFIG <path>` lines (byte-stable, no
   timestamps — digest rule).
-- A `ping` mode (`--ping <issue>`, orchestrator-invoked; workers cannot add labels) posts one
+- A `ping` mode (`--ping <issue>`, orchestrator-invoked; a stage worker never runs it, not
+  even with `--dry-run`) posts one
   bot-marked comment (`<!-- factory-bot -->` last line) on the control-plane issue naming
   each file, repo state, runtime state, and the decision needed: keep runtime / adopt repo.
   It writes nothing to user-owned paths.
