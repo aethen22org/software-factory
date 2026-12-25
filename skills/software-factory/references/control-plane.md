@@ -46,7 +46,11 @@ needed — `keep-runtime` or `adopt-repo` — and appends one `kind=drift` line 
 `logs/progress.jsonl`. With zero user-owned files `--ping` posts nothing and prints
 `comment=none`. `--dry-run` prints the report without posting and appends no drift rows.
 Workers never run `--ping`
-and never write a user-owned path. `daily-review.py` runs `--check` in its own process, echoes
+and never write a user-owned path.
+
+**Tracked vs generated (#27 attempt 2).** Repo-owned runtime content is exactly the blobs under the declared prefixes: `scripts/*.py` and `skills/software-factory/**`. Guidance the runtime carries — orchestrator rules in `SKILL.md` — belongs in those tracked blobs, otherwise the next merge reverts it and the runtime keeps behaviour GitHub cannot reproduce. `$HERMES_HOME/scripts/factory-config.yaml` is *generated* by sync from the merged `config.yaml` and is never committed (`git ls-files` shows no marker). A `USER-CONFIG` file becomes repo-owned only when the owner adopts it into a declared prefix; until then sync ignores it forever.
+
+`daily-review.py` runs `--check` in its own process, echoes
 `DRIFT` / `USER-CONFIG` / `MARKER-*` lines, and carries `drift.pending_user_decisions` in
 `daily-report.json`; a failed audit is reported, not fatal (#27 §4).
 

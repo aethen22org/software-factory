@@ -788,5 +788,67 @@ class SecretHygieneTest(unittest.TestCase):
         self.assertIn(".env.example", tracked.splitlines())
 
 
+class RuntimeContentIsRepoContentTest(unittest.TestCase):
+    """#27 attempt 2: content the runtime actually runs must be tracked in the repo. Guidance
+    that lives only under $HERMES_HOME is reverted by the next sync, so the repo blob - not the
+    working tree - is the contract, and the generated marker must never become a repo blob."""
+
+    def test_repo_skill_md_carries_the_spawn_ordering_rule(self):
+        blob = git(ROOT, "show", "HEAD:skills/software-factory/SKILL.md")
+        self.assertIn("Spawn ordering", blob)
+        self.assertIn("before any other scan invocation in the same tick", blob)
+        self.assertIn("Never run the monitor before the ledger reflects your own spawns", blob)
+        self.assertIn("runs/<key>-<stage>-<n>.out", blob)
+        # An interim note is a runtime patch: tracked guidance is permanent, so the tag must go.
+        self.assertNotIn("not in main yet", blob)
+
+    def test_repo_skill_md_documents_generated_marker_and_tracked_guidance(self):
+        blob = git(ROOT, "show", "HEAD:skills/software-factory/SKILL.md")
+        self.assertIn("factory-config.yaml", blob)
+        self.assertIn("generated", blob)
+
+    def test_marker_is_generated_and_never_tracked(self):
+        tracked = git(ROOT, "ls-files", "--", "scripts").splitlines()
+        self.assertIn("scripts/sync-runtime.py", tracked)
+        self.assertNotIn("scripts/factory-config.yaml", tracked)
+
+    def test_check_reports_marker_missing_then_sync_generates_it(self):
+        tmp = tempfile.mkdtemp(prefix="fsf-marker27-")
+        repo = make_repo(tmp)
+        rt = os.path.join(tmp, "hermes", "scripts")
+        marker = os.path.join(rt, sync_mod.factory_config.MARKER_NAME)
+        p, _env = run_sync(repo, tmp, ["--check"])
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        out = dec(p.stdout)
+        self.assertIn(f"MARKER-MISSING {sync_mod.factory_config.MARKER_NAME}", out)
+        self.assertNotIn("MARKER-DRIFT", out)
+        self.assertNotIn(f"USER-CONFIG scripts/{sync_mod.factory_config.MARKER_NAME}", out)
+        self.assertFalse(os.path.isfile(marker))                 # check writes nothing
+        p2, _env2 = run_sync(repo, tmp)
+        self.assertEqual(p2.returncode, 0, dec(p.stderr))
+        ok, blob = sync_mod._git(repo, ["show", "origin/main:config.yaml"])
+        self.assertTrue(ok, blob)
+        self.assertEqual(open(marker, "rb").read(), blob)        # marker == merged config bytes
+        p3, _env3 = run_sync(repo, tmp, ["--check"])
+        self.assertNotIn("MARKER-", dec(p3.stdout))              # generated -> no report line
+
+    def test_marker_drift_is_diagnosed_and_never_refuses(self):
+        tmp = tempfile.mkdtemp(prefix="fsf-markerdrift27-")
+        repo = make_repo(tmp)
+        rt = os.path.join(tmp, "hermes", "scripts")
+        marker = os.path.join(rt, sync_mod.factory_config.MARKER_NAME)
+        os.makedirs(rt, exist_ok=True)
+        with open(marker, "wb") as fh:
+            fh.write(b"gate_owner: someone-else\n")
+        p, _env = run_sync(repo, tmp, ["--check"])
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        self.assertIn("MARKER-DRIFT", dec(p.stdout))
+        p2, _env2 = run_sync(repo, tmp)                          # marker drift never blocks a sync
+        self.assertEqual(p2.returncode, 0, dec(p.stderr))
+        ok, blob = sync_mod._git(repo, ["show", "origin/main:config.yaml"])
+        self.assertTrue(ok, blob)
+        self.assertEqual(open(marker, "rb").read(), blob)
+
+
 if __name__ == "__main__":
     unittest.main()

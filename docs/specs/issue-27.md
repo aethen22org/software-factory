@@ -109,6 +109,26 @@ When drift touches user-owned content the factory reports and asks; it never dec
 6. Marker behavior unchanged (copied/unchanged/drift/missing/failed); marker never noise.
 7. `python -m unittest discover -s tests` with `PYTHONUTF8=1` and without it, real counts.
 
+## Attempt 2 scope (owner rerun, comment 8049566339)
+
+Owner scope: *"Hermes files are not in repository yet"* — runtime-side content Hermes runs
+today had no tracked repo counterpart. Measured with `sync-runtime.py --check`:
+
+1. **Tracked now:** the orchestrator spawn-ordering rule the runtime `SKILL.md` carried (and
+   main did not, `state/runtime-interim.md` item 2) is in the repo `SKILL.md`, so sync no
+   longer reverts it. Repo-owned runtime content is exactly the blobs under the declared
+   prefixes — `scripts/*.py`, `skills/software-factory/**`; nothing else is missing.
+2. **Marker stays generated:** `$HERMES_HOME/scripts/factory-config.yaml` is produced by
+   `_sync_marker()` from the merged `config.yaml` (PR #19). `--check` reported no
+   `MARKER-*` line, i.e. `unchanged`, so generation already covers it and the marker file is
+   **not** committed. Regression tests pin the generated-not-tracked rule and
+   `MARKER-MISSING` / `MARKER-DRIFT` reporting.
+3. **USER-CONFIG stays the owner's:** `scripts/whatsapp-bridge/**` and
+   `scripts/factory-scan.py.orig` are user-owned, never copied, never committed. Drift was
+   pinged to #27 (`--ping 27` after a `--dry-run` preview) so the owner decides
+   keep-runtime / adopt-repo per file.
+4. `scripts/factory-scan.py` untouched — zero diff against `origin/main`.
+
 ## Non-regression constraints
 
 Default-branch blob source, `remote_backed()`, `_tracked_paths()`, junk pruning, forge
