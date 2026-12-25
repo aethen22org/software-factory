@@ -7,7 +7,7 @@ Every stage run must log itself, otherwise the daily review has nothing to analy
 
 Schema (one JSON object per line):
   ts            ISO8601 UTC
-  kind          "tick" | "stage" | "proposal" | "sync" | "merge"
+  kind          "tick" | "stage" | "proposal" | "sync" | "merge" | "drift"
   item          repo#issue or project:org/n/card/id
   stage         triage | spec | coding | review | adversary | merge
   status        ok | fail | escalated | blocked | skipped

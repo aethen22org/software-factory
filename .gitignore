@@ -4,3 +4,9 @@ runs/
 *.tmp
 __pycache__/
 *.pyc
+
+# Secrets stay out of git forever (#27 §5): .env and any .env.* variant are ignored, the
+# committed template .env.example is the only thing that stays tracked.
+.env
+.env.*
+!.env.example

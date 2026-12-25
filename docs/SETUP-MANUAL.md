@@ -11,8 +11,8 @@ Two parts: what is already set (verified against GitHub, below), and what only y
 | Watch scope | 6 repos: `Aethen22/discord-activity-rpgvtt`, `Aethen22/fvtt-docker-runner`, `Aethen22/foundryvtt-automated-polymorpher`, `Aethen22/ambientdoors`, `aethen22org/Infra` (private), `aethen22org/sre-challenge` — push permission true on both org repos | `gh repo list`, `gh api orgs/aethen22org/repos` |
 | Labels | 28 factory/type/complexity labels in **all 6 repos** (28/28 each) | `gh api --paginate repos/{repo}/labels` |
 | Control plane repo | **`aethen22org/software-factory`** (private) created and pushed: `config.yaml`, `scripts/` (scan, log, daily-review, sync), `skills/software-factory/SKILL.md` + `references/control-plane.md`, `docs/`, `logs/progress.jsonl`, `README.md` | `gh api repos/aethen22org/software-factory/contents` |
-| Runtime sync | repo files installed into `$HERMES_HOME/scripts` and `$HERMES_HOME/skills/software-factory`; `sync-runtime.py --check` reports **DRIFT none** | executed |
-| Job log | `logs/progress.jsonl` schema in place: tick, stage, proposal, sync, merge events; tick and stage lines written in test | `daily-review.py --hours 24` produced a report |
+| Runtime sync | repo files installed into `$HERMES_HOME/scripts` and `$HERMES_HOME/skills/software-factory` — exactly the prefixes declared in `config.yaml sync_surface:` (#27 §1); `sync-runtime.py --check` reports **DRIFT none**, and your own runtime files show up as `USER-CONFIG`, never copied over (#27 §2) | executed |
+| Job log | `logs/progress.jsonl` schema in place: tick, stage, proposal, sync, merge, drift events; tick and stage lines written in test | `daily-review.py --hours 24` produced a report |
 | Daily review job | `software-factory-daily-review` (id `6eb72e451792`), every day at 9am, runs `daily-review.py`, files ≤3 proposal issues in the repo, commits the log | `cronjob_manage` created |
 | Tick script | `...\hermes\scripts\factory-scan.py`; stdlib-only (no yaml dependency), reports `REPOS 7` with no scan errors; output byte-identical across two runs, so the monitor gate suppresses empty ticks | executed twice |
 | Projects board | `aethen22org` board **#1 "Software Factory"** configured: custom fields **Complexity** (low/medium/high), **Work type** (enhancement/bugfix), **Target repo** (text); Status options `Backlog → Triage → Approved → Building → Review → Done` already matched the pipeline | GraphQL create + read-back |
@@ -22,7 +22,7 @@ Two parts: what is already set (verified against GitHub, below), and what only y
 
 ## Manual — only you can do these
 
-1. **Rename one line in `.env`.** The board is configured (below), but your fine-grained PAT is stored as `GH_TOKEN`, and gh treats that as its active credential for **every** call — that token cannot reach private repos (`aethen22org/Infra` returns 403 with it), so after a Hermes restart the tick would lose private repos. Rename the line to `GH_PROJECTS_TOKEN=github_pat_...` in `C:\Users\aethe\AppData\Local\hermes\.env`: the tick uses gh's OAuth keyring for issues/labels/PRs and that PAT only for Projects GraphQL. Then restart Hermes.
+1. **Rename one line in `.env`.** The board is configured (below), but your fine-grained PAT is stored as `GH_TOKEN`, and gh treats that as its active credential for **every** call — that token cannot reach private repos (`aethen22org/Infra` returns 403 with it), so after a Hermes restart the tick would lose private repos. Rename the line to `GH_PROJECTS_TOKEN=github_pat_...` in `C:\Users\aethe\AppData\Local\hermes\.env`: the tick uses gh's OAuth keyring for issues/labels/PRs and that PAT only for Projects GraphQL. Then restart Hermes. `.env` is never committed — the repo ships `.env.example` (#27 §5) naming every variable the runtime reads with placeholder values, so a new machine is configured by copying that template.
 
 2. **Delete the probe repository.** Scope testing created `aethen22org/factory-probe-repo` (private). A fine-grained PAT cannot delete or archive repos, so remove it in the UI: repo Settings → Danger zone → Delete this repository. Or keep it as the factory's dry-run target — it currently sits in the watch scope either way.
 
@@ -56,3 +56,4 @@ Anyone else's issue: post exactly `I accept this, software factory start working
 - Stuck item: remove the `factory:working-*` label, or wait 40 min — the scan marks it `factory:blocked` and pings you.
 - Rebuild state: delete `ledger.json`; labels are authoritative and the next scan reconstructs everything.
 - A stuck stage never merges on its own — approval is yours.
+- Runtime drift ping: the tick posts a bot-marked comment listing `USER-CONFIG` files (yours, never written by the sync) and asks per file for `keep-runtime` or `adopt-repo`. Answering is a decision, not a fix: keep or delete the file, or commit it in the repo so sync owns it. Anything unanswered shows up in the 9am report as `drift pending_owner_decisions`.
