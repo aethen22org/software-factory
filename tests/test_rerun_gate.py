@@ -230,19 +230,19 @@ class RerunGateTest(unittest.TestCase):
         self.assertEqual([w["action"] for w in work], ["approve-merge->merge"])
         self.assertNotIn("rerun-coding", lines)
         self.assertIsNone(led[KEY].get("rerun_attempt"))    # the rerun was not spent or forced
+        # B1 (#31): a conflict must never write to the issue thread. A `<!-- factory-bot -->`
+        # comment postdates the approve-merge `labeled` event, so the #7 guard would reject the
+        # approval on the next tick and freeze the item in await-merge forever.
         comments = [c for c in self.gh_calls if "issue" in c and "comment" in c]
-        self.assertEqual(len(comments), 1)
-        self.assertIn("--body-file", comments[0])
-        body = open(comments[0][-1], encoding="utf-8").read()
-        self.assertTrue(body.endswith("<!-- factory-bot -->"))   # never reads as a command
-        self.assertIn("rerun", body.lower())
-        self.assertIn("Aethen22", body)
+        self.assertEqual(comments, [], f"conflict posted a GitHub comment: {comments}")
+        self.assertNotIn("factory:approve-merge",
+                         " ".join(" ".join(c) for c in self.gh_calls))
         conflict = [l for l in self.logs if l.get("kind") == "rerun-conflict"]
         self.assertEqual(len(conflict), 1)
         self.assertEqual(conflict[0]["status"], "conflict")
-        self.assertTrue(led[KEY]["rerun_conflict_reported"])
+        self.assertIsNone(led[KEY].get("rerun_conflict_reported"))
 
-    def test_conflict_comment_posts_once_and_digest_is_stable(self):
+    def test_conflict_reports_in_digest_only_and_digest_is_stable(self):
         self.rerun_sig()
         self.stub_gh([issue_item(1, BUILD + ["factory:approve-merge"])], events=MERGE_EVENT)
         scan.issue_events_actor_label = lambda *a, **k: {"actor": "Aethen22",
@@ -251,8 +251,10 @@ class RerunGateTest(unittest.TestCase):
         a, _wa = scan.scan_issues(CFG_R, [REPO], led)
         b, _wb = scan.scan_issues(CFG_R, [REPO], led)
         self.assertEqual("\n".join(sorted(a)), "\n".join(sorted(b)))
-        comments = [c for c in self.gh_calls if "issue" in c and "comment" in c]
-        self.assertEqual(len(comments), 1)          # reported once, not every tick
+        self.assertIn(f"{KEY} await-merge rerun-conflict coding", a)
+        # zero GitHub writes in both ticks (#23 C6: the conflict stays visible without one)
+        self.assertEqual([c for c in self.gh_calls if "issue" in c and "comment" in c], [])
+        self.assertEqual(len([l for l in self.logs if l.get("kind") == "rerun-conflict"]), 2)
 
     # --- no gate loosening ---------------------------------------------------------------
     def test_rerun_path_writes_no_labels(self):

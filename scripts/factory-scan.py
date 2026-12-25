@@ -956,27 +956,18 @@ def scan_issues(cfg, repos, led):
                         # than a forced rerun. Silently rewriting this action made #27 unreachable
                         # for merge_stage() forever (#31 C3) - report the conflict instead and
                         # leave the merge transition intact.
+                        # Reporting is the digest line plus the job log, NEVER a GitHub comment
+                        # (#31 B1). A `<!-- factory-bot -->` comment on this issue necessarily
+                        # postdates the approve-merge `labeled` event, so the #7 forgery guard
+                        # would reject that approval on the next tick and freeze the item in
+                        # await-merge forever - the exact permanent-block defect #31 opened for.
+                        # The line carries no timestamps or ids, so it repeats byte-stably (#23 C6).
                         lines.append(f"{key} {phase} rerun-conflict {_rstage}")
-                        if not entry.get("rerun_conflict_reported"):
-                            actor = (approval_meta.get("merge") or {}).get("actor") or gate_owner
-                            body = (
-                                "Rerun request cannot run: this item already has an "
-                                "actor-verified merge approval.\n\n"
-                                f"- Merge gate: `{APPROVE_MERGE}` approved by {actor}; the tick "
-                                f"merges the PR once threads are zero and checks are green.\n"
-                                f"- Ignored rerun request: stage {_rstage}, comment {sig[1]}.\n\n"
-                                "A merge gate is more advanced state than a forced rerun, so it "
-                                "wins. Options: let the merge run, or post the abort phrase on "
-                                "this issue to stop it. A rerun after the merge is moot - closed "
-                                "items are never scanned again.\n"
-                            )
-                            cok, _cm = _post_comment(repo, num, body, suffix="rerun-conflict")
-                            if cok:
-                                entry["rerun_conflict_reported"] = True
-                                log_progress({"kind": "rerun-conflict", "item": key,
-                                              "stage": _rstage, "status": "conflict",
-                                              "worker": "none",
-                                              "note": f"rerun {sig[1]} vs merge approval {actor}"})
+                        actor = (approval_meta.get("merge") or {}).get("actor") or gate_owner
+                        log_progress({"kind": "rerun-conflict", "item": key,
+                                      "stage": _rstage, "status": "conflict",
+                                      "worker": "none",
+                                      "note": f"rerun {sig[1]} vs merge approval {actor}"})
                         led[key] = entry
                     elif rerun_consumed(cfg, repo, num, _rstage, labels, entry, sig[1]):
                         # The forced attempt already delivered: drop the stale scope so the phase
@@ -1487,7 +1478,11 @@ def rerun_delivered(cfg, repo, num, stage, labels, entry):
     The attempt cap (MAX_STAGE_ATTEMPTS) is the backstop when ordering stays unverifiable.
     """
     if stage in ("review", "adversary", "review-recheck"):
-        return True          # findings are PR review threads, same rationale as stage_delivered
+        # No issue-thread artifact to probe: findings live as PR review threads, so this returns
+        # True without delivery proof. The thread gate (open_threads() == 0 at ready-to-merge),
+        # not this function, protects that path; unreadable reads below still fail closed to
+        # None, leaving MAX_STAGE_ATTEMPTS the backstop (#31 I3).
+        return True
     if stage == "triage":
         return "factory:awaiting-approval" in labels   # labels already in hand: no gh read
     if stage == "spec":
