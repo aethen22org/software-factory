@@ -21,6 +21,15 @@ paths:
   runs:            "{repo_root}/runs"
   state:           "{repo_root}/state"
 
+# What sync-runtime.py installs (#27 §1): repo prefix -> destination key from paths:. Declare a
+# new routine dir here and it lands in the runtime without any code change; an undeclared repo
+# dir is never installed. Missing/empty falls back to scripts + skills/software-factory.
+# Runtime files under a destination that the repo does not own are reported USER-CONFIG by
+# --check and NEVER copied over; the owner decides (keep-runtime / adopt-repo).
+sync_surface:
+  scripts: runtime_scripts
+  skills/software-factory: skill_dir
+
 projects:
   board: 1                 # "Software Factory" (GraphQL id PVT_kwDOCtu-p84Bw3DL)
   status_field: Status     # Backlog / Triage / Approved / Building / Review / Done

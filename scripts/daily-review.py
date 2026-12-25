@@ -4,16 +4,22 @@
 Run by the daily cron job (no LLM here — the agent reads this output and proposes changes).
   daily-review.py --hours 24
 
-Emits a compact report: stage health, stalls, worker mix, repeated errors, and the
-proposals already filed so the agent does not duplicate them.
+Emits a compact report: stage health, stalls, worker mix, repeated errors, the proposals
+already filed so the agent does not duplicate them, and the routine/config drift audit (#27 §4)
+so drift between the repo and the runtime becomes a chokepoint the 9am job sees.
 
 Location precedence: FACTORY_PROGRESS env -> config.yaml paths.progress -> derived from this
 script's directory. daily-report.json stays derived from dirname(progress), per the approved
 spec, so it lands beside the job log with no second path key. No machine path in source.
+
+The drift audit runs sync-runtime.py --check in its own process and only echoes its report
+lines; a failed audit is reported, never fatal, because a broken sync must not take the whole
+daily review down with it.
 """
 import argparse
 import json
 import os
+import subprocess
 import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -23,6 +29,8 @@ import factory_config                                 # noqa: E402
 
 STALL_TICKS = 6          # same item+stage seen this many ticks without moving -> chokepoint
 SLOW_SECONDS = 180       # a stage averaging above this is worth a proposal
+DRIFT_PREFIXES = ("DRIFT", "USER-CONFIG", "MARKER-DRIFT", "MARKER-MISSING",
+                  "MISSING-IN-DEFAULT", "STRAY-RUNTIME", "LOCAL-REF")
 
 
 def _derived_repo_root():
@@ -67,6 +75,105 @@ def resolve_progress():
     return os.environ.get("FACTORY_PROGRESS") or progress_value or os.path.join(repo_root, "logs", "progress.jsonl")
 
 
+def run(args, timeout=60):
+    """gh CLI call -> (ok, parsed json or text). Never raises: a transport error, a non-zero
+    exit or unparsable output is (False, message). Deliberately NOT imported from
+    factory-scan.py — the tick stays untouched (#23 C6) and tests patch this module's run().
+    Decoded as utf-8 with errors='replace': the daily job runs on a locale host where gh can
+    emit CP850/latin-1 bytes (tasklist, accented descriptions), and a decode error must not
+    take the whole report down."""
+    try:
+        p = subprocess.run(args, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
+    except Exception as e:                                   # noqa: BLE001
+        return False, f"{type(e).__name__}: {e}"
+    if p.returncode != 0:
+        return False, (p.stderr or p.stdout).strip()[:400]
+    body = p.stdout.strip()
+    if not body:
+        return True, None
+    try:
+        return True, json.loads(body)
+    except json.JSONDecodeError:
+        return True, body
+
+
+def watched_repos(cfg):
+    """Repos derived from `owners:` in config.yaml — gh repo list <personal> --json
+    nameWithOwner plus gh api orgs/<org>/repos --jq "[.[].full_name]", the same two reads
+    repo_list() uses (scripts/factory-scan.py:346-363). -> (sorted list, error list)."""
+    owners = cfg.get("owners") or {}
+    repos, errs = [], []
+    ok, data = run(["gh", "repo", "list", owners.get("personal", "aethen22"),
+                    "--json", "nameWithOwner"])
+    if ok and isinstance(data, list):
+        repos += [r["nameWithOwner"] for r in data
+                  if isinstance(r, dict) and r.get("nameWithOwner")]
+    else:
+        errs.append(f"personal repos: {str(data)[:120]}")
+    org = owners.get("org")
+    if org:
+        ok, data = run(["gh", "api", f"orgs/{org}/repos", "--jq", "[.[].full_name]"])
+        if ok and isinstance(data, list):
+            repos += [r for r in data if isinstance(r, str) and r]
+        else:
+            errs.append(f"org repos: {str(data)[:120]}")
+    return sorted(set(repos)), errs
+
+
+def label_bootstrap(cfg):
+    """For each watched repo: gh label list --repo <repo> --json name, compared with the
+    working_labels: values. -> {"repos": n, "gaps": {repo: [missing labels sorted]},
+    "unknown": [repos sorted], "unknown_errors": {repo: short error}}.
+
+    Fail-closed: a repo whose label read fails, exits non-zero or is unparsable goes to
+    'unknown' — never reported as zero gaps, and never suppressing the other repos. A config
+    with no working_labels marks every repo unknown rather than claiming nothing is missing.
+    Daily path only: the tick's monitor digest must stay byte-stable (#23 C6), and a review
+    tick is already exactly three gh reads (#23 C4/F4)."""
+    working = cfg.get("working_labels")
+    wanted = (sorted(v for v in working.values() if isinstance(v, str) and v)
+              if isinstance(working, dict) else [])
+    repos, list_errs = watched_repos(cfg)
+    gaps, unknown_errors = {}, {}
+    if not wanted:
+        for r in repos:
+            unknown_errors[r] = "config.yaml declares no working_labels"
+    else:
+        for r in repos:
+            ok, data = run(["gh", "label", "list", "--repo", r, "--json", "name"])
+            if not ok or not isinstance(data, list):
+                unknown_errors[r] = (str(data)[:120]
+                                     or "gh label list returned no readable payload")
+                continue
+            have = {d.get("name") for d in data if isinstance(d, dict) and d.get("name")}
+            missing = sorted(w for w in wanted if w not in have)
+            if missing:
+                gaps[r] = missing
+    if not repos and list_errs:
+        for e in list_errs:
+            unknown_errors[f"repo-list:{e.split(':', 1)[0]}"] = e[:120]
+    unknown = sorted(unknown_errors)
+    return {"repos": len(repos), "gaps": gaps, "unknown": unknown,
+            "unknown_errors": {r: unknown_errors[r] for r in unknown}}
+
+
+def bootstrap_lines(lb):
+    """The output contract: summary line first, then sorted gap lines, then sorted unknown
+    lines, and 'label-bootstrap gaps none' only when there is no gap AND no unknown. No
+    timestamps, deterministic ordering, so the daily report diffs cleanly."""
+    total = sum(len(v) for v in lb["gaps"].values())
+    lines = [f"label_bootstrap repos={lb['repos']} gaps={total} unknown={len(lb['unknown'])}"]
+    for repo in sorted(lb["gaps"]):
+        for label in lb["gaps"][repo]:
+            lines.append(f"label-bootstrap missing {repo} {label}")
+    for repo in lb["unknown"]:
+        lines.append(f"label-bootstrap unknown {repo} {lb['unknown_errors'].get(repo, '')}")
+    if total == 0 and not lb["unknown"]:
+        lines.append("label-bootstrap gaps none")
+    return lines
+
+
 def load(progress):
     if not os.path.isfile(progress):
         return []
@@ -82,8 +189,49 @@ def load(progress):
     return events
 
 
+def drift_audit():
+    """Run sync-runtime.py --check in a child process and surface its report lines (#27 §4).
+
+    Never fatal: the script may be missing (a partial install) or the check may fail (off-default
+    HEAD, a bad sync_surface). Both are reported as `failed` so the 9am job sees them, and the
+    rest of the review still runs. Output is filtered to report prefixes, sorted, no timestamps.
+    """
+    script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "sync-runtime.py")
+    if not os.path.isfile(script):
+        return {"lines": [], "files": [], "failed": "drift audit failed: sync-runtime.py "
+                                                    "not installed beside this script"}
+    try:
+        p = subprocess.run([sys.executable, script, "--check"], capture_output=True, timeout=60)
+    except Exception as e:                                   # noqa: BLE001
+        return {"lines": [], "files": [],
+                "failed": f"drift audit failed: {type(e).__name__}: {e}"}
+    out = (p.stdout or b"").decode("utf-8", "replace")
+    err = (p.stderr or p.stdout or b"").decode("utf-8", "replace").strip()
+    if p.returncode != 0:
+        return {"lines": [], "files": [], "failed": f"drift audit failed: {err[:200]}"}
+    lines = sorted(l.strip() for l in out.splitlines() if l.strip()
+                   and l.split(None, 1)[0] in DRIFT_PREFIXES)
+    files = sorted(l.split()[1] for l in lines
+                   if l.startswith("USER-CONFIG") and len(l.split()) > 1)
+    return {"lines": lines, "files": files, "failed": ""}
+
+
+def drift_summary(recent, audit):
+    """Pending owner decisions from kind=drift events in the window, plus the live audit (#27 §3).
+
+    decision == "pending" counts as awaiting the owner; an owner who answered (keep-runtime /
+    adopt-repo) stops counting. Files union the log with what --check sees right now, sorted.
+    """
+    events = [e for e in recent if e.get("kind") == "drift"]
+    pending = sum(1 for e in events if str(e.get("decision") or "pending") == "pending")
+    files = sorted({e.get("file") or "" for e in events if e.get("file")} | set(audit["files"]))
+    return {"pending_user_decisions": pending, "files": files,
+            **({"failed": audit["failed"]} if audit["failed"] else {})}
+
+
 def main():
     progress = resolve_progress()
+    _config_path, cfg = factory_config.find_config(__file__)
     p = argparse.ArgumentParser()
     p.add_argument("--hours", type=int, default=24)
     a = p.parse_args()
@@ -127,7 +275,7 @@ def main():
               f"workers={dict(h['workers'])}{flag}")
 
     stall = Counter((e.get("item"), e.get("stage")) for e in stages)
-    stuck = [k for k, n in stall.items() if n >= STALL_TICKS]
+    stuck = [(k, n) for k, n in stall.items() if n >= STALL_TICKS]
     if stuck:
         print("CHOKEPOINT:stalled " + "; ".join(f"{i}/{s}={n}" for (i, s), n in sorted(stuck)))
     else:
@@ -142,14 +290,35 @@ def main():
     for e in proposals[:10]:
         print(f"  proposal {e.get('item')} {e.get('note','')[:100]}")
 
+    # Drift audit (#27 §4): repo routines/config vs the runtime, and what the owner still owes.
+    audit = drift_audit()
+    summary = drift_summary(recent, audit)
+    print("drift audit " + (" ".join(audit["lines"]) if audit["lines"] else "drift none"))
+    if audit["failed"]:
+        print(audit["failed"])
+    print(f"drift pending_owner_decisions={summary['pending_user_decisions']} "
+          f"files={len(summary['files'])}")
+
+    # working-label bootstrap (#28 C4): daily path only, never the tick. Fail-closed —
+    # anything unreadable is reported as unknown, never as "gaps none".
+    try:
+        lb = label_bootstrap(cfg)
+    except Exception as e:                                   # noqa: BLE001
+        lb = {"repos": 0, "gaps": {}, "unknown": ["bootstrap-check"],
+              "unknown_errors": {"bootstrap-check": f"{type(e).__name__}: {e}"[:120]}}
+    for line in bootstrap_lines(lb):
+        print(line)
+
     # machine-readable tail for the agent
     os.makedirs(os.path.dirname(progress), exist_ok=True)
     json.dump({"window_hours": a.hours, "ticks": len(ticks), "stages": len(stages),
                "health": {k: {"n": v["n"], "fail": v["fail"], "escalated": v["esc"],
                               "avg_s": round(v["dur"] / v["n"] if v["n"] else 0, 1)}
                           for k, v in health.items()},
-               "stalled": [f"{i}/{s}" for (i, s) in stuck],
-               "top_errors": [{"error": m, "count": n} for m, n in errs.most_common(8)]},
+               "stalled": [f"{i}/{s}" for (i, s), n in stuck],
+               "top_errors": [{"error": m, "count": n} for m, n in errs.most_common(8)],
+               "drift": summary,
+               "label_bootstrap": lb},
               open(os.path.join(os.path.dirname(progress), "daily-report.json"), "w",
                    encoding="utf-8"), indent=2)
 
