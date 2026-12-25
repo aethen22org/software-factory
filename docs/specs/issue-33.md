@@ -73,6 +73,16 @@ Keep the read-side `.replace("\\", "/")` calls (:719, :1046, :1290) as defensive
 for entries already in `state/ledger.json` that were written before this fix; removing them
 would regress existing ledgers.
 
+### C2b — legacy entries are an orchestrator repair, not code in this PR
+
+Nothing in the scan rewrites `state/ledger.json`: C2 fixes future writes only. An entry written
+before this fix keeps its old spelling, and a name whose separators git-bash already stripped is
+unrecoverable by `.replace("\\", "/")` — it is repaired by the orchestrator (hand-edit of the
+ledger, as done for #31 and #33) or overwritten by that item's next spawn. A doubled separator
+that survives (`C:/github/software-factory//runs/...`) needs no repair and is not collapsed on
+read: Windows and git resolve repeated separators, so `os.path.isfile` / `os.path.exists` readers
+keep working verbatim, which is C3.
+
 ### C3 — consumers read the recorded value verbatim
 
 `remove_worker_worktree()` (:1139) and the cleanup check (:2149) now receive a path that

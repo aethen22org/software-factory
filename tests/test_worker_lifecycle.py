@@ -297,6 +297,8 @@ class LifecycleTest(unittest.TestCase):
     # 10. spawned-run paths are normalised once at ledger write (issue #33): spawn
     # command, ledger entry and collect must read the same spelling, or a live worker
     # with an unreadable run_out is classified orphan->respawn while attempt n runs.
+    # Windows-only discriminator: on POSIX mkdtemp already yields forward slashes, so the
+    # assertNotIn("\\") below goes RED only on the host this bug lives on (review F4).
     def test_spawn_records_forward_slash_paths(self):
         led = {KEY: self.entry()}
         ok, msg = scan.spawn_stage_worker(CFG, {"key": KEY, "repo": REPO, "number": 1,
