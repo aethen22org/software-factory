@@ -18,6 +18,12 @@ paths:
   ledger:          "{repo_root}/state/ledger.json"
   progress:        "{repo_root}/logs/progress.jsonl"
   runtime_scripts: "{hermes_home}/scripts"
+  skill_dir:       "{hermes_home}/skills/software-factory"
+  strata_skill_dir: "{hermes_home}/skills/strata-first"
+  factory_runtime: "{hermes_home}/runtime/software-factory"
+  factory_env_example: "{factory_runtime}/.env.example"
+  live_config:     "{hermes_home}/config.yaml"
+  live_jobs:       "{hermes_home}/cron/jobs.json"
   runs:            "{repo_root}/runs"
   state:           "{repo_root}/state"
 
@@ -26,9 +32,27 @@ paths:
 # dir is never installed. Missing/empty falls back to scripts + skills/software-factory.
 # Runtime files under a destination that the repo does not own are reported USER-CONFIG by
 # --check and NEVER copied over; the owner decides (keep-runtime / adopt-repo).
+# #35 routines and runtimes exception: a software-factory issue or an owner-approved
+# daily-review proposal goes through the same gates. Only the post-merge orchestrator
+# installs declarations and bytes from the remote default. The profile root, config.yaml,
+# .env, cron/ and runtime/ outside runtime/software-factory/ are protected.
+# DRIFT is repairable; MISSING-IN-DEFAULT, STRAY-RUNTIME and DESTINATION-PROTECTED refuse.
 sync_surface:
   scripts: runtime_scripts
   skills/software-factory: skill_dir
+  skills/strata-first: strata_skill_dir
+  runtime: factory_runtime
+  .env.example: factory_env_example
+
+# Installed definitions also describe read-only live checks, not job or config updates.
+# Daily: declared_surface install=5 assert=3; SURFACE-EMPTY flags unmatched prefixes.
+# ASSERT-DRIFT / ASSERT-MISSING / ASSERT-TARGET-MISSING: adopt-live or change-runtime.
+# Count pending decisions once per path. Workers never run live assertions or --ping,
+# even with --dry-run.
+assert_surface:
+  runtime/hermes-config.fragment.yaml: live_config
+  runtime/cron-tick.yaml: live_jobs
+  runtime/cron-daily-review.yaml: live_jobs
 
 projects:
   board: 1                 # "Software Factory" (GraphQL id PVT_kwDOCtu-p84Bw3DL)

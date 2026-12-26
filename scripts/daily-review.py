@@ -29,8 +29,10 @@ import factory_config                                 # noqa: E402
 
 STALL_TICKS = 6          # same item+stage seen this many ticks without moving -> chokepoint
 SLOW_SECONDS = 180       # a stage averaging above this is worth a proposal
-DRIFT_PREFIXES = ("DRIFT", "USER-CONFIG", "MARKER-DRIFT", "MARKER-MISSING",
-                  "MISSING-IN-DEFAULT", "STRAY-RUNTIME", "LOCAL-REF")
+DECISION_PREFIXES = ("USER-CONFIG", "ASSERT-DRIFT", "ASSERT-MISSING", "ASSERT-TARGET-MISSING")
+DRIFT_PREFIXES = DECISION_PREFIXES + ("DRIFT", "MARKER-DRIFT", "MARKER-MISSING",
+                                     "MISSING-IN-DEFAULT", "STRAY-RUNTIME", "LOCAL-REF",
+                                     "DESTINATION-PROTECTED", "SURFACE-EMPTY")
 
 
 def _derived_repo_root():
@@ -201,7 +203,8 @@ def drift_audit():
         return {"lines": [], "files": [], "failed": "drift audit failed: sync-runtime.py "
                                                     "not installed beside this script"}
     try:
-        p = subprocess.run([sys.executable, script, "--check"], capture_output=True, timeout=60)
+        p = subprocess.run([sys.executable, script, "--check"], capture_output=True, timeout=60,
+                           env=dict(os.environ, FACTORY_AUDIT="1"))
     except Exception as e:                                   # noqa: BLE001
         return {"lines": [], "files": [],
                 "failed": f"drift audit failed: {type(e).__name__}: {e}"}
@@ -211,9 +214,12 @@ def drift_audit():
         return {"lines": [], "files": [], "failed": f"drift audit failed: {err[:200]}"}
     lines = sorted(l.strip() for l in out.splitlines() if l.strip()
                    and l.split(None, 1)[0] in DRIFT_PREFIXES)
-    files = sorted(l.split()[1] for l in lines
-                   if l.startswith("USER-CONFIG") and len(l.split()) > 1)
-    return {"lines": lines, "files": files, "failed": ""}
+    files = set()
+    for line in lines:
+        code, _, rest = line.partition(" ")
+        if code in DECISION_PREFIXES and rest:
+            files.add(rest if code == "USER-CONFIG" else rest.split()[0])
+    return {"lines": lines, "files": sorted(files), "failed": ""}
 
 
 def drift_summary(recent, audit):
@@ -222,10 +228,13 @@ def drift_summary(recent, audit):
     decision == "pending" counts as awaiting the owner; an owner who answered (keep-runtime /
     adopt-repo) stops counting. Files union the log with what --check sees right now, sorted.
     """
-    events = [e for e in recent if e.get("kind") == "drift"]
-    pending = sum(1 for e in events if str(e.get("decision") or "pending") == "pending")
-    files = sorted({e.get("file") or "" for e in events if e.get("file")} | set(audit["files"]))
-    return {"pending_user_decisions": pending, "files": files,
+    decisions = dict.fromkeys(audit["files"], "pending")
+    # The log is append-only. A later answer supersedes earlier pings and live echoes.
+    for event in recent:
+        if event.get("kind") == "drift" and event.get("file"):
+            decisions[event["file"]] = event.get("decision") or "pending"
+    return {"pending_user_decisions": sum(d == "pending" for d in decisions.values()),
+            "files": sorted(decisions),
             **({"failed": audit["failed"]} if audit["failed"] else {})}
 
 
@@ -293,7 +302,10 @@ def main():
     # Drift audit (#27 §4): repo routines/config vs the runtime, and what the owner still owes.
     audit = drift_audit()
     summary = drift_summary(recent, audit)
-    print("drift audit " + (" ".join(audit["lines"]) if audit["lines"] else "drift none"))
+    print(f"declared_surface install={len(factory_config.sync_surface(cfg))} "
+          f"assert={len(factory_config.assert_surface(cfg))}")
+    if audit["lines"]:
+        print("drift audit " + "\n".join(audit["lines"]))
     if audit["failed"]:
         print(audit["failed"])
     print(f"drift pending_owner_decisions={summary['pending_user_decisions']} "

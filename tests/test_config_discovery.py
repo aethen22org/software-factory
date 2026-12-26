@@ -92,7 +92,7 @@ class env_clean(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def copy_scripts(self, dst, names=("factory-scan.py", "factory-log.py", "daily-review.py",
-                                      "sync-runtime.py", "factory_config.py")):
+                                      "sync-runtime.py", "factory_config.py", "runtime_surface.py")):
         os.makedirs(dst, exist_ok=True)
         for n in names:
             shutil.copy(os.path.join(SCRIPTS, n), os.path.join(dst, n))
@@ -230,6 +230,29 @@ class MarkerWinsTest(env_clean):
 
 
 class EnvPrecedenceTest(env_clean):
+    def test_surface_paths_expand_from_overrides_and_runtime_marker(self):
+        rt = self.copy_scripts(os.path.join(self.tmp, "hermes", "scripts"))
+        with open(os.path.join(self.tmp, "hermes", "config.yaml"), "w", encoding="utf-8") as fh:
+            fh.write(HERMES_CFG)
+        with open(os.path.join(rt, MARKER), "w", encoding="utf-8") as fh:
+            fh.write("gate_owner: aethen22\npaths:\n  repo_root: wrong\n  hermes_home: wrong\n"
+                     "  template: '{definitions}/.env.example'\n  definitions: '{hermes_home}/runtime/software-factory'\n"
+                     "  live_config: '{hermes_home}/config.yaml'\n  live_jobs: '{hermes_home}/cron/jobs.json'\n"
+                     "sync_surface:\n  .env.example: template\nassert_surface:\n  runtime/job.yaml: live_jobs\n")
+        os.environ["FACTORY_REPO"] = repo = os.path.join(self.tmp, "workspace")
+        os.environ["HERMES_HOME"] = home = os.path.join(self.tmp, "profile")
+        sync = self.load("sync_marker_paths", os.path.join(rt, "sync-runtime.py"))
+        paths = sync.resolve_locations()
+        self.assertEqual(np(paths["destinations"][".env.example"]), np(home) + "/runtime/software-factory/.env.example")
+        self.assertEqual(np(paths["progress"]), np(repo) + "/logs/progress.jsonl")
+        self.assertEqual(np(paths["live_config"]), np(home) + "/config.yaml")
+        self.assertEqual(np(paths["live_jobs"]), np(home) + "/cron/jobs.json")
+        self.assertEqual(paths["assert_surface"], [("runtime/job.yaml", "live_jobs")])
+        self.assertEqual(sync.factory_config.assert_surface({}), [])
+        self.assertEqual(sync.factory_config.assert_surface({"assert_surface": {}}), [])
+        with self.assertRaisesRegex(ValueError, "unresolved placeholder"):
+            sync.resolve_locations({"paths": {"a": "{no_such_key}/child"}})
+
     def test_factory_config_env_beats_the_marker(self):
         d = os.path.join(self.tmp, "runtime")
         rt = self.copy_scripts(d, names=("factory-scan.py", "factory_config.py"))
