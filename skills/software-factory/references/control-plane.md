@@ -18,10 +18,23 @@
 | `max_review_turns` | reviewer turns per thread before escalation (3) — read by `factory-scan.py` (#23 C5) |
 | `keep_labels` | labels a transition never prunes (#23 C3); `complexity-*` and a live `factory:working-*` lock label are kept by prefix too |
 | `sync_surface` | repo prefix -> destination key from `paths:`: exactly what `sync-runtime.py` installs (#27 §1). Optional — missing/empty falls back to `factory_config.DEFAULT_SYNC_SURFACE` (`scripts`, `skills/software-factory`). Sorted by prefix, so every report line stays byte-stable across ticks. |
+| `assert_surface` | merged definition -> read-only live target key. Optional, no comparisons by default. |
 | `stale_working_minutes` | lock age before an item is marked blocked (40) |
 | `worker.coding` / `worker.routing` / `worker.small_task` | Codex, GPT-when-tokens-else-Strata, Strata subagent |
 
-## Sync surface, runtime ownership and the drift ping (#27)
+## Sync surface, runtime ownership and the drift ping (#27, #35)
+
+**#35 routines and runtimes exception.** A software-factory issue or an owner-approved
+daily-review proposal must pass the same gates. Only the post-merge orchestrator writes:
+one remote default commit supplies both the mappings and all bytes. A worker, an issue
+comment or the daily audit cannot install anything. Workers never run live assertions.
+
+`runtime_scripts` and `skill_dir` receive the scripts and factory skill. `strata_skill_dir`
+receives the separate routing skill and helper. `factory_runtime` holds three YAML definitions
+in `$HERMES_HOME/runtime/software-factory/`, alongside the one `factory_env_example` file.
+The home root, `.env`, `config.yaml`, `cron/` and all other `runtime/` paths are protected.
+`assert_surface` also compares those definitions against `live_config` (`config.yaml`) and
+`live_jobs` (`cron/jobs.json`, by name). Installation never merges YAML or registers jobs.
 
 `sync-runtime.py` reads blobs from the merged default branch for the prefixes declared in
 `config.yaml sync_surface:` — nothing else in the repo is ever installed. Destinations resolve
@@ -34,26 +47,32 @@ that resolves to nothing is a refusal naming the key, before any copy.
 |---|---|---|
 | `DRIFT <paths>` | declared blobs differ from the runtime | no (sync copies them) |
 | `MISSING-IN-DEFAULT <path>` | tracked in the checkout, never merged | yes |
-| `STRAY-RUNTIME <path>` | repo-owned runtime `.py`/`.md` ahead of the merged branch | yes |
+| `STRAY-RUNTIME <path>` | installed counterpart ahead of the merged branch | yes |
+| `DESTINATION-PROTECTED` | unsafe root, redirected target or colliding file | yes, before copying |
+| `SURFACE-EMPTY` | declared prefix has no merged blob | report the broken declaration |
+| `ASSERT-DRIFT` / `ASSERT-MISSING` / `ASSERT-TARGET-MISSING` | live mismatch / absent definition / unreadable live store | never |
 | `USER-CONFIG <path>` | owner's own file under a destination (hand-made, other skills' dirs, caches/legacy) | never — reported only, never written |
 | `MARKER-DRIFT` / `MARKER-MISSING` | the generated `factory-config.yaml` marker | never (diagnosis only) |
 
-Refusal is strictly repo-owned content, so a user file cannot stall upgrades forever (#27 §2).
-When drift touches user-owned content the factory **asks instead of deciding**: the orchestrator
+When drift touches user-owned content or live assertions, the orchestrator
 runs `sync-runtime.py --ping <repo#issue>`, which posts one bot-marked comment (`<!-- factory-bot
 -->` as the last line) naming each file, its repo state, its runtime state, and the decision
-needed — `keep-runtime` or `adopt-repo` — and appends one `kind=drift` line per file to
-`logs/progress.jsonl`. With zero user-owned files `--ping` posts nothing and prints
+needed — `keep-runtime` or `adopt-repo` for owner files, `adopt-live` (review a sanitized
+change) or `change-runtime` (owner action) for assertions. It appends one `kind=drift` line
+per path to `logs/progress.jsonl`. With zero decisions `--ping` posts nothing and prints
 `comment=none`. `--dry-run` prints the report without posting and appends no drift rows.
 Workers never run `--ping` — not even with `--dry-run` — and never write a user-owned
 path: a worker's drift report lands on the item it is working as owner noise, on top of the
 rerun request (#27 adversary F2).
 
-**Tracked vs generated (#27 attempt 2).** Repo-owned runtime content is exactly the blobs under the declared prefixes: `scripts/*.py` and `skills/software-factory/**`. Guidance the runtime carries — orchestrator rules in `SKILL.md` — belongs in those tracked blobs, otherwise the next merge reverts it and the runtime keeps behaviour GitHub cannot reproduce. `$HERMES_HOME/scripts/factory-config.yaml` is *generated* by sync from the merged `config.yaml` and is never committed (`git ls-files` shows no marker). A `USER-CONFIG` file becomes repo-owned only when the owner adopts it into a declared prefix; until then sync ignores it forever.
+**Tracked vs generated.** Track all guidance in the declared prefixes or the next sync
+reverts it. Sync generates `$HERMES_HOME/scripts/factory-config.yaml` from the merged
+`config.yaml`; never commit the marker. Unmapped files stay owner-owned.
 
-`daily-review.py` runs `--check` in its own process, echoes
-`DRIFT` / `USER-CONFIG` / `MARKER-*` lines, and carries `drift.pending_user_decisions` in
-`daily-report.json`; a failed audit is reported, not fatal (#27 §4).
+`daily-review.py` runs `--check` in a child, prints `declared_surface install=5 assert=3`
+and the diagnostics above. `daily-report.json` counts `drift.pending_user_decisions` once
+per path across live findings and in-window drift rows, honoring the latest answer. An
+audit failure is visible, not fatal.
 
 Secret hygiene (#27 §5): `.env` and any `.env.*` are gitignored, `!.env.example` keeps the
 committed template tracked, and the template carries variable names plus placeholder values only
