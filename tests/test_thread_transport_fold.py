@@ -20,8 +20,10 @@ import importlib.util
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests.test_worker_lifecycle import CFG, REPO
+from tests.test_factory_scan_merge import HEAD, OPEN, receipts, rest_reports, review_entry
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location("factory_scan",
@@ -34,8 +36,6 @@ CFG_R = {**CFG, "max_review_turns": 3,
                             "review-recheck": "factory:working-review-recheck"}}
 BRANCH = "factory-software-factory-1"
 REVIEW_LABELS = ["bugfix", "factory:review"]
-REVIEW_RUN = {"phase": "review", "branch": BRANCH, "pr": 7, "review_attempt": 1,
-              "adversary_attempt": 1, "run_started_at": "2020-01-01T00:00:00Z"}
 FINDING_READ = [{"id": 101, "in_reply_to_id": None, "path": "scripts/factory-scan.py",
                  "line": 12, "body": "finding"},
                 {"id": 102, "in_reply_to_id": 101, "body": "rebuttal"},
@@ -47,6 +47,7 @@ class ThreadFoldTest(unittest.TestCase):
     """One comments read per review tick, ids and count from the same fold."""
 
     def setUp(self):
+        self.enterContext(patch.object(scan, "_remote_head", return_value=HEAD))
         self.tmp = tempfile.mkdtemp(prefix="factory-thread-fold-")
         scan.REPO_ROOT = self.tmp
         scan.STATE = os.path.join(self.tmp, "state")
@@ -79,13 +80,11 @@ class ThreadFoldTest(unittest.TestCase):
             if "api" in joined and "/pulls/" in joined and "/comments" in joined:
                 return thread_read
             if "/pulls/7/reviews" in joined:
-                return True, [{"submitted_at": "2020-01-01T00:00:00Z", "state": "COMMENTED",
-                               "body": "Factory findings:\n" + scan.BOT_MARKER}]
+                return True, rest_reports()
             if "pr list" in joined:
-                return True, (prs if prs is not None else
-                              [{"number": 7, "headRefName": BRANCH, "state": "OPEN"}])
+                return True, (prs if prs is not None else [OPEN])
             if "pr view" in joined and "mergeable" in joined:
-                return True, {"mergeable": mergeable[0], "mergeStateStatus": mergeable[1]}
+                return True, {**OPEN, "mergeable": mergeable[0], "mergeStateStatus": mergeable[1]}
             return True, []
         scan.run = fake_run
         return fake_run
@@ -93,11 +92,13 @@ class ThreadFoldTest(unittest.TestCase):
     def comments_reads(self):
         return [c for c in self.calls if "/pulls/" in c and "/comments" in c]
 
+    def gate(self, entry, labels=REVIEW_LABELS):
+        return scan._review_gate(CFG_R, REPO, 1, labels, entry, "review", comments=receipts())
+
     # --- F4: the fold ---------------------------------------------------------------
     def test_review_tick_reads_the_comments_endpoint_once(self):
         self.stub((True, FINDING_READ))
-        entry = dict(REVIEW_RUN)
-        action, stage, ids = scan._review_gate(CFG_R, REPO, 1, REVIEW_LABELS, entry, "review")
+        action, stage, ids = self.gate(review_entry(pr=7, spawn_head=HEAD))
         self.assertEqual(action, "adversary-delivered->recheck-review")
         self.assertEqual(stage, "review-recheck")
         self.assertEqual(ids, [101, 103])          # replies fold into their parent thread
@@ -119,8 +120,8 @@ class ThreadFoldTest(unittest.TestCase):
     def test_ready_path_costs_three_reads_and_labels_once(self):
         """ONE comments read, reviews, mergeability (#23 C4 budget of 3, F4 fold)."""
         self.stub((True, [{"id": 102, "in_reply_to_id": 101, "body": "rebuttal"}]))
-        entry = dict(REVIEW_RUN)
-        action, stage, ids = scan._review_gate(CFG_R, REPO, 1, REVIEW_LABELS, entry, "review")
+        entry = review_entry(pr=7, spawn_head=HEAD)
+        action, stage, ids = self.gate(entry)
         self.assertEqual(action, "none")
         self.assertIsNone(stage)
         self.assertEqual(ids, [])
@@ -129,8 +130,7 @@ class ThreadFoldTest(unittest.TestCase):
         self.assertEqual(self.label_adds, ["factory:ready-to-merge"])
         # single-writer guard (#23 F6): an item already labelled is never re-added
         self.label_adds, self.calls = [], []
-        scan._review_gate(CFG_R, REPO, 1, REVIEW_LABELS + ["factory:ready-to-merge"],
-                          entry, "review")
+        self.gate(entry, REVIEW_LABELS + ["factory:ready-to-merge"])
         self.assertEqual(self.label_adds, [])
         self.assertEqual(len(self.comments_reads()), 1, self.calls)
 
@@ -156,9 +156,7 @@ class ThreadFoldTest(unittest.TestCase):
 
     def test_gate_reports_unreadable_threads_and_labels_nothing(self):
         self.stub((False, "gh: HTTP 500"))
-        entry = {"phase": "review", "branch": BRANCH, "review_attempt": 1,
-                 "adversary_attempt": 1}
-        action, stage, ids = scan._review_gate(CFG_R, REPO, 1, REVIEW_LABELS, entry, "review")
+        action, stage, ids = self.gate(review_entry())
         self.assertEqual((action, stage, ids), ("none", None, None))
         self.assertEqual(self.label_adds, [])
         fails = [l for l in self.logs if l.get("kind") == "ready-check"]
@@ -168,12 +166,12 @@ class ThreadFoldTest(unittest.TestCase):
         """The synthetic key keeps finding_rounds advancing, so a payload we cannot attribute
         escalates at max_review_turns instead of re-spawning with ids=[] (#23 F4)."""
         self.stub((True, [{}]))               # top-level comment with no id
-        led = {**REVIEW_RUN, "finding_rounds": {}}
+        led = review_entry(pr=7, spawn_head=HEAD, finding_rounds={})
         for _ in range(3):
-            action, stage, ids = scan._review_gate(CFG_R, REPO, 1, REVIEW_LABELS, led, "review")
+            action, stage, ids = self.gate(led)
             self.assertEqual(action, "adversary-delivered->recheck-review")
             led["finding_rounds"] = scan.bump_finding_rounds(led, ids)
-        action, stage, ids = scan._review_gate(CFG_R, REPO, 1, REVIEW_LABELS, led, "review")
+        action, stage, ids = self.gate(led)
         self.assertEqual(action, "review-turns->escalated")
         self.assertIsNone(stage)
         self.assertEqual(scan.over_budget({"finding_rounds": {"unattributed-0": 3}},

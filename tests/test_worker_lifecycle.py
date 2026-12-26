@@ -108,6 +108,127 @@ class WorkerSkillsTest(unittest.TestCase):
                     self.assertIn(json.dumps(item["prompt"]), body)
                     self.assertIn('"thread_ids": [41, 52]', body)
 
+    def test_every_generated_handoff_revalidates_and_launches_exactly_once(self):
+        from tests.test_factory_scan_merge import HEAD, OPEN, receipts, review_entry
+
+        cases = {"triage-new-repo": "triage", "revise-triage": "triage", "revise-spec": "spec",
+                 "coding-delivered->review": "review", "review-delivered->adversary": "adversary"}
+        self.assertEqual(set(cases), scan.HANDOFFS)
+        cfg = dict(CFG, owners={"org": "aethen22org"})
+        self.enterContext(patch.multiple(scan, resolve_locations=lambda: (cfg, {}),
+                                         repo_list=lambda cfg: ([REPO], []),
+                                         probe_pid=lambda pid: (scan.PROBE_DEAD, "done")))
+        for action, stage in cases.items():
+            with self.subTest(action=action):
+                self.calls.clear()
+                self.lock.reset_mock()
+                card = action == "triage-new-repo"
+                revision = action.startswith("revise-")
+                key = "project:aethen22org/1/card/C1" if card else KEY
+                labels = [scan.REVIEW_LABEL]
+                comments = []
+                led = {}
+                if revision:
+                    labels = ["factory:spec-approval" if stage == "spec" else "factory:awaiting-approval"]
+                    comments = [{"id": 88, "body": f"factory: revise {stage}: Keep this line",
+                                 "created_at": "2026-12-24T09:00:00Z", "user": {"login": "Aethen22"}}]
+                elif not card:
+                    comments = receipts()[:1 if stage == "review" else 2]
+                    led[KEY] = review_entry()
+                    for downstream in (("review", "adversary") if stage == "review" else ("adversary",)):
+                        led[KEY]["review_runs"].pop(downstream)
+                        led[KEY].pop(downstream + "_attempt")
+                scan.save_ledger(led)
+                issue = dict(issue_item(1, labels), state="open")
+                draft = {"type": "DRAFT_ISSUE", "id": "C1", "creator": {"login": "Aethen22"},
+                         "status": {"name": "Backlog"}, "content": {"title": "New repo"}}
+                board = {"number": 1, "items": {"nodes": [draft] if card else []}}
+                project_data = {"data": {"organization": {"projectsV2": {"nodes": [board]}}}}
+                pr = dict(OPEN)
+
+                def gh(args, timeout=60):
+                    if args[1:3] == ["pr", "list"]:
+                        self.assertIn("reviews", args[args.index("--json") + 1].split(","))
+                        return True, [pr]
+                    endpoint = args[3] if "--paginate" in args else args[2]
+                    return True, {f"repos/{REPO}/issues": [] if card else [issue],
+                                  f"repos/{REPO}/issues?state=closed": [],
+                                  f"repos/{REPO}/issues/1": issue,
+                                  f"repos/{REPO}/issues/1/comments": comments}[endpoint]
+
+                def launch():
+                    return scan.launch_pending(cfg, key, action)
+
+                with patch.object(scan, "run", gh), patch.object(scan, "graphql", return_value=(True, project_data)):
+                    scan.main()
+                    path = self.home / "pending.json"
+                    original = path.read_text(encoding="utf-8")
+                    pending = json.loads(original)
+                    self.assertEqual([(w["key"], w["action"], w["handoff"]) for w in pending["work"]],
+                                     [(key, action, 1)])
+                    self.assertFalse(pending["spawned"] or self.calls)
+                    if card:
+                        draft["isArchived"] = True
+                        self.assertFalse(launch()[0])
+                        draft["isArchived"] = False
+                    else:
+                        last = comments.pop()
+                        self.assertFalse(launch()[0])  # gate or delivery disappeared
+                        comments.append(last)
+                        if not revision:
+                            pr["headRefOid"] = "c" * 40
+                            self.assertFalse(launch()[0])
+                            pr["headRefOid"] = HEAD
+                            if stage == "adversary":
+                                pr["reviews"] = []
+                                self.assertFalse(launch()[0])
+                                pr["reviews"] = OPEN["reviews"]
+                    self.lock.assert_not_called()
+                    ok, msg = launch()
+                    self.assertTrue(ok, msg)
+                    self.assertFalse(launch()[0])
+                    path.write_text(original, encoding="utf-8")  # stale copy after a crash
+                    self.assertFalse(launch()[0])
+                self.assertEqual(len(self.calls), 1)
+                if card:
+                    self.lock.assert_not_called()
+                else:
+                    self.lock.assert_called_once_with(REPO, 1, "factory:working-" + stage)
+                argv = self.calls[0][0][0]
+                self.assertEqual(argv, ["hermes", "chat", "--query-file", argv[3], "--oneshot",
+                                        "-s", "software-factory", "-s", "factory-" + stage,
+                                        "--run-budget", str(scan.run_budget(cfg, stage))])
+                query = Path(argv[3]).read_text(encoding="utf-8")
+                self.assertIn(f"--item {key} --stage {stage}", query)
+                self.assertIn("describes YOU", query)
+                self.assertIn("--attempt 1", query)
+                if revision:
+                    self.assertEqual(query.count("Keep this line"), 1)
+                elif card:
+                    self.assertIn('"card": "C1"', query)
+                else:
+                    self.assertIn(f'"head": "{HEAD}"', query)
+                    self.assertIn('"pr": 7', query)
+                    run = scan.load_ledger()[key]["review_runs"][stage]
+                    self.assertEqual((run["pr"], run["head"]), (7, HEAD))
+
+    def test_coding_rerun_invalidates_both_downstream_runs_not_attempt_budgets(self):
+        from tests.test_factory_scan_merge import HEAD, OPEN, receipts, review_entry
+
+        led = {KEY: review_entry(ready_head=HEAD)}
+        ok, msg = scan.spawn_stage_worker(CFG, dict(self.item, action="rerun-coding"), led)
+        self.assertTrue(ok, msg)
+        entry = scan.load_ledger()[KEY]
+        self.assertNotIn("ready_head", entry)
+        self.assertEqual(list(entry["review_runs"]), ["coding"])
+        self.assertEqual((entry["review_attempt"], entry["adversary_attempt"]), (1, 1))
+        self.assertEqual(scan._next_review(CFG, entry, OPEN, receipts()), "none")
+        tip = "d" * 40
+        fresh = receipts(tip)[0]
+        fresh.update(body=fresh["body"].replace("Attempt 1", "Attempt 2"), created_at=entry["run_started_at"])
+        self.assertEqual(scan._next_review(CFG, entry, dict(OPEN, headRefOid=tip), receipts() + [fresh]),
+                         "coding-delivered->review")
+
     def test_specialty_in_merged_order_then_missing_stale_and_wrong_name(self):
         text = Path(ROOT, "config.yaml").read_text(encoding="utf-8")
         text = text.replace("    - factory-coding\n", "    - factory-coding\n    - coding-extra\n")

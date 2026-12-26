@@ -867,9 +867,30 @@ def scan_issues(cfg, repos, led):
         if not ok:
             lines.append(f"SCAN-ERROR {repo} {items}")
             continue
+        # A rebase may auto-close its issue before the first confirmation read. Only
+        # revisit journalled keys, never feed closed issues through normal dispatch.
+        recovering = {k for k, e in led.items() if k.startswith(f"{repo}#") and e.get("landing")}
+        for key in sorted(recovering):
+            num = int(key.rsplit("#", 1)[1])
+            ok, issue = run(["gh", "api", f"repos/{repo}/issues/{num}"])
+            if (not ok or not isinstance(issue, dict) or issue.get("number") != num
+                    or issue.get("state") not in ("open", "closed") or "pull_request" in issue
+                    or not isinstance(issue.get("labels"), list)):
+                lines.append(f"SCAN-ERROR {key} landing issue unreadable")
+                continue
+            labels = labels_of(issue)
+            if any(label.startswith("factory:working-") for label in labels):
+                lines.append(f"{key} await-merge none")
+                continue
+            lines.append(f"{key} await-merge resume-landing")
+            work.append({"key": key, "repo": repo, "number": num, "phase": "await-merge",
+                         "action": "resume-landing", "labels": labels, "closed": issue["state"] == "closed",
+                         "approval_meta": led[key]["landing"].get("approval_meta")})
         for it in items:
             num = it["number"]
             key = f"{repo}#{num}"
+            if key in recovering:
+                continue
             labels = labels_of(it)
             author = (it.get("user") or {}).get("login")
             if not labels:
@@ -1740,7 +1761,7 @@ def _descendant(repo, old, new):
     return None
 
 
-def push_proof(entry, report, repo=None):
+def push_proof(entry, report, repo=None, snapshot=None):
     """-> True | False | None for the `fixed` verdicts in `report` (#43 C1 item 3).
     None means the evidence is unreadable (no spawn_head recorded, branch unknown, ls-remote
     failed), which fails OPEN to collect; False is positively observed evidence that nothing
@@ -1754,6 +1775,8 @@ def push_proof(entry, report, repo=None):
     if not repo or not branch or not old:
         return False if fixed and not head else None
     current = _remote_head(repo, branch)
+    if snapshot is not None and current:
+        snapshot["remote_head"] = current
     # A missing/mismatched report must not hide a rewrite and let a retry adopt it.
     advanced = bool(current and current != old)
     ancestry = _descendant(repo, old, current) if advanced else None
@@ -1802,21 +1825,21 @@ class ReviewEvidence(NamedTuple):
     delivered: Optional[bool]
 
 
-def _review_pr(cfg, repo, num, entry):
+def _review_pr(cfg, repo, num, entry, snapshot=None):
     """Reuse a known PR for review reads. Merge teardown still looks up branch state."""
     pr = entry.get("pr")
     if type(pr) is int and pr > 0:
         return True, pr
-    return pr_for_issue(cfg, repo, num, entry)[:2]
+    return pr_for_issue(cfg, repo, num, entry, snapshot)[:2]
 
 
-def verdict_delivery(repo, entry, comments, reviews, inline_ids):
+def verdict_delivery(repo, entry, comments, reviews, inline_ids, snapshot=None):
     """Fold a single page set and a single push proof for all consumers (#43 C1-C3)."""
     started = _utc(entry.get("run_started_at"))
     rows = comments + reviews
     report = verdict_report(rows, started=started)
     votes = report["verdicts"]
-    proof = push_proof(entry, report, repo)
+    proof = push_proof(entry, report, repo, snapshot)
     # Preserve the inline ID type for finding_rounds. A numeric verdict is the same ID.
     required = {str(cid): cid for cid in inline_ids}
     for key in sorted(report["findings"]):
@@ -2026,7 +2049,7 @@ def rerun_consumed(cfg, repo, num, stage, labels, entry, signal_id):
 
 
 def _worker_stage(item):
-    action = item["action"]
+    action = item.get("action", "")
     if action in ("revise-triage", "revise-spec") and action == f"revise-{item.get('stage')}":
         return item["stage"]
     return stage_from_action(action)
@@ -2204,6 +2227,19 @@ def spawn_stage_worker(cfg, item, led, selected=None):
         entry["rerun_stage"] = stage
     if item.get("thread_ids") is not None:
         entry["thread_ids"] = item["thread_ids"]
+    if stage in ("coding", "review", "adversary"):
+        # Keep each run's lower bound after the next stage takes over run_started_at.
+        # A retry supersedes its own receipt, not the upstream worker's evidence.
+        runs = entry.setdefault("review_runs", {})
+        if stage == "coding":
+            runs.clear()
+            entry.pop("pr", None)
+        elif stage == "review":
+            runs.pop("adversary", None)
+        if type(item.get("pr")) is int and item["pr"] > 0:
+            entry["pr"] = item["pr"]
+        runs[stage] = {"started": started, "pr": item.get("pr"), "head": item.get("head")}
+        entry.pop("ready_head", None)
     entry.update({"phase": f"{stage}-in-flight", "lock": None if item.get("card") else f"factory:working-{stage}",
                   f"{stage}_attempt": attempt, f"{stage.replace('-', '_')}_attempt": attempt,
                   "stage": stage,
@@ -2342,47 +2378,90 @@ def _require_repair(key, entry, snapshot, stage):
                   "worker": "none", "note": "authorized coding/adversary rebase onto refreshed origin/main required"})
 
 
-def _next_review(cfg, entry, snapshot, comments):
-    """A repair consumes no review turn. Require ordered, head-specific delivery evidence.
+def _reported_on_pr(snapshot, owner, header, started, received):
+    """The issue receipt cannot replace a missing PR report. Use the same PR read;
+    missing, truncated or stale reviews never prove delivery."""
+    reviews = snapshot.get("reviews")
+    if not isinstance(reviews, list):
+        return False
+    for review in reviews:
+        if not isinstance(review, dict) or review.get("state") != "COMMENTED":
+            continue
+        # Handoffs use gh pr list; verdicts and readiness share paginated REST rows.
+        at = _utc(review.get("submitted_at", review.get("submittedAt")))
+        lines = str(review.get("body") or "").strip().splitlines()
+        author = review.get("user", review.get("author"))
+        commit = review.get("commit")
+        oid = review.get("commit_id", commit.get("oid") if isinstance(commit, dict) else None)
+        if (at and started <= at <= received and isinstance(author, dict) and same_login(author.get("login"), owner)
+                and oid == snapshot["headRefOid"]
+                and len(lines) >= 4 and lines[:2] == header and lines[-1] == BOT_MARKER
+                and any(line.strip() for line in lines[2:-1])
+                and not any(re.fullmatch(r"Factory verdict:\s*\S+\s+deferred", line, re.I) for line in lines)):
+            return True
+    return False
 
-    #40 F1: the receipt names the head the repair rewrote TO, not the head read now. After
-    H->N, a review of N followed by an adversary push of N2 (a defended finding fixed on the
-    same branch) used to read as another rewrite: the regex demanded N == current head, so
-    readiness returned repair-required on a clean descendant, and repair-pr.py refuses an
-    already up-to-date branch - N2 deadlocked. A descendant head is retired only by fresh
-    review/adversary evidence naming THAT head, never by another rebase.
+
+def _next_review(cfg, entry, snapshot, comments):
+    """Fold successful issue receipts in GitHub order. 'none' waits; only '' is complete.
+
+    A coding delivery or repair establishes the PR, not approval of subsequent commits.
+    Every new tip needs its own review and adversary. Reuse the issue comments already
+    read for the gate, including when revalidating a pending handoff (#40 F1/F2).
     """
     repair = entry.get("repair")
-    if not repair:
-        if not entry.get("adversary_attempt"):
-            if entry.get("review_attempt"):
-                return "review-delivered->adversary"
-            if entry.get("coding_attempt"):
-                return "coding-delivered->review"
-        return ""
-    head = snapshot.get("headRefOid")
-    if (not _oid(head) or not _oid(repair.get("H")) or head == repair["H"]
-            or snapshot.get("number") != repair.get("pr")):
+    head, pr = snapshot.get("headRefOid"), snapshot.get("number")
+    if not _oid(head) or type(pr) is not int or not isinstance(comments, list):
+        return "none"
+    if repair and (not _oid(repair.get("H")) or head == repair["H"] or pr != repair.get("pr")):
         return "repair-required"
-    next_action = "repair-required"
-    for comment in comments or []:
-        if (not isinstance(comment, dict) or not _signal_ts(comment)
-                or not same_login((comment.get("user") or {}).get("login"), cfg.get("gate_owner", "aethen22"))):
+    runs = entry.get("review_runs") or {}
+    owner = cfg.get("gate_owner", "aethen22")
+    next_action = "repair-required" if repair else "none"
+    upstream = None
+    for comment in comments:
+        if not isinstance(comment, dict) or not same_login((comment.get("user") or {}).get("login"), owner):
             continue
-        lines = (comment.get("body") or "").strip().splitlines()
-        if len(lines) < 3 or lines[-1] != BOT_MARKER:
+        created = _utc(comment.get("created_at"))  # editing an old comment never freshens it
+        lines = str(comment.get("body") or "").strip().splitlines()
+        if not created or len(lines) < 3 or lines[-1] != BOT_MARKER:
             continue
-        if (re.fullmatch(rf"Factory repair: H={repair['H']} B=[0-9a-f]{{40}} N=([0-9a-f]{{40}})", lines[0])
-                and lines[1].startswith("Tests passed: ") and lines[0].rsplit("N=", 1)[1] != repair["H"]):
-            next_action = "coding-delivered->review"
-        elif next_action == "coding-delivered->review" and lines[0] == f"Factory review: N={head}":
+        if repair and lines[0].startswith("Factory repair:"):
+            receipt = re.fullmatch(rf"Factory repair: H={repair['H']} B=(\w+) N=(\w+)", lines[0])
+            if (receipt and _oid(receipt[1]) and _oid(receipt[2]) and receipt[2] != repair["H"]
+                    and lines[1].startswith("Tests passed: ")):
+                next_action = "coding-delivered->review"
+                upstream = created
+            continue
+        receipt = re.fullmatch(r"Factory (coding|review|adversary): N=(\w+)", lines[0])
+        if not receipt or not _oid(receipt[2]):
+            continue
+        stage, tip = receipt.groups()
+        run = runs.get(stage) or {}
+        started = _utc(run.get("started"))
+        attempt = stage_attempt(entry, stage)
+        if (not started or created < started or attempt < 1 or run.get("pr") not in (None, pr) or len(lines) < 4
+                or lines[1] != f"Attempt {attempt}: PR #{pr}"):
+            continue
+        if stage == "coding":
+            # Once review has started, a follow-up push needs review again, not a
+            # duplicate coding run. A new coding launch clears both downstream clocks.
+            if not repair and (tip == head or "review" in runs):
+                next_action = "coding-delivered->review"
+                upstream = created
+            continue
+        if (not upstream or started < upstream or tip != head or run.get("head") not in (None, head)
+                or not _reported_on_pr(snapshot, owner, lines[:2], started, created)):
+            continue
+        if next_action == "coding-delivered->review" and stage == "review":
             next_action = "review-delivered->adversary"
-        elif next_action == "review-delivered->adversary" and lines[0] == f"Factory adversary: N={head}":
+            upstream = created
+        elif next_action == "review-delivered->adversary" and stage == "adversary":
             next_action = ""
     return next_action
 
 
-def pr_for_issue(cfg, repo, num, entry, snapshot=None):
+def pr_for_issue(cfg, repo, num, entry, snapshot=None, *, with_reviews=False):
     """PR for this item, open OR merged -> (ok, pr, already_merged).
 
     No state filter (#13 review F1): spec S3 keeps the labels when the merge write succeeds
@@ -2393,13 +2472,17 @@ def pr_for_issue(cfg, repo, num, entry, snapshot=None):
     """
     branch = (entry or {}).get("branch") or f"factory-{repo.rsplit('/', 1)[-1]}-{num}"
     # Filter before the limit: an active branch may be older than the latest 50 PRs.
+    landing = (entry or {}).get("landing")
+    fields = PR_FIELDS + (",reviews" if with_reviews and not landing else "")
     ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "all",
-                   "--head", branch, "--json", PR_FIELDS, "--limit", "50"])
+                   "--head", branch, "--json", fields, "--limit", "50"])
     if ok and isinstance(prs, list):
         for p in prs:
             if isinstance(p, dict) and p.get("headRefName") == branch and type(p.get("number")) is int:
                 if p["number"] <= 0:
                     break
+                if landing and p["number"] != landing.get("pr"):
+                    continue  # another PR may have reused the same branch name
                 if snapshot is not None:
                     snapshot.update(p)
                 merged = str(p.get("state") or "").upper() == "MERGED"
@@ -2468,7 +2551,7 @@ def _thread_snapshot(repo, pr):
     return True, _inline_ids(items), items
 
 
-def _finding_ids(cfg, repo, pr, comments=None, entry=None):
+def _finding_ids(cfg, repo, pr, comments=None, entry=None, *, snapshot=None):
     """Read both paginated sources exactly once. A failed read is never a verified zero."""
     if comments is None:
         ok, ids, comments = _thread_snapshot(repo, pr)
@@ -2482,7 +2565,9 @@ def _finding_ids(cfg, repo, pr, comments=None, entry=None):
     if not isinstance(reviews, list) or not all(
             isinstance(r, dict) and isinstance(r.get("body"), str) for r in reviews):
         return False, "review bodies unreadable", None
-    pending, evidence = verdict_delivery(repo, entry or {}, comments, reviews, ids)
+    if snapshot is not None:
+        snapshot.update(number=pr, reviews=reviews)
+    pending, evidence = verdict_delivery(repo, entry or {}, comments, reviews, ids, snapshot)
     return True, pending, evidence
 
 
@@ -2502,18 +2587,19 @@ def thread_ids(cfg, repo, pr, entry=None):
     return thread_report(cfg, repo, pr, entry)
 
 
-def pr_mergeability(cfg, repo, pr):
-    """-> (ok, mergeable, merge_state) from real gh REST fields (#23 C4): --json
-    mergeable,mergeStateStatus. Unreadable reads fail CLOSED: no ready-to-merge, never a merge."""
-    ok, data = run(["gh", "pr", "view", str(pr), "--repo", repo,
-                    "--json", "mergeable,mergeStateStatus"])
-    if not ok or not isinstance(data, dict):
-        return False, None, None
-    return True, str(data.get("mergeable") or ""), str(data.get("mergeStateStatus") or "")
+def _review_identity(repo, num, pr, snapshot):
+    """One PR metadata read: reuse branch lookup or verify the ledger PR by number."""
+    if "state" not in snapshot:
+        ok, data = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", PR_FIELDS])
+        if not ok or not _open_identity(data, repo, num) or data.get("number") != pr:
+            return False
+        snapshot.update({k: data[k] for k in PR_FIELDS.split(",") if k in data})
+    return (_open_identity(snapshot, repo, num) and snapshot.get("number") == pr
+            and snapshot.get("remote_head", snapshot["headRefOid"]) == snapshot["headRefOid"])
 
 
 def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None, *, review_comments=None,
-                   snapshot=None):
+                   snapshot=None, comments=None, findings=None):
     """-> (ok, add, reason). Add factory:ready-to-merge ONLY when the adversary delivered, the
     PR is MERGEABLE with mergeStateStatus CLEAN and open_threads() == 0 (#23 C4). Reuses
     the scan's PR and thread snapshot for both the count and the delivery check. Unreadable
@@ -2527,13 +2613,14 @@ def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None, *, revi
         print(f"READY-CHECK-FAIL {key}: {str(reason)[:200]}", file=sys.stderr)
         return False, False, str(reason)
 
+    snapshot = {} if snapshot is None else snapshot
     if pr is None:
-        pok, pr = _review_pr(cfg, repo, num, entry)
+        pok, pr = _review_pr(cfg, repo, num, entry, snapshot)
         if not pok:
             return fail(pr)
-    if snapshot is None:
-        snapshot = _finding_ids(cfg, repo, pr, review_comments, entry)
-    tok, ids, evidence = snapshot
+    if findings is None:
+        findings = _finding_ids(cfg, repo, pr, review_comments, entry, snapshot=snapshot)
+    tok, ids, evidence = findings
     if not tok:
         return fail(ids)
     if int((entry or {}).get("adversary_attempt") or 0) <= 0:
@@ -2547,10 +2634,14 @@ def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None, *, revi
         return fail(f"pr={pr} verdict evidence unreadable")
     if not evidence.delivered:
         return True, False, f"pr={pr} adversary run not delivered"
-    # Mergeability is read only on the ready path (#43 C2/#23 F4 budget): a tick that cannot be
-    # ready costs no pr view.
-    mok, mergeable, merge_state = pr_mergeability(cfg, repo, pr)
-    if not mok:
+    if comments is None:
+        comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
+    if comments is None or not _review_identity(repo, num, pr, snapshot):
+        return fail(f"pr={pr} unreadable PR identity or delivery evidence")
+    if _next_review(cfg, entry, snapshot, comments):
+        return True, False, f"pr={pr} adversary not delivered"
+    mergeable, merge_state = snapshot.get("mergeable"), snapshot.get("mergeStateStatus")
+    if not mergeable or not merge_state:
         return fail(f"pr={pr} mergeability unreadable")
     if mergeable != "MERGEABLE" or merge_state != "CLEAN":
         return True, False, f"pr={pr} mergeable={mergeable} mergeStateStatus={merge_state}"
@@ -2569,31 +2660,45 @@ def _review_gate(cfg, repo, num, labels, entry, phase, snapshot=None, comments=N
     re-adds it. Behaviourally identical, and the merge gate re-verifies independently."""
     key = f"{repo}#{num}"
     snapshot = {} if snapshot is None else snapshot
-    pok, pr, _merged = pr_for_issue(cfg, repo, num, entry, snapshot)
+    handoff = not (entry.get("review_runs") or {}).get("adversary")
+    if handoff:
+        pok, pr, _ = pr_for_issue(cfg, repo, num, entry, snapshot, with_reviews=True)
+    else:
+        pok, pr = _review_pr(cfg, repo, num, entry, snapshot)
     if not pok:
         print(f"READY-CHECK-FAIL {key}: {str(pr)[:200]}", file=sys.stderr)
         log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
                       "worker": "none", "error": str(pr)[:200]})
         return "none", None, None
-    if _merged:
+    if not handoff:
+        findings = _finding_ids(cfg, repo, pr, entry=entry, snapshot=snapshot)
+        tok, ids, evidence = findings
+        if entry.get("head_rewrite"):
+            _escalate_rewrite(key, entry)
+            return "none", None, None
+        if not tok:
+            print(f"READY-CHECK-FAIL {key}: {str(ids)[:200]}", file=sys.stderr)
+            log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
+                          "worker": "none", "error": str(ids)[:200]})
+            return "none", None, None
+    # A recheck can bind receipts to the item-branch tip already read for push proof.
+    # Readiness always requires live same-repo PR identity and mergeability as well.
+    if (not handoff and (ids or evidence.delivered is not True)
+            and "state" not in snapshot and snapshot.get("remote_head")):
+        snapshot["headRefOid"] = snapshot["remote_head"]
+    elif not _review_identity(repo, num, pr, snapshot):
+        log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
+                      "worker": "none", "error": f"pr={pr} identity or mergeability unreadable"})
         return "none", None, None
+    if entry.get("ready_head") != snapshot["headRefOid"]:
+        entry.pop("ready_head", None)
     if _conflicting(snapshot):
         _require_repair(key, entry, snapshot, phase)
         return "repair-required", None, None
     action = _next_review(cfg, entry, snapshot, comments)
-    if action:
-        return action, stage_from_action(action) or None, None
-    findings = _finding_ids(cfg, repo, pr, entry=entry)
-    tok, ids, evidence = findings
-    if entry.get("head_rewrite"):
-        _escalate_rewrite(key, entry)
-        return "none", None, None
-    if not tok:
-        print(f"READY-CHECK-FAIL {key}: {str(ids)[:200]}", file=sys.stderr)
-        log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
-                      "worker": "none", "error": str(ids)[:200]})
-        return "none", None, None
-    if int(entry.get("adversary_attempt") or 0) > 0 and ids:
+    if action or handoff:
+        return action or "none", stage_from_action(action) or None, None
+    if ids:
         if not evidence.responded:
             return "none", None, ids  # old reviewer findings alone cannot spend a recheck
         limit = int(cfg.get("max_review_turns", 3))
@@ -2613,12 +2718,10 @@ def _review_gate(cfg, repo, num, labels, entry, phase, snapshot=None, comments=N
                   file=sys.stderr)
             return "review-turns->escalated", None, ids
         return "adversary-delivered->recheck-review", "review-recheck", ids
-    rok, add, reason = ready_to_merge(cfg, repo, num, labels, entry, pr=pr, snapshot=findings)
+    rok, add, reason = ready_to_merge(cfg, repo, num, labels, entry, pr=pr, snapshot=snapshot,
+                                      comments=comments, findings=findings)
     if not rok:
         return "none", None, ids
-    if "mergeable=CONFLICTING" in reason or "mergeStateStatus=DIRTY" in reason:
-        _require_repair(key, entry, snapshot, phase)
-        return "repair-required", None, ids
     if add and READY_TO_MERGE not in (labels or []):
         lok, lmsg = add_label(repo, num, READY_TO_MERGE)
         if lok and _oid(snapshot.get("headRefOid")):
@@ -2709,6 +2812,8 @@ def purge_closed(cfg, led, closed_items):
         if state != "closed":
             continue
         entry = led.get(key) or {}
+        if entry.get("landing"):
+            continue                      # confirmation or teardown is still outstanding
         phase = entry.get("phase") or ""
         if phase not in ("terminal", "blocked"):
             continue                      # escalated / await-merge stay re-findable
@@ -2760,9 +2865,15 @@ def merge_stage(cfg, item, led):
                       "worker": "hermes", "note": reason, **approver})
         return False, reason
 
-    gok, reason = merge_gate(cfg, repo, num, labels, gate_owner)
-    if not gok:
-        return blocked(reason)
+    landing = entry.get("landing")
+    if item["action"] == "resume-landing" and not landing:
+        return blocked("missing landing record")
+    # A journal is never authority to issue a merge. It can only finish teardown
+    # of the exact PR whose gate was checked before the write (possibly now pruned).
+    if not landing:
+        gok, reason = merge_gate(cfg, repo, num, labels, gate_owner)
+        if not gok:
+            return blocked(reason)
     snapshot = {}
     pok, pr, already_merged = pr_for_issue(cfg, repo, num, entry, snapshot)
     if not pok:
@@ -2770,6 +2881,15 @@ def merge_stage(cfg, item, led):
     if (snapshot.get("isCrossRepository") is not False or snapshot.get("baseRefName") != "main"
             or snapshot.get("headRefName") != f"factory-{repo.split('/')[-1]}-{num}"):
         return blocked(f"pr={pr} unexpected PR identity")
+    if landing:
+        if not _oid(landing.get("head")) or snapshot.get("headRefOid") != landing["head"]:
+            return blocked(f"pr={pr} landing identity changed")
+        if not already_merged:
+            # A crash before dispatch or an ambiguous CLI failure can leave just
+            # the intent. Only a later, normal, gated tick can retry an open PR.
+            if not landing.get("submitted") and snapshot.get("state") == "OPEN" and not item.get("closed"):
+                entry.pop("landing")
+            return blocked(f"pr={pr} landing not yet confirmed")
 
     def conflict(data):
         _require_repair(key, entry, data, "merge")
@@ -2780,19 +2900,28 @@ def merge_stage(cfg, item, led):
             remove_label(repo, num, READY_TO_MERGE)
         return blocked(f"pr={pr} repair-required: rebase onto refreshed origin/main")
 
-    checks, threads = entry.get("merge_checks", "already-merged"), 0
+    checks, threads = (landing or {}).get("checks", "already-merged"), 0
     if not already_merged:
         if not _open_identity(snapshot, repo, num) or READY_TO_MERGE not in labels:
             return blocked(f"pr={pr} unverifiable open PR or readiness")
         if _conflicting(snapshot):
             return conflict(snapshot)
         head = snapshot["headRefOid"]
-        if entry.get("ready_head", head) != head:
-            return blocked(f"pr={pr} head changed since readiness")
-        if entry.get("repair"):
-            comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
-            if entry.get("ready_head") != head or _next_review(cfg, entry, snapshot, comments):
-                return blocked(f"pr={pr} missing repair or fresh review evidence")
+        comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
+        tok, ids, evidence = _finding_ids(cfg, repo, pr, entry=entry, snapshot=snapshot)
+        if entry.get("head_rewrite"):
+            _escalate_rewrite(key, entry)
+            return blocked(f"pr={pr} branch history requires owner review")
+        if not tok:
+            return blocked(f"pr={pr} {ids}")
+        threads = len(ids)
+        if snapshot.get("remote_head", head) != head:
+            return blocked(f"pr={pr} head changed during review checks")
+        if entry.get("ready_head") != head or _next_review(cfg, entry, snapshot, comments):
+            if comments is not None and REVIEW_LABEL in labels:
+                entry.pop("ready_head", None)
+                remove_label(repo, num, READY_TO_MERGE)
+            return blocked(f"pr={pr} missing readiness or fresh review evidence for this head")
         ok, policy = run(["gh", "repo", "view", repo, "--json", "rebaseMergeAllowed,defaultBranchRef"])
         if (not ok or not isinstance(policy, dict) or policy.get("rebaseMergeAllowed") is not True
                 or (policy.get("defaultBranchRef") or {}).get("name") != "main"):
@@ -2800,12 +2929,8 @@ def merge_stage(cfg, item, led):
         cok, checks = pr_checks(cfg, repo, pr)
         if not cok:
             return blocked(f"pr={pr} {checks}")
-        tok, threads = open_threads(cfg, repo, pr, entry=entry)
-        if entry.get("head_rewrite"):
-            _escalate_rewrite(key, entry)
-            return blocked(f"pr={pr} branch history requires owner review")
-        if not tok:
-            return blocked(f"pr={pr} {threads}")
+        if not threads and evidence.delivered is not True:
+            return blocked(f"pr={pr} missing terminal verdict evidence")
     if threads:
         _escalate_label(key, ESCALATED)
         plain = (f"{threads} open review threads (inline and review-body findings without "
@@ -2826,8 +2951,18 @@ def merge_stage(cfg, item, led):
         if any(d.get("mergeable") != "MERGEABLE" or d.get("mergeStateStatus") != "CLEAN"
                for d in (snapshot, final)):
             return blocked(f"pr={pr} not MERGEABLE/CLEAN")
+    if not landing:
+        # Checkpoint BEFORE GitHub can close the issue, including recovery of a
+        # previously merged PR. A failed ledger write must prevent the merge.
+        entry["landing"] = {"pr": pr, "head": snapshot.get("headRefOid"), "checks": checks,
+                            "approval_meta": item.get("approval_meta", {})}
+        led[key] = entry
+        save_ledger(led)
+    if not already_merged:
         mok, mmsg = run(["gh", "pr", "merge", "--rebase", "--match-head-commit", head, "--repo", repo, str(pr)])
         if not mok:
+            # A transport error does not prove that GitHub refused the write.
+            # Keep the checkpoint until the next scan can verify the exact PR.
             body = (f"Merge gate verified; the rebase write was refused or failed.\n"
                     f"PR #{pr} | gate actor {gate_owner} ({reason}) | checks={checks} | "
                     f"open review threads 0.\n"
@@ -2837,8 +2972,8 @@ def merge_stage(cfg, item, led):
                     f"{BOT_MARKER}")
             _post_comment(repo, num, body)
             return blocked(f"pr={pr} checks={checks} merge refused: {str(mmsg)[:200]}")
-        entry["merge_checks"] = checks
-        led[key] = entry
+        entry["landing"]["submitted"] = True
+        save_ledger(led)
 
     sok, state = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "state"])
     if not sok or not isinstance(state, dict) or state.get("state") != "MERGED":
@@ -2848,24 +2983,26 @@ def merge_stage(cfg, item, led):
     sha = merge_sha(cfg, repo, pr)                   # S5 step 7 / S7: sha in the log line and ledger
     if not sha:
         return blocked(f"pr={pr} missing landing tip")
-    if not run(["gh", "issue", "close", str(num), "--repo", repo])[0]:
+    if not item.get("closed") and not run(["gh", "issue", "close", str(num), "--repo", repo])[0]:
         return blocked(f"pr={pr} issue close failed")
-    if not add_label(repo, num, DONE)[0]:
+    if DONE not in labels and not add_label(repo, num, DONE)[0]:
         return blocked(f"pr={pr} terminal label failed")
     # Confirmed MERGED only: this is where the approve-merge signal is consumed (#23 C2).
     # The refused-write and not-confirmed paths above change NO labels, so await-merge stays
     # retryable (#13 s3/s5) and merge_gate() still verifies approval from surviving events.
     approve_label = (cfg.get("approve_labels") or {}).get("merge", APPROVE_MERGE)
-    drop = [REVIEW_LABEL, READY_TO_MERGE]
-    if approve_label in labels:
-        drop.append(approve_label)
+    drop = [label for label in (REVIEW_LABEL, READY_TO_MERGE, approve_label) if label in labels]
     tok, tmsg = remove_labels(repo, num, drop)       # only after done
     if not tok:
         for l in drop:
             log_progress({"kind": "prune", "item": key, "stage": "merge", "status": "fail",
                           "worker": "none", "error": f"remove {l}: {str(tmsg)[:200]}"})
         print(f"PRUNE-FAIL {key} merge teardown: {str(tmsg)[:200]}", file=sys.stderr)
+        return blocked(f"pr={pr} label teardown incomplete")
     card, _cmsg = card_done(cfg, repo, num)
+    if card.startswith("failed:"):
+        return blocked(f"pr={pr} card update failed")
+    entry.pop("landing")
     led[key] = {**entry, "phase": "terminal", "lock": None, "pr": pr, "merge_sha": sha}
     suffix = "; already-merged" if already_merged else ""   # retry of a partially torn-down merge
     note = f"merged pr={pr} sha={sha}; checks={checks}; card={card}{suffix}"
@@ -2939,7 +3076,7 @@ def _handoff_current(cfg, item, led):
                 and sig[1] == entry.get("revise_signal_id") and sig[0].split(":", 2)[2] == entry.get("revise_notes")
                 and _revision_gate(repo, num, item["phase"], "none", labels, dict(entry), sig, comments) == stage)
     snapshot = {}
-    ok, pr, merged = pr_for_issue(cfg, repo, num, entry, snapshot)
+    ok, pr, merged = pr_for_issue(cfg, repo, num, entry, snapshot, with_reviews=True)
     return (ok and not merged and item["phase"] == "review" and pr == item.get("pr")
             and _open_identity(snapshot, repo, num) and snapshot["headRefOid"] == item.get("head")
             and not _conflicting(snapshot) and _next_review(cfg, entry, snapshot, comments) == action)
@@ -3009,6 +3146,9 @@ def main():
                     continue
             launch = launch_fresh if item["action"].startswith("rerun-") else spawn_stage_worker
             ok, msg = launch(cfg, item, led)
+            if (ok and stage in ("coding", "review", "adversary")
+                    and READY_TO_MERGE in item.get("labels", []) and REVIEW_LABEL in item["labels"]):
+                remove_label(item["repo"], item["number"], READY_TO_MERGE)
             spawned.append({"key": item["key"], "ok": ok, "msg": msg})
         elif item["action"] in TRANSITION_SPAWNS:
             # The tick drives the transition: lock label first, spawn second, prune only after
@@ -3024,7 +3164,7 @@ def main():
             if item["action"] == "adversary-delivered->recheck-review":
                 rounds = bump_finding_rounds(led.get(item["key"], {}), item.get("thread_ids") or [])
                 led[item["key"]] = {**led.get(item["key"], {}), "finding_rounds": rounds}
-        elif item["action"] == "approve-merge->merge":
+        elif item["action"] in ("approve-merge->merge", "resume-landing"):
             # Orchestrator step, never a detached worker: there is no factory:working-merge
             # lock and merge is not a worker stage. A refused
             # write is reported inside merge_stage(), never rerouted through a child (#13 s5).
@@ -3080,7 +3220,10 @@ def main():
     pending["merges"] = merges
     # #23 C6: drop ledger entries whose issue is closed and whose run is finished/collected.
     # stderr + job log only - never the digest, so digest_sha stays byte-stable on an idle tick.
-    popped = purge_closed(cfg, led, closed_issue_numbers(cfg, repos, led))
+    closed = closed_issue_numbers(cfg, repos, led)
+    for result in merges:
+        closed.pop(result["key"], None)  # persist the landing tip for at least one tick
+    popped = purge_closed(cfg, led, closed)
     pending["popped"] = popped
     if (spawned or capped or cleaned or merges or popped or _LIVENESS_CHANGED or _REWRITE_CHANGED
             or revisions != _revision_state(led)):

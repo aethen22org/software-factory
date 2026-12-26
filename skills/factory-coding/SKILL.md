@@ -17,7 +17,9 @@ wrong checkout or unexpected local changes: preserve work and report blocked.
    Commit only intended paths. Push the non-default `factory-<repo>-<issue>`
    branch normally. Verify the remote head, open or update one PR against the
    verified base with `Closes #<n>` and include commands, results and remaining risks.
-3. Post the PR URL, head and test evidence on the issue. Verify the PR and report,
+3. On success post an issue receipt. The first two lines must be exactly
+   `Factory coding: N=<full pushed oid>` and `Attempt <attempt>: PR #<number>`.
+   Include the PR URL, test evidence and final bot marker. Verify the PR and report,
    set `factory:review` and release only your working lock. If tests, publication or
    verification fail, log the failure and report what is missing; do not advance.
 

@@ -17,7 +17,7 @@ import os
 import subprocess
 import tempfile
 import unittest
-from tests.test_factory_scan_merge import OPEN, POLICY, SHA
+from tests.test_factory_scan_merge import HEAD, OPEN, POLICY, SHA, receipts, rest_reports, review_entry
 
 from tests.test_worker_lifecycle import CFG, KEY, REPO, _StubSubprocess, issue_item
 
@@ -36,6 +36,7 @@ BUILD = ["bugfix", "factory:review", "factory:ready-to-merge"]
 class PrecedenceTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="factory-precedence-")
+        scan.LEDGER = os.path.join(self.tmp, "ledger.json")
         scan.REPO_ROOT = self.tmp
         scan.STATE = os.path.join(self.tmp, "state")
         scan.RUNS = os.path.join(self.tmp, "runs")
@@ -68,7 +69,9 @@ class PrecedenceTest(unittest.TestCase):
             if "/events" in joined:
                 return True, (events if events is not None else [])
             if "/pulls/" in joined and "/reviews" in joined:
-                return True, []
+                return True, rest_reports()
+            if "/issues/1/comments" in joined:
+                return True, receipts() + [c for c in comments or [] if "path" not in c]
             if "/comments" in joined:
                 return True, (comments or [])
             if "pr checks" in joined:
@@ -249,11 +252,11 @@ class PrecedenceTest(unittest.TestCase):
         labels = BUILD + ["factory:approve-merge"]
         self.stub_gh([issue_item(1, labels)],
                      events=[{"event": "labeled", "label": {"name": "factory:approve-merge"},
-                              "actor": {"login": "Aethen22"}, "created_at": "2026-12-24T00:00:00Z"}],
+                              "actor": {"login": "Aethen22"}, "created_at": "2026-12-24T09:00:00Z"}],
                      prs=[{"number": 7, "headRefName": "factory-software-factory-1"}],
                      checks=(False, "no checks reported on the 'factory-software-factory-1' branch"),
                      merge=(False, "gh pr merge is not allowed in cron approval mode"))
-        led = {KEY: {"phase": "await-merge", "branch": "factory-software-factory-1"}}
+        led = {KEY: review_entry(phase="await-merge", ready_head=HEAD)}
         ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), led)
         self.assertFalse(ok)
         self.assertIn("refused", msg)
@@ -293,7 +296,7 @@ class PrecedenceTest(unittest.TestCase):
                      prs=[{"number": 7, "headRefName": "factory-software-factory-1"}],
                      checks=(False, "no checks reported on the 'factory-software-factory-1' branch"),
                      merge=(True, ""))
-        led = {KEY: {"phase": "await-merge", "branch": "factory-software-factory-1"}}
+        led = {KEY: review_entry(phase="await-merge", ready_head=HEAD)}
         ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), led)
         self.assertTrue(ok, msg)
         self.assertIn("checks=none-reported", msg)
@@ -380,7 +383,7 @@ class PrecedenceTest(unittest.TestCase):
                      comments=[{"id": 11, "path": "scripts/factory-scan.py",
                                 "line": 10, "body": "open finding",
                                 "in_reply_to_id": None}])
-        led = {KEY: {"phase": "await-merge", "branch": "factory-software-factory-1"}}
+        led = {KEY: review_entry(phase="await-merge", ready_head=HEAD)}
         ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), led)
         self.assertFalse(ok)
         self.assertIn("open review threads", msg)
