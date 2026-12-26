@@ -1,0 +1,177 @@
+"""#39: a finished adversary or reviewer recheck needs its own PR review comment."""
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tests.test_worker_lifecycle import CFG, KEY, REPO, issue_item, scan
+
+
+STAGES = ("adversary", "review-recheck")
+START = "2020-01-01T12:00:00"  # naive ledger stamps are UTC
+BRANCH = "factory-software-factory-1"
+COMMENTS = ["gh", "api", "--paginate", f"repos/{REPO}/pulls/7/comments"]
+OLD = {"id": 11, "created_at": "2020-01-01T11:59:59Z", "updated_at": "2020-01-01T12:01:00Z"}
+REPLY = {"id": 12, "in_reply_to_id": 11, "created_at": "2020-01-01T13:00:01+01:00"}
+
+
+class ReviewDeliveryTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.footer = os.path.join(tmp.name, "worker.out")
+        with open(self.footer, "w", encoding="utf-8") as fh:
+            fh.write("Resume this session\nSession: proc_test\n")
+        self.calls, self.logs = [], []
+        self.prs = True, [{"number": 7, "headRefName": BRANCH, "state": "OPEN"}]
+        self.comments = True, []
+        stubs = patch.multiple(scan, run=self.gh, probe_pid=lambda pid: (scan.PROBE_DEAD, "exited"),
+                               log_progress=self.logs.append, STATE=tmp.name, RUNS=tmp.name,
+                               _LIVENESS_CHANGED=[])
+        stubs.start()
+        self.addCleanup(stubs.stop)
+
+    def gh(self, args, timeout=60):
+        self.calls.append(args)
+        if args[:3] == ["gh", "pr", "list"]:
+            self.assertEqual(args[args.index("--state") + 1], "all")
+            self.assertEqual(args[args.index("--repo") + 1], REPO)
+            return self.prs
+        if args == COMMENTS:
+            return self.comments
+        if args[:3] == ["gh", "pr", "view"]:
+            return True, {"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}
+        if f"repos/{REPO}/issues" in args:
+            return True, [issue_item(1, self.labels)]
+        if f"repos/{REPO}/issues/1/comments" in args:
+            return True, [{"body": "Review delivered.\n<!-- factory-bot -->",
+                           "created_at": "2020-01-01T12:05:00Z"}]
+        self.fail(f"unexpected gh call: {args}")
+
+    def tick(self, stage, action, **overrides):
+        self.calls.clear()
+        lock = f"factory:working-{stage}"
+        self.labels = ["factory:review", lock]
+        self.ledger = {KEY: {"stage": stage, "phase": f"{stage}-in-flight", "lock": lock,
+                             "pid": 101, "pid_state": scan.PROBE_DEAD, "run_out": self.footer,
+                             "review_attempt": 1, "adversary_attempt": 1, f"{stage}_attempt": 1,
+                             "run_started_at": START, **overrides}}
+        lines, work = scan.scan_issues(CFG, [REPO], self.ledger)
+        self.assertEqual(lines, [f"{KEY} {stage}-in-flight {action}"])
+        self.assertEqual([item["action"] for item in work], [action])
+        return work[0]
+
+    def test_empty_attempt_respawns_same_stage_with_lock(self):
+        for stage in STAGES:
+            with self.subTest(stage=stage):
+                item = self.tick(stage, f"empty-{stage}->respawn")
+                self.assertEqual(self.calls.count(COMMENTS), 1)
+                with patch.object(scan, "ensure_worker_worktree", return_value=(True, "")), \
+                        patch.object(scan.subprocess, "Popen") as launch:
+                    launch.return_value.pid = 202
+                    ok, msg = scan.spawn_stage_worker(CFG, item, self.ledger)
+                    self.assertTrue(ok, msg)
+                    launch.assert_called_once()
+                    launch.call_args.kwargs["stdout"].close()
+                    self.assertTrue(launch.call_args.kwargs["start_new_session"])
+                entry = self.ledger[KEY]
+                self.assertEqual(scan.stage_attempt(entry, stage), 2)
+                self.assertEqual(entry["review_attempt"], 1)
+                self.assertEqual(entry["lock"], f"factory:working-{stage}")
+
+    def test_previous_findings_and_same_instant_are_not_new_delivery(self):
+        self.prs = True, [{"number": 8, "headRefName": BRANCH},
+                          {"number": 7, "headRefName": "custom", "state": "MERGED"}]
+        self.comments = True, [OLD, {"created_at": "2020-01-01T13:00:00+01:00"}]
+        for stage in STAGES:
+            self.tick(stage, f"empty-{stage}->respawn", branch="custom")
+            lookup, = [c for c in self.calls if c[1:3] == ["pr", "list"]]
+            self.assertEqual(lookup[lookup.index("--head") + 1], "custom")
+            self.assertEqual(self.calls.count(COMMENTS), 1)
+
+    def test_orphan_without_footer_skips_pr_reads(self):
+        for stage in STAGES:
+            self.tick(stage, f"orphan-{stage}->respawn", run_out="")
+            self.assertNotIn(COMMENTS, self.calls)
+            self.assertFalse(any(c[1] == "pr" for c in self.calls))
+
+    def test_fresh_comment_or_reply_on_later_page_collects(self):
+        for stage in STAGES:
+            for payload in ([{"id": 13, "created_at": "2020-01-01T12:00:01Z"}],
+                            json.dumps([OLD]) + "\n" + json.dumps([REPLY])):
+                self.comments = True, payload
+                self.tick(stage, f"collect-{stage}")
+                self.assertEqual(self.calls.count(COMMENTS), 1)
+
+    def test_only_confirmed_empty_runs_hit_the_attempt_cap(self):
+        for stage in STAGES:
+            spent = {f"{stage}_attempt": scan.MAX_STAGE_ATTEMPTS}
+            self.comments = True, [OLD]
+            self.tick(stage, f"cap-{stage}->factory:blocked", **spent)
+            self.comments = True, [REPLY]
+            self.tick(stage, f"collect-{stage}", **spent)
+
+    def test_missing_or_unreadable_pr_collects_without_requesting_comments(self):
+        for result in ((False, "timeout"), (True, {}), (True, []), (True, [None]),
+                       (True, [{"headRefName": BRANCH}]), (True, [{"headRefName": "other"}])):
+            with self.subTest(prs=result):
+                self.prs = result
+                self.tick("adversary", "collect-adversary")
+                self.assertNotIn(COMMENTS, self.calls)
+
+    def test_unreadable_comments_never_respawn(self):
+        for result in ((False, "timeout"), (True, None), (True, {}), (True, "bad json"),
+                       (True, '[]\n{}'), (True, [None]), (True, [{"created_at": "bad"}])):
+            self.comments = result
+            for stage in STAGES:
+                with self.subTest(stage=stage, read=result):
+                    self.tick(stage, f"collect-{stage}")
+                    self.assertEqual(self.calls.count(COMMENTS), 1)
+
+    def test_bad_lower_bound_collects_and_only_logs_future_stamp(self):
+        future = "2999-01-01T00:00:00Z"
+        for stage in STAGES:
+            for stamp in (None, "not a date", future):
+                self.logs.clear()
+                self.tick(stage, f"collect-{stage}", run_started_at=stamp)
+                self.assertNotIn(COMMENTS, self.calls)
+                if stamp == future:
+                    self.assertEqual([e["kind"] for e in self.logs], ["stamp-anomaly"])
+                    self.assertEqual(self.logs[0]["run_started_at"], future)
+                    self.assertEqual(self.logs[0]["stage"], stage)
+                else:
+                    self.assertEqual(self.logs, [])
+
+    def test_review_merge_and_rerun_shortcuts_do_not_probe_github(self):
+        entry = {"run_started_at": START}
+        for stage in ("review", "merge"):
+            self.assertTrue(scan.stage_delivered(CFG, REPO, 1, stage, [], entry))
+        for stage in STAGES:
+            self.assertTrue(scan.rerun_delivered(CFG, REPO, 1, stage, [], entry))
+        self.assertEqual(self.calls, [])
+
+    def test_review_gate_reuses_one_snapshot_even_when_empty(self):
+        entry = {"adversary_attempt": 1, "run_started_at": START}
+        for rows, ready in (([], False), ([REPLY], True)):
+            self.calls.clear()
+            self.comments = True, rows
+            with patch.object(scan, "add_label", return_value=(True, "")) as add:
+                scan._review_gate(CFG, REPO, 1, ["factory:review"], entry, "review")
+                self.assertEqual(add.called, ready)
+            self.assertEqual(self.calls.count(COMMENTS), 1)
+            self.assertEqual(len([c for c in self.calls if c[1:3] == ["pr", "list"]]), 1)
+
+    def test_old_finding_alone_cannot_trigger_adversary_delivered_recheck(self):
+        entry = {"adversary_attempt": 1, "run_started_at": START}
+        for rows, action in (([OLD], "none"), ([OLD, REPLY], "adversary-delivered->recheck-review")):
+            self.calls.clear()
+            self.comments = True, rows
+            result = scan._review_gate(CFG, REPO, 1, ["factory:review"], entry, "review")
+            self.assertEqual(result[0], action)
+            self.assertEqual(result[2], [OLD["id"]])
+            self.assertEqual(self.calls.count(COMMENTS), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
