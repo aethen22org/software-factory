@@ -71,7 +71,9 @@ software-factory/
   runtime/*.yaml                    two job definitions and the factory config fragment
   skills/strata-first/              local routing skill and helper
   skills/software-factory/SKILL.md  the pipeline both cron jobs load
-  logs/progress.jsonl               append-only job log, committed daily
+  skills/factory-*/SKILL.md         five worker roles; review and recheck share one
+  scripts/repair-pr.py              authorized PR-branch repair against refreshed origin/main
+  logs/progress.jsonl               append-only job log, no daily push to the default branch
   docs/HOWTO.md, SETUP-MANUAL.md    this file and the human setup list
   state/, runs/                     gitignored scratch (ledger cache, pending, stage output)
 ```
@@ -88,7 +90,7 @@ Config discovery accepts only a factory config — one that declares `owners` or
 
 `DRIFT` lists bytes sync can repair. `MISSING-IN-DEFAULT`, `STRAY-RUNTIME` and `DESTINATION-PROTECTED` block writes. `SURFACE-EMPTY` means a prefix matched nothing. For `USER-CONFIG`, choose `keep-runtime` or `adopt-repo`; sync never overwrites it. For `ASSERT-DRIFT`, `ASSERT-MISSING` or `ASSERT-TARGET-MISSING`, choose `adopt-live` (review a sanitized repo change) or `change-runtime` (owner changes the setting or job). Neither type of decision blocks an install.
 
-Only the orchestrator runs `--ping <repo#issue>`: one bot-marked comment and a drift row per path, nothing for zero decisions. Workers never run live assertions or `--ping`, even with `--dry-run` (preview only). The daily audit prints `declared_surface install=5 assert=3` and `drift pending_owner_decisions`, counting each path once across live and recent logged findings, latest answer wins.
+Each of the five [worker skills](WORKER-LIFECYCLE.md) has its own installation destination. Only the orchestrator runs `--ping <repo#issue>`: one bot-marked comment and a drift row per path, nothing for zero decisions. Workers never run live assertions or `--ping`, even with `--dry-run` (preview only). The daily audit prints `declared_surface install=10 assert=3` and `drift pending_owner_decisions`, counting each path once across live and recent logged findings, latest answer wins.
 
 ## 3. Tag taxonomy
 

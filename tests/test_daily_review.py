@@ -211,7 +211,8 @@ class LiveDecisionTest(unittest.TestCase):
         out, _ = self.run_report()
         self.assertIn("SURFACE-EMPTY skills/strata-first", out)
         self.assertIn("SURFACE-EMPTY .env.example", out)
-        for name in (".env.example", "skills/strata-first/SKILL.md", "skills/strata-first/scripts/strata.py",
+        roles = [f"skills/factory-{role}/SKILL.md" for role in ("triage", "spec", "coding", "review", "adversary")]
+        for name in (*roles, ".env.example", "skills/strata-first/SKILL.md", "skills/strata-first/scripts/strata.py",
                      "scripts/daily-review.py", "scripts/runtime_surface.py", "scripts/sync-runtime.py",
                      "scripts/factory_config.py", "runtime/cron-daily-review.yaml"):
             (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
@@ -219,7 +220,7 @@ class LiveDecisionTest(unittest.TestCase):
         merge_fixture(self.repo)
         out, drift = self.run_report()
         self.assertEqual(out, self.run_report()[0])
-        self.assertIn("declared_surface install=5 assert=3", out)
+        self.assertIn("declared_surface install=10 assert=3", out)
         self.assertNotIn("SURFACE-EMPTY", out)
         byte_line = next(line for line in out.splitlines() if "DRIFT .env.example" in line)
         for name in git(str(self.repo), "ls-files").splitlines():
@@ -229,6 +230,44 @@ class LiveDecisionTest(unittest.TestCase):
         self.cfg.write_text(self.cfg.read_text(encoding="utf-8").replace(
             "{hermes_home}/skills/strata-first", "{hermes_home}/cron"), encoding="utf-8")
         self.assertIn("DESTINATION-PROTECTED skills/strata-first", self.run_report()[0])
+
+    def test_role_attribution_has_provenance_and_preserves_window(self):
+        base = {"item": "owner/repo#7", "stage": "coding", "ts": _utc(), "attempt": 2}
+        spawn = {**base, "kind": "spawn", "status": "ok", "skills": ["factory-coding", "sql"]}
+        append(self.progress, {**spawn, "ts": "2020-01-01T00:00:00+00:00"})
+        append(self.progress, {**spawn, "item": "other", "skills": ["other"]})
+        append(self.progress, {**spawn, "status": "fail", "skills": ["failed"]})
+        stage = {**base, "kind": "stage", "status": "fail", "duration_s": 12, "error": "test failed"}
+        for n in range(1, 7):
+            append(self.progress, {**stage, "attempt": n})
+        for s in ("review", "review-recheck", "legacy"):
+            append(self.progress, {**stage, "stage": s})
+        append(self.progress, {**stage, "ts": "2020-01-01T00:00:00+00:00"})
+        out, _ = self.run_report()
+        data = report(None, self.env)
+        self.assertEqual(data["stages"], 9)
+        self.assertEqual(data["health"]["coding"]["avg_s"], 12)
+        roles = data["health"]["coding"]["skills"]
+        self.assertEqual(roles, data["stall_evidence"][0]["skills"])
+        self.assertEqual(roles, data["top_errors"][0]["skills"][:2])
+        self.assertEqual(roles[0]["source"], "candidate")
+        self.assertEqual(roles[0]["count"], 5)
+        self.assertEqual(roles[1]["paths"], ["skills/factory-coding/SKILL.md", "skills/sql/SKILL.md"])
+        for s in ("review", "review-recheck"):
+            self.assertIn(f"{s} candidate x1 skills/factory-review/SKILL.md", out)
+        self.assertIn("legacy unknown", out)
+        for prefix in ("stage coding", "CHOKEPOINT:stalled", "error x9"):
+            row = next(line for line in out.splitlines() if line.startswith(prefix))
+            self.assertIn("observed x1 skills/factory-coding/SKILL.md,skills/sql/SKILL.md", row)
+        self.assertEqual(out, self.run_report()[0])
+
+    def test_daily_job_only_proposes_reviewed_edits(self):
+        prompt = self.review.parse_config(Path(ROOT, "runtime/cron-daily-review.yaml"))["job"]["prompt"]
+        for token in ("skills/<name>/SKILL.md", "observed counts", "sanitized error", "how to test",
+                      "skip duplicates", "AT MOST THREE", "factory:queued", "--kind proposal",
+                      "never edit live skills", "grant approval", "proposed instruction change"):
+            self.assertIn(token, prompt)
+        self.assertNotIn("git push", prompt)
 
     def test_count_once_honor_answers_expiry_and_failed_check(self):
         (self.home / "config.yaml").write_text("agent:\n  reasoning_effort: low\n")

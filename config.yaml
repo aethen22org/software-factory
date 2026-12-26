@@ -19,6 +19,11 @@ paths:
   progress:        "{repo_root}/logs/progress.jsonl"
   runtime_scripts: "{hermes_home}/scripts"
   skill_dir:       "{hermes_home}/skills/software-factory"
+  triage_skill_dir: "{hermes_home}/skills/factory-triage"
+  spec_skill_dir: "{hermes_home}/skills/factory-spec"
+  coding_skill_dir: "{hermes_home}/skills/factory-coding"
+  review_skill_dir: "{hermes_home}/skills/factory-review"
+  adversary_skill_dir: "{hermes_home}/skills/factory-adversary"
   strata_skill_dir: "{hermes_home}/skills/strata-first"
   factory_runtime: "{hermes_home}/runtime/software-factory"
   factory_env_example: "{factory_runtime}/.env.example"
@@ -40,12 +45,17 @@ paths:
 sync_surface:
   scripts: runtime_scripts
   skills/software-factory: skill_dir
+  skills/factory-triage: triage_skill_dir
+  skills/factory-spec: spec_skill_dir
+  skills/factory-coding: coding_skill_dir
+  skills/factory-review: review_skill_dir
+  skills/factory-adversary: adversary_skill_dir
   skills/strata-first: strata_skill_dir
   runtime: factory_runtime
   .env.example: factory_env_example
 
 # Installed definitions also describe read-only live checks, not job or config updates.
-# Daily: declared_surface install=5 assert=3; SURFACE-EMPTY flags unmatched prefixes.
+# Daily: declared_surface install=10 assert=3; SURFACE-EMPTY flags unmatched prefixes.
 # ASSERT-DRIFT / ASSERT-MISSING / ASSERT-TARGET-MISSING: adopt-live or change-runtime.
 # Count pending decisions once per path. Workers never run live assertions or --ping,
 # even with --dry-run.
@@ -85,6 +95,22 @@ approve_comments:
   abort: "factory: abort"
 revise_prefix: "factory: revise"      # factory: revise triage: <notes>
 rerun_prefix: "factory: rerun"        # factory: rerun adversary: F1+F2+F5 -- forces attempt n+1
+
+# Always preload software-factory first. Append reviewed coding specialties after
+# factory-coding, with a matching paths key and one sync_surface entry per skill.
+stage_skills:
+  triage:
+    - factory-triage
+  spec:
+    - factory-spec
+  coding:
+    - factory-coding
+  review:
+    - factory-review
+  review-recheck:
+    - factory-review
+  adversary:
+    - factory-adversary
 
 # Labels a stage in flight carries; the scan skips items holding one.
 working_labels:

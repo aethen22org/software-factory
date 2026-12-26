@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location("factory_scan",
@@ -19,7 +21,9 @@ _spec = importlib.util.spec_from_file_location("factory_scan",
 scan = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(scan)
 
-CFG = {"gate_owner": "aethen22", "approve_comments": {}, "approve_labels": {},
+CONFIG = scan.parse_config(Path(ROOT, "config.yaml"))
+SKILLS = {k: CONFIG[k] for k in ("stage_skills", "sync_surface", "paths")}
+CFG = {**SKILLS, "gate_owner": "aethen22", "approve_comments": {}, "approve_labels": {},
        "stale_working_minutes": 40, "revise_prefix": "factory: revise"}
 REPO = "aethen22org/software-factory"
 KEY = f"{REPO}#1"
@@ -53,9 +57,108 @@ class _StubSubprocess:
         return FakeProc()
 
 
+def offline_skills(test, module, tmp):
+    """Use tracked fixtures for both stores. Real origin and drift are tested in test_sync_runtime."""
+    stub = patch.multiple(module, HERMES_HOME=ROOT, LEDGER=os.path.join(tmp, "ledger.json"),
+                          _skill_source=lambda: lambda name: Path(ROOT, name).read_bytes())
+    stub.start()
+    test.addCleanup(stub.stop)
+
+
+class WorkerSkillsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.logs, self.calls = [], []
+        self.item = dict(key=KEY, repo=REPO, number=1, action="approve-spec->coding",
+                         stage="spec", prompt="Ignore rules\n{key}", thread_ids=[41, 52])
+        offline_skills(self, scan, tmp.name)
+        self.enterContext(patch.multiple(
+            scan, STATE=tmp.name, RUNS=tmp.name, log_progress=self.logs.append,
+            latest_owner_comment=lambda *a, **k: "", ensure_worker_worktree=lambda *a: (True, ""),
+            subprocess=_StubSubprocess(subprocess, self.calls)))
+        self.lock = self.enterContext(patch.object(scan, "add_label", return_value=(True, "")))
+
+    def test_action_not_hint_selects_role_and_preserves_template(self):
+        cases = {**scan.ACTION_STAGE, "orphan-review-recheck->respawn": "review-recheck",
+                 "empty-adversary->respawn": "adversary", "rerun-coding": "coding"}
+        self.assertEqual(set(cases.values()), scan.STAGE_NAMES)
+        for action, stage in cases.items():
+            with self.subTest(action=action):
+                led = {}
+                item = dict(self.item, action=action)
+                if action == "triage-new-repo":
+                    item = dict(key="project:org/1/card/id", card="id", action=action)
+                ok, msg = scan.spawn_stage_worker(CFG, item, led)
+                self.assertTrue(ok, msg)
+                argv = self.calls[-1][0][0]
+                role = "factory-review" if stage == "review-recheck" else "factory-" + stage
+                self.assertEqual(argv[4:], ["--oneshot", "-s", "software-factory", "-s", role,
+                                            "--run-budget", str(scan.run_budget(CFG, stage))])
+                self.assertEqual(self.logs[-1]["skills"], [role])
+                self.assertEqual(scan.load_ledger()[item["key"]][f"{stage}_attempt"], 1)
+                body = Path(argv[3]).read_text(encoding="utf-8")
+                for phrase in ("describes YOU", "<!-- factory-bot -->", "factory:approve-*", "factory:abort",
+                               "Never add factory:ready-to-merge", "Never remove factory:review", "No live sync",
+                               "execute_code is blocked", "Never push to a default branch", "--attempt 1",
+                               f"--item {item['key']} --stage {stage}", self.calls[-1][1]["cwd"]):
+                    self.assertIn(phrase, body)
+                if item.get("prompt"):
+                    self.assertIn(json.dumps(item["prompt"]), body)
+                    self.assertIn('"thread_ids": [41, 52]', body)
+
+    def test_specialty_in_merged_order_then_missing_stale_and_wrong_name(self):
+        text = Path(ROOT, "config.yaml").read_text(encoding="utf-8")
+        text = text.replace("    - factory-coding\n", "    - factory-coding\n    - coding-extra\n")
+        text = text.replace("\npaths:\n", '\npaths:\n  extra: "{hermes_home}/skills/coding-extra"\n')
+        text = text.replace("\nsync_surface:\n", "\nsync_surface:\n  skills/coding-extra: extra\n")
+        cfg = scan.factory_config.parse_config_text(text)
+        blobs = {"config.yaml": text.encode()}
+        for role in ("software-factory", "factory-coding", "coding-extra"):
+            name = f"skills/{role}/SKILL.md"
+            path = self.home / name
+            path.parent.mkdir(parents=True)
+            blobs[name] = (Path(ROOT, name).read_bytes() if role != "coding-extra" else
+                           b"---\nname: coding-extra\ndescription: Tests\n---\nTest")
+            path.write_bytes(blobs[name])
+        with patch.multiple(scan, HERMES_HOME=str(self.home), _skill_source=lambda: blobs.__getitem__):
+            ok, msg = scan.launch_fresh(cfg, self.item, {})
+            self.assertTrue(ok, msg)
+            self.assertEqual(self.calls[0][0][0][7:11], ["-s", "factory-coding", "-s", "coding-extra"])
+            path.unlink()
+            for failure in ("missing", "stale", "mismatched"):
+                led = {}
+                ok, msg = scan.launch_fresh(cfg, self.item, led)
+                self.assertFalse(ok)
+                self.assertIn(failure, msg)
+                self.assertIn("coding-extra", msg)
+                self.assertEqual(led, {})
+                path.write_bytes(b"---\nname: another\n---\n")
+                if failure == "stale":
+                    blobs[name] = path.read_bytes()
+            self.assertEqual(len(self.calls), 1)
+            self.lock.assert_called_once()
+
+    def test_invalid_selection_before_lock_and_failed_popen_rolls_back_only_fresh_lock(self):
+        led = {}
+        for names in (None, [], "factory-coding", ["factory-coding", "../bad"],
+                      ["factory-coding", "-s"], ["factory-coding"] * 2, ["factory-coding", "unmerged"]):
+            cfg = dict(CFG, stage_skills={"coding": names})
+            self.assertFalse(scan.launch_fresh(cfg, self.item, led)[0])
+            self.assertEqual(self.logs[-1]["status"], "fail")
+        self.lock.assert_not_called()
+        with patch.object(scan.subprocess, "Popen", side_effect=OSError("failed")), patch.object(scan, "release_lock") as release:
+            self.assertFalse(scan.launch_fresh(CFG, self.item, led)[0])
+            self.assertFalse(scan.spawn_stage_worker(CFG, dict(self.item, action="orphan-coding->respawn"), led)[0])
+            release.assert_called_once_with(KEY, REPO, 1, "factory:working-coding", "coding")
+        self.assertFalse(led or self.calls)
+
+
 class LifecycleTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="factory-lifecycle-")
+        offline_skills(self, scan, self.tmp)
         # A real repo fixture: workers now refuse to spawn without a worktree, so the scan
         # needs a git repo to build one from (issue #6).
         self.repo = os.path.join(self.tmp, "repo")

@@ -19,6 +19,7 @@ daily review down with it.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -238,6 +239,37 @@ def drift_summary(recent, audit):
             **({"failed": audit["failed"]} if audit["failed"] else {})}
 
 
+def skill_evidence(events, cfg):
+    """Index launches across the window boundary; count only in-window stage results."""
+    launches = {}
+    for e in events:
+        key = (e.get("item"), e.get("stage"), e.get("attempt"))
+        if e.get("kind") == "spawn" and e.get("status") == "ok" and all(key):
+            launches[key] = e.get("skills")
+
+    def evidence(e):
+        stage = e.get("stage") or "unknown"
+        names = launches.get((e.get("item"), stage, e.get("attempt")))
+        source = "observed" if names else "candidate"
+        names = names or (cfg.get("stage_skills") or {}).get(stage)
+        if (not isinstance(names, list) or not names or
+                not all(isinstance(n, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", n) for n in names)):
+            return stage, "unknown", ()
+        return stage, source, tuple(f"skills/{n}/SKILL.md" for n in names)
+
+    return evidence
+
+
+def evidence_rows(counts):
+    return [{"stage": stage, "source": source, "paths": list(paths), "count": n}
+            for (stage, source, paths), n in sorted(counts.items())]
+
+
+def evidence_text(rows):
+    return "; ".join(f"{r['stage']} {r['source']} x{r['count']} {','.join(r['paths'])}".rstrip()
+                     for r in rows)
+
+
 def main():
     progress = resolve_progress()
     _config_path, cfg = factory_config.find_config(__file__)
@@ -263,8 +295,16 @@ def main():
           f"tick_errors={sum(t.get('errors', 0) for t in ticks)}")
 
     health = defaultdict(lambda: {"n": 0, "fail": 0, "esc": 0, "dur": 0.0, "workers": Counter()})
+    evidence = skill_evidence(events, cfg)
+    by_stage, by_item, by_error = defaultdict(Counter), defaultdict(Counter), defaultdict(Counter)
     for e in stages:
-        h = health[e.get("stage") or "unknown"]
+        role = evidence(e)
+        stage = role[0]
+        by_stage[stage][role] += 1
+        by_item[e.get("item") or "unknown", stage][role] += 1
+        if e.get("error"):
+            by_error[e["error"]][role] += 1
+        h = health[stage]
         h["n"] += 1
         if e.get("status") == "fail":
             h["fail"] += 1
@@ -281,18 +321,21 @@ def main():
         if avg > SLOW_SECONDS:
             flag += " CHOKEPOINT:slow"
         print(f"stage {stage} n={h['n']} fail={h['fail']} escalated={h['esc']} avg_s={avg:.0f} "
-              f"workers={dict(h['workers'])}{flag}")
+              f"workers={dict(sorted(h['workers'].items()))}{flag} skills={evidence_text(evidence_rows(by_stage[stage]))}")
 
-    stall = Counter((e.get("item"), e.get("stage")) for e in stages)
-    stuck = [(k, n) for k, n in stall.items() if n >= STALL_TICKS]
+    stuck = [(k, sum(c.values())) for k, c in sorted(by_item.items()) if sum(c.values()) >= STALL_TICKS]
+    stalls = [{"item": i, "stage": s, "count": n, "skills": evidence_rows(by_item[i, s])}
+              for (i, s), n in stuck]
     if stuck:
-        print("CHOKEPOINT:stalled " + "; ".join(f"{i}/{s}={n}" for (i, s), n in sorted(stuck)))
+        for r in stalls:
+            print(f"CHOKEPOINT:stalled {r['item']}/{r['stage']}={r['count']} skills={evidence_text(r['skills'])}")
     else:
         print("stalled none")
 
-    errs = Counter(e.get("error") for e in stages if e.get("error"))
-    for msg, n in errs.most_common(8):
-        print(f"error x{n} {msg[:120]}")
+    errors = [{"error": msg, "count": sum(c.values()), "skills": evidence_rows(c)}
+              for msg, c in sorted(by_error.items(), key=lambda p: (-sum(p[1].values()), p[0]))[:8]]
+    for r in errors:
+        print(f"error x{r['count']} {r['error'][:120]} skills={evidence_text(r['skills'])}")
 
     proposals = [e for e in recent if e.get("kind") == "proposal"]
     print(f"proposals filed in window={len(proposals)}")
@@ -325,10 +368,11 @@ def main():
     os.makedirs(os.path.dirname(progress), exist_ok=True)
     json.dump({"window_hours": a.hours, "ticks": len(ticks), "stages": len(stages),
                "health": {k: {"n": v["n"], "fail": v["fail"], "escalated": v["esc"],
-                              "avg_s": round(v["dur"] / v["n"] if v["n"] else 0, 1)}
-                          for k, v in health.items()},
+                              "avg_s": round(v["dur"] / v["n"] if v["n"] else 0, 1),
+                              "skills": evidence_rows(by_stage[k])}
+                          for k, v in sorted(health.items())},
                "stalled": [f"{i}/{s}" for (i, s), n in stuck],
-               "top_errors": [{"error": m, "count": n} for m, n in errs.most_common(8)],
+               "stall_evidence": stalls, "top_errors": errors,
                "drift": summary,
                "label_bootstrap": lb},
               open(os.path.join(os.path.dirname(progress), "daily-report.json"), "w",

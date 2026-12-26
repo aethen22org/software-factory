@@ -46,7 +46,7 @@ Two parts: what is already set (verified against GitHub, below), and what only y
 4. Spec stage writes the spec comment + `docs/specs/issue-N.md`, then `factory:spec-approval`. You approve or revise.
 5. Coding: branch `factory-<repo>-<issue>`, PR opened, `factory:coding` then `factory:review`.
 6. Review ↔ adversary loop. If a thread reaches 3 reviewer turns, `factory:escalated` + a comment mentioning you, and that PR stops.
-7. You add `factory:approve-merge` → squash-merge (needs green `gh pr checks`), issue closed, card to `Done`, `factory:done`.
+7. You add `factory:approve-merge` → rebase only on the checked PR head (green checks, clean, no open threads). After GitHub confirms the landing tip: issue closed, `factory:done`, card to `Done`.
 
 Anyone else's issue: post exactly `I accept this, software factory start working` on it before anything happens.
 
