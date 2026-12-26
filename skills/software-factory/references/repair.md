@@ -27,6 +27,7 @@ and **end the attempt**. Never reuse green results or an approval from H.
 
 Review and adversary on N must each verify the current PR head, deliver their own PR evidence,
 then post a separate issue receipt with first line `Factory review: N=<oid>` or
-`Factory adversary: N=<oid>` respectively, a link to that evidence and the final bot marker.
+`Factory adversary: N=<oid>` respectively, second line `Attempt <attempt>: PR #<number>`,
+then a link to that evidence and the final bot marker, just as on an ordinary review.
 The tick checks the reports in order, threads, and fresh readiness. Request a new owner
 approval only after this sequence. A missing report or moved head blocks the merge.

@@ -11,7 +11,7 @@ the tick's process group, and records the run in `state/ledger.json`.
 | pid dead + footer + deliverable | `collect-<stage>` — read the output and advance |
 | pid dead + footer, deliverable missing | `empty-<stage>->respawn` — respawn the same stage |
 | pid dead, no footer | `orphan-<stage>->respawn` — killed mid-tool-call |
-| `<stage>_attempt` > 5 | `cap-<stage>->factory:blocked` (orchestrator labels blocked and pings) |
+| `<stage>_attempt` > `max_stage_attempts` (default 5) | `cap-<stage>->factory:blocked` (orchestrator labels blocked and pings) |
 | no `run_started_at`, pid alive | `stale-<stage>->factory:blocked` after `stale_working_minutes` |
 
 ## One launcher for every attempt
@@ -32,10 +32,26 @@ then separate `-s <role>` arguments in order. Only successful launches record ro
 `kind=spawn` and spend an attempt. A failed launch rolls back only a newly acquired lock;
 existing retry locks stay. Report missing or stale skills to the orchestrator; never self-install.
 
+An attempt count is not a handoff. After verifying the PR artifact, coding, review and
+adversary post an issue receipt: `Factory <stage>: N=<full oid>` on line one,
+`Attempt <attempt>: PR #<number>` on line two, then the evidence link and final bot marker.
+The scan checks the author, creation time against that stage's `review_runs` start, attempt,
+PR and head again at pending launch and before landing. Review and adversary also need a
+matching `COMMENTED` PR report with those first two lines, submitted on that commit during
+the run and before the issue receipt. Pending handoffs use `reviews` on the PR listing.
+Readiness and landing reuse the paginated REST reviews read for verdicts, without a second
+thread read. A new coding run resets downstream
+clocks, not attempt budgets. A follow-up push requires both verdicts on the new tip.
+
 `repair-required` is not a launch action. Request an authorized coding/adversary rerun and
 follow [conflict repair](../skills/software-factory/references/repair.md). The worker ends
 after a verified leased push and marked report. Review and adversary must report on the new
 head before fresh readiness and owner approval. Only the orchestrator can land a PR by rebase.
+
+The orchestrator checkpoints `landing` before the merge can auto-close the issue. Subsequent
+ticks revisit that exact issue even when absent from the open listing. `resume-landing` may
+only confirm the recorded PR and finish teardown, never issue a merge. Failed confirmation
+or teardown keeps the record out of the closed-issue purge until completion.
 
 ## Attempts are per stage
 
@@ -64,7 +80,8 @@ path verifies the real artifact:
 | triage | `factory:awaiting-approval` is on the item |
 | spec | a `<!-- factory-bot -->` comment created at or after `run_started_at` |
 | coding | an open PR whose `headRefName` is the item's branch |
-| review / review-recheck / adversary | avoid duplicate thread posts; after repair, readiness also requires head-specific reports |
+| review | avoid duplicate reports; handoff separately requires run- and head-specific evidence |
+| review-recheck / adversary | one fresh bot-marked verdict report covers all IDs (including inline), with pushed descendant proof for fixes, or explicitly declares no findings |
 
 If the check cannot run (`gh` failure, missing `run_started_at`) it reports delivered, keeping the
 previous collect behaviour rather than respawning on an unverifiable state. `empty-<stage>->respawn`

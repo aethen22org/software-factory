@@ -9,16 +9,20 @@ Inputs: approved scope, PR head, reviewer report and all current inline threads.
 Check the issue branch and read the complete paginated discussion. An unreadable
 review is not an empty review: stop, report the missing input and log blocked.
 
-1. Test each claim against the spec and code. Reply in its thread with the evidence.
-   If a rebuttal holds, request withdrawal. Fix defended findings on the PR branch
+1. Test each claim against the spec and code. Cover all IDs, including inline IDs,
+   in one verdict report. Give evidence for withdrawals. Fix defended findings on the PR branch
    and add a regression test. Do not silently drop threads or mark your own fixes
    reviewed. Leave per-thread turn counting and escalation to the tick.
 2. Run the required tests and inspect the diff. Commit scoped fixes only, push
    normally and verify the resulting head. For a clean review still check the
    acceptance criteria independently and give evidence.
-3. Report each disposition, head, test results and outstanding decisions on the PR.
-   Verify the report before releasing only your working lock. For post-repair work
-   also post the shared procedure's issue receipt on success. On failure preserve
+3. Use `gh pr review --comment --body-file` for the PR report, giving each disposition,
+   head, tests and outstanding decisions. Start with `Factory adversary: N=<full resulting oid>`
+   and `Attempt <attempt>: PR #<number>` on separate lines. Include the shared query's
+   verdicts and push proof or `Factory findings:` alone if clean. After verifying complete
+   delivery, post an issue receipt with those same two lines, the PR report link and
+   final bot marker. Verify it
+   before releasing only your working lock. On failure omit the receipt, preserve
    work, log and name the blocker; do not claim clean delivery.
 
 Only for an authorized conflict repair, use the shared software-factory repair

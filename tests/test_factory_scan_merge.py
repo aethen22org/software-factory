@@ -12,10 +12,14 @@ comment (#20 review F2), so nothing here fakes them; the resolution blindness is
 an over-count instead.
 """
 import importlib.util
+import io
+import json
 import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 from tests.test_worker_lifecycle import CFG, KEY, REPO, _StubSubprocess, issue_item
@@ -35,11 +39,44 @@ OPEN = {"number": 7, "state": "OPEN", "headRefName": "factory-software-factory-1
         "headRefOid": HEAD, "baseRefName": "main", "isCrossRepository": False,
         "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}
 POLICY = {"rebaseMergeAllowed": True, "defaultBranchRef": {"name": "main"}}
+STAGES = ("coding", "review", "adversary")
+
+
+def review_entry(head=HEAD, **extra):
+    runs = {stage: {"started": f"2026-12-24T08:0{i}:00Z", "pr": 7, "head": head}
+            for i, stage in enumerate(STAGES)}
+    return {"branch": OPEN["headRefName"], "phase": "review", "review_runs": runs,
+            "run_started_at": runs["adversary"]["started"],
+            "coding_attempt": 1, "review_attempt": 1, "adversary_attempt": 1, **extra}
+
+
+def receipts(head=HEAD):
+    return [{"body": f"Factory {stage}: N={head}\nAttempt 1: PR #7\n"
+                     f"https://github.com/{REPO}/pull/7\n{scan.BOT_MARKER}",
+             "created_at": f"2026-12-24T08:0{i}:30Z", "user": {"login": "Aethen22"}}
+            for i, stage in enumerate(STAGES)]
+
+
+def reports(head=HEAD):
+    return [{"body": c["body"].replace(f"https://github.com/{REPO}/pull/7", "Clean; tests passed"),
+             "state": "COMMENTED", "submittedAt": c["created_at"], "author": c["user"],
+             "commit": {"oid": head}} for c in receipts(head)[1:]]
+
+
+OPEN["reviews"] = reports()
+
+
+def rest_reports(head=HEAD, verdict="Factory findings:"):
+    rows = [{"state": row["state"], "user": row["author"], "commit_id": row["commit"]["oid"],
+             "submitted_at": row["submittedAt"], "body": row["body"]} for row in reports(head)]
+    rows[-1]["body"] = rows[-1]["body"].replace("Clean; tests passed", verdict)
+    return rows
 
 
 class MergeFieldTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="factory-merge-fields-")
+        self.enterContext(patch.object(scan, "LEDGER", os.path.join(self.tmp, "ledger.json")))
         scan.REPO_ROOT = self.tmp
         scan.STATE = os.path.join(self.tmp, "state")
         scan.RUNS = os.path.join(self.tmp, "runs")
@@ -74,11 +111,12 @@ class MergeFieldTest(unittest.TestCase):
             if "api" in joined and "/pulls/" in joined and "/comments" in joined:
                 return self.thread_read
             if "/pulls/" in joined and "/reviews" in joined:
-                return reviews if reviews is not None else (True, [])
+                head = (prs or [OPEN])[0].get("headRefOid", HEAD)
+                return reviews if reviews is not None else (True, rest_reports(head))
             if "/events" in joined:
                 return True, (events if events is not None else [])
             if "/comments" in joined:
-                return True, (comments if comments is not None else [])
+                return True, (comments if comments is not None else receipts())
             if "repo view" in joined:
                 return policy if policy is not None else (True, POLICY)
             if args[-1] == scan.PR_FIELDS and "pr view" in joined:
@@ -215,7 +253,7 @@ class MergeFieldTest(unittest.TestCase):
         self.stub_gh([issue_item(1, labels)], events=self.gate_events(),
                      thread_read=(True, []), merge_commit={"mergeCommit": {"oid": SHA}})
         self.unpin_gate_verifier()
-        led = {KEY: {"phase": "await-merge", "branch": "factory-software-factory-1"}}
+        led = {KEY: review_entry(phase="await-merge", ready_head=HEAD)}
         ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), led)
         self.assertTrue(ok, msg)
         seq = self.calls_text()
@@ -259,13 +297,14 @@ class MergeFieldTest(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 self.gh_calls.clear()
                 self.stub_gh(**{"events": self.gate_events(), **kwargs})
-                ok, msg = scan.merge_stage(CFG_M, self.merge_item(BUILD + [scan.APPROVE_MERGE]), {})
+                led = {KEY: review_entry(ready_head=HEAD)}
+                ok, msg = scan.merge_stage(CFG_M, self.merge_item(BUILD + [scan.APPROVE_MERGE]), led)
                 self.assertFalse(ok, msg)
                 self.assertFalse(any(c[1:3] in (["pr", "merge"], ["issue", "close"]) for c in self.gh_calls))
                 self.assertFalse(self.label_adds)
 
     def test_missing_landing_tip_resumes_without_second_write(self):
-        led, item = {}, self.merge_item(BUILD + [scan.APPROVE_MERGE])
+        led, item = {KEY: review_entry(ready_head=HEAD)}, self.merge_item(BUILD + [scan.APPROVE_MERGE])
         self.stub_gh(events=self.gate_events(), merge_commit={"mergeCommit": None})
         self.assertFalse(scan.merge_stage(CFG_M, item, led)[0])
         self.assertFalse(self.label_adds)
@@ -276,23 +315,149 @@ class MergeFieldTest(unittest.TestCase):
         for command in ("merge", "checks"):
             self.assertEqual(sum(c[1:3] == ["pr", command] for c in self.gh_calls), 1)
 
+    def test_landing_survives_closed_issue_between_real_ticks(self):
+        # No scan_issues/load_ledger/merge_stage stubs. The second open listing is
+        # empty, and the closed listing invites a purge on BOTH ticks.
+        self.enterContext(patch.multiple(scan, resolve_locations=lambda: (CFG_M, {}),
+                                         repo_list=lambda cfg: ([REPO], []), _LIVENESS_CHANGED=[]))
+        labels = BUILD + [scan.APPROVE_MERGE]
+        for failure in ("tip", "done", "prune"):
+            with self.subTest(failure=failure):
+                self.gh_calls.clear()
+                self.logs.clear()
+                scan.save_ledger({KEY: review_entry(phase="await-merge", ready_head=HEAD)})
+                issues, prs = [issue_item(1, labels)], [OPEN]
+                gh = self.stub_gh(issues, events=self.gate_events(), prs=prs)
+                self.unpin_gate_verifier()
+                add = scan.add_label
+                closed = {**issue_item(1, labels), "state": "closed"}
+
+                def run(args, timeout=60):
+                    if args[:3] == ["gh", "pr", "merge"]:
+                        checkpoint = scan.load_ledger()[KEY]["landing"]
+                        self.assertEqual((checkpoint["pr"], checkpoint["head"]), (7, HEAD))
+                    if f"repos/{REPO}/issues?state=closed" in args:
+                        return True, [{"number": 1, "state": "closed"}]
+                    if args == ["gh", "api", f"repos/{REPO}/issues/1"]:
+                        return True, closed
+                    if issues and failure == "tip" and args[-1] == "mergeCommit":
+                        return True, {"mergeCommit": None}
+                    if issues and failure == "prune" and "--remove-label" in args:
+                        return False, "unavailable"
+                    return gh(args, timeout)
+
+                def add_label(repo, num, label):
+                    if issues and failure == "done" and label == scan.DONE:
+                        return False, "unavailable"
+                    closed["labels"].append({"name": label})
+                    return add(repo, num, label)
+
+                scan.run, scan.add_label = run, add_label
+                with redirect_stdout(io.StringIO()) as digest:
+                    scan.main()
+                    first = scan.load_ledger()[KEY]
+                    self.assertIn("landing", first)
+                    self.assertNotIn("merge_sha", first)
+                    self.assertEqual(scan.purge_closed(CFG_M, {KEY: dict(first, phase="blocked")},
+                                                       {KEY: "closed"}), [])
+                    issues.clear()
+                    prs[:] = [dict(OPEN, state="MERGED", mergeable="UNKNOWN")]
+                    scan.main()
+                self.assertIn(f"{KEY} await-merge resume-landing", digest.getvalue())
+                for oid in (HEAD, SHA):
+                    self.assertNotIn(oid, digest.getvalue())
+                pending = json.loads(Path(scan.STATE, "pending.json").read_text(encoding="utf-8"))
+                self.assertTrue(pending["merges"][0]["ok"], pending)
+                saved = scan.load_ledger()[KEY]
+                self.assertEqual((saved["phase"], saved["merge_sha"]), ("terminal", SHA))
+                self.assertNotIn("landing", saved)
+                for cmd in ("merge", "checks"):
+                    self.assertEqual(sum(c[1:3] == ["pr", cmd] for c in self.gh_calls), 1)
+                self.assertEqual(sum(c[1:3] == ["issue", "close"] for c in self.gh_calls),
+                                 0 if failure == "tip" else 1)
+                self.assertEqual(sum("--add-label" in c and scan.DONE in c for c in self.gh_calls), 1)
+                self.assertTrue(any("--remove-label" in c for c in self.gh_calls))
+                merges = [ev for ev in self.logs if ev["kind"] == "merge"]
+                self.assertEqual([ev["status"] for ev in merges], ["blocked", "ok"])
+                self.assertIn(f"sha={SHA}; checks=none-reported", merges[-1]["note"])
+
+    def test_pending_landing_never_authorizes_a_new_merge_or_another_pr(self):
+        item = dict(self.merge_item(BUILD), action="resume-landing", closed=True)
+        led = {KEY: {"landing": {"pr": 7, "head": HEAD, "submitted": True}}}
+        for pr in (OPEN, dict(OPEN, state="MERGED", number=9), dict(OPEN, state="MERGED", headRefOid=SHA)):
+            self.stub_gh(prs=[pr])
+            self.assertFalse(scan.merge_stage(CFG_M, item, led)[0])
+            self.assertIn("landing", led[KEY])
+        self.assertFalse(self.label_adds)
+        self.assertFalse(any(c[1:3] == ["pr", "merge"] or c[1] == "issue" for c in self.gh_calls))
+
+    def test_lockless_review_and_old_counters_never_advance_without_their_receipts(self):
+        issue = issue_item(1, [scan.REVIEW_LABEL])
+        coding, review, adversary = receipts()
+        for report in ([], [dict(review, user={"login": "other"})],
+                       [dict(review, created_at="2026-12-24T08:00:40Z", updated_at=review["created_at"])],
+                       [dict(review, body=review["body"].replace("Attempt 1", "Attempt 2"))],
+                       [dict(review, body=review["body"].replace("PR #7", "PR #9"))],
+                       [dict(review, body=review["body"].replace(scan.BOT_MARKER, ""))],
+                       [receipts(SHA)[1]]):
+            with self.subTest(report=report):
+                entry = review_entry(stage="review", lock=None)
+                self.stub_gh([issue], comments=[coding, *report, adversary])
+                _, work = scan.scan_issues(CFG_M, [REPO], {KEY: entry})
+                self.assertEqual([w["action"] for w in work], ["coding-delivered->review"])
+        self.stub_gh([issue], comments=[coding, review])
+        _, work = scan.scan_issues(CFG_M, [REPO], {KEY: review_entry()})
+        self.assertEqual([w["action"] for w in work], ["review-delivered->adversary"])
+        bare = {"coding_attempt": 3, "review_attempt": 4, "adversary_attempt": 1}
+        self.assertEqual(scan._next_review(CFG_M, bare, OPEN, receipts()), "none")
+        for missing in (None, [], [review, adversary]):
+            self.assertEqual(scan._next_review(CFG_M, review_entry(), OPEN, missing), "none")
+        self.assertFalse(self.label_adds)
+
+    def test_issue_receipts_cannot_replace_missing_or_wrong_pr_reports(self):
+        review, adversary = reports()
+        for missing in ([], [adversary], [dict(review, state="DISMISSED")],
+                        [dict(review, commit={"oid": SHA})], [dict(review, author={"login": "other"})],
+                        [dict(review, submittedAt="2026-12-24T08:00:00Z")],
+                        [dict(review, submittedAt="2026-12-24T08:02:31Z")],
+                        [dict(review, body=review["body"].replace("Attempt 1", "Attempt 2"))]):
+            with self.subTest(reviews=missing):
+                self.assertEqual(scan._next_review(CFG_M, review_entry(), dict(OPEN, reviews=missing), receipts()),
+                                 "coding-delivered->review")
+        self.assertEqual(scan._next_review(CFG_M, review_entry(), dict(OPEN, reviews=[review]), receipts()),
+                         "review-delivered->adversary")
+
+    def test_changed_head_invalidates_review_adversary_and_readiness(self):
+        entry = review_entry(ready_head=HEAD)
+        moved = dict(OPEN, headRefOid=SHA)
+        self.stub_gh([issue_item(1, [scan.REVIEW_LABEL])], prs=[moved])
+        _, work = scan.scan_issues(CFG_M, [REPO], {KEY: entry})
+        self.assertEqual([(w["action"], w["head"]) for w in work], [("coding-delivered->review", SHA)])
+        self.assertNotIn("ready_head", entry)
+        # Even a ready label and a fresh approval cannot stand in for the missing verdict.
+        self.stub_gh(events=self.gate_events(), comments=receipts()[:-1])
+        item = self.merge_item(BUILD + [scan.APPROVE_MERGE])
+        self.assertFalse(scan.merge_stage(CFG_M, item, {KEY: review_entry(ready_head=HEAD)})[0])
+        self.assertNotIn("pr merge", " ".join(self.calls_text()))
+        self.assertFalse(self.label_adds)
+
     def test_conflict_requires_new_head_and_ordered_reports(self):
-        entry = {"adversary_attempt": 1, "ready_head": HEAD}
+        entry = review_entry(SHA, ready_head=HEAD)
         self.stub_gh(prs=[{**OPEN, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}])
         action, _, _ = scan._review_gate(CFG_M, REPO, 1, [scan.REVIEW_LABEL], entry, "review")
         self.assertEqual(action, "repair-required")
         self.assertNotIn("ready_head", entry)
         self.assertFalse(self.label_adds)
-        new = {**OPEN, "headRefOid": SHA}
+        new = {**OPEN, "headRefOid": SHA, "reviews": reports(SHA)}
         comments = []
         self.assertEqual(scan._next_review(CFG_M, entry, new, comments), "repair-required")
-        for body, expected in ((f"Factory repair: H={HEAD} B={'c' * 40} N={SHA}\nTests passed: suite", "coding-delivered->review"),
-                               (f"Factory review: N={SHA}\nPR evidence", "review-delivered->adversary"),
-                               (f"Factory adversary: N={SHA}\nPR evidence", "")):
-            comments.append({"body": body + "\n" + scan.BOT_MARKER, "user": {"login": "Aethen22"},
-                             "created_at": "2026-12-24T10:00:00Z"})
+        rows = receipts(SHA)
+        rows[0]["body"] = f"Factory repair: H={HEAD} B={'c' * 40} N={SHA}\nTests passed: suite\n{scan.BOT_MARKER}"
+        for row, expected in zip(rows, ("coding-delivered->review", "review-delivered->adversary", "")):
+            comments.append(row)
             self.assertEqual(scan._next_review(CFG_M, entry, new, comments), expected)
-        self.stub_gh(events=self.gate_events(), comments=comments, prs=[new])
+        stale = [{**self.gate_events()[0], "created_at": "2026-12-24T07:00:00Z"}]
+        self.stub_gh(events=stale, comments=comments, prs=[new])
         self.assertFalse(scan.merge_stage(CFG_M, self.merge_item(BUILD + [scan.APPROVE_MERGE]), {KEY: entry})[0])
         self.assertNotIn("pr merge", " ".join(self.calls_text()))
 
@@ -300,21 +465,40 @@ class MergeFieldTest(unittest.TestCase):
         """#40 F1: an adversary fix pushed after the repair (N -> N2) is a descendant, not a
         new conflict. It must never ask for repair again - repair-pr.py refuses an up-to-date
         branch, so that request deadlocks - and it must not merge without head-specific proof."""
-        entry = {"repair": {"pr": OPEN["number"], "H": HEAD}, "adversary_attempt": 1}
+        entry = review_entry("d" * 40, repair={"pr": OPEN["number"], "H": HEAD})
         repaired = {**OPEN, "headRefOid": SHA}
-        descendant = {**OPEN, "headRefOid": "d" * 40}
+        descendant = {**OPEN, "headRefOid": "d" * 40, "reviews": reports("d" * 40)}
         comments = [{"body": f"Factory repair: H={HEAD} B={'c' * 40} N={SHA}\nTests passed: suite\n"
                              + scan.BOT_MARKER, "user": {"login": "Aethen22"},
-                     "created_at": "2026-12-24T10:00:00Z"}]
+                     "created_at": "2026-12-24T07:30:00Z"}]
         self.assertEqual(scan._next_review(CFG_M, entry, repaired, comments), "coding-delivered->review")
         self.assertEqual(scan._next_review(CFG_M, entry, descendant, comments), "coding-delivered->review")
-        for body, expected in ((f"Factory review: N={'d' * 40}\nPR evidence", "review-delivered->adversary"),
-                               (f"Factory adversary: N={'d' * 40}\nPR evidence", "")):
-            comments.append({"body": body + "\n" + scan.BOT_MARKER, "user": {"login": "Aethen22"},
-                             "created_at": "2026-12-24T11:00:00Z"})
+        for row, expected in zip(receipts("d" * 40)[1:], ("review-delivered->adversary", "")):
+            comments.append(row)
             self.assertEqual(scan._next_review(CFG_M, entry, descendant, comments), expected)
         # Evidence pinned to N2 never retires the older head: descendant proof is head-specific.
         self.assertEqual(scan._next_review(CFG_M, entry, repaired, comments), "coding-delivered->review")
+        # Exercise the real readiness and landing gates, not just the receipt parser.
+        fresh = [{**self.gate_events()[0], "created_at": "2026-12-24T12:00:00Z"}]
+        item = self.merge_item(BUILD + [scan.APPROVE_MERGE])
+        for missing in range(len(comments)):
+            partial = comments[:missing] + comments[missing + 1:]
+            self.stub_gh(events=fresh, comments=partial, prs=[descendant], final=(True, descendant))
+            incomplete = dict(entry, ready_head=descendant["headRefOid"])
+            self.assertFalse(scan.merge_stage(CFG_M, item, {KEY: incomplete})[0])
+        stale = [{**self.gate_events()[0], "created_at": "2026-12-24T07:00:00Z"}]
+        self.stub_gh(events=stale, comments=comments, prs=[descendant], final=(True, descendant))
+        scan._review_gate(CFG_M, REPO, 1, [scan.REVIEW_LABEL], entry, "review", comments=comments)
+        self.assertEqual(self.label_adds, [scan.READY_TO_MERGE])
+        self.assertEqual(entry["ready_head"], descendant["headRefOid"])
+        self.assertFalse(scan.merge_stage(CFG_M, item, {KEY: entry})[0])  # pre-repair gate
+        self.assertNotIn("pr merge", " ".join(self.calls_text()))
+        self.stub_gh(events=fresh, comments=comments, prs=[descendant], final=(True, descendant))
+        led = {KEY: entry}
+        ok, msg = scan.merge_stage(CFG_M, item, led)
+        self.assertTrue(ok, msg)
+        self.assertEqual(led[KEY]["merge_sha"], SHA)
+        self.assertEqual([c[5] for c in self.gh_calls if c[1:3] == ["pr", "merge"]], ["d" * 40])
 
     def test_repair_receipt_naming_the_original_head_is_rejected(self):
         """#40 F1 fail-closed: a receipt whose N equals H proves nothing was rewritten."""
@@ -330,7 +514,7 @@ class MergeFieldTest(unittest.TestCase):
         self.stub_gh([issue_item(1, labels)], events=self.gate_events(),
                      thread_read=(False, "gh api: HTTP 500"))
         self.unpin_gate_verifier()
-        led = {KEY: {"phase": "await-merge", "branch": "factory-software-factory-1"}}
+        led = {KEY: review_entry(phase="await-merge", ready_head=HEAD)}
         ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), led)
         self.assertFalse(ok)
         self.assertIn("review threads unreadable", msg)
@@ -347,7 +531,7 @@ class MergeFieldTest(unittest.TestCase):
         for reviews in ((False, "timeout"), (True, None), (True, "[]\n{}")):
             self.stub_gh(events=self.gate_events(), reviews=reviews)
             self.unpin_gate_verifier()
-            ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), {KEY: {}})
+            ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), {KEY: review_entry(ready_head=HEAD)})
             self.assertFalse(ok)
             self.assertIn("review bodies unreadable", msg)
             self.assertNotIn("pr merge", " ".join(self.calls_text()))
@@ -355,14 +539,11 @@ class MergeFieldTest(unittest.TestCase):
     def test_merge_reuses_spawn_head_to_retire_proved_fix(self):
         labels = BUILD + ["factory:approve-merge"]
         old, new = "a" * 40, "b" * 40
-        started = "2020-01-01T00:00:00Z"
         body = ("Factory findings: F10 file:1\nFactory verdict: F10 fixed\n"
-                f"Factory head: {new}\n{scan.BOT_MARKER}")
-        self.stub_gh(events=self.gate_events(), reviews=(True, [
-            {"state": "COMMENTED", "submitted_at": started, "body": body}]))
+                f"Factory head: {new}")
+        self.stub_gh(events=self.gate_events(), reviews=(True, rest_reports(new, body)))
         self.unpin_gate_verifier()
-        entry = {"branch": "factory-software-factory-1", "spawn_head": old,
-                 "run_started_at": started, "spawn_repo": REPO}
+        entry = review_entry(ready_head=new, spawn_head=old, spawn_repo=REPO)
         with patch.object(scan, "_remote_head", return_value=new), \
                 patch.object(scan, "_descendant", return_value=True) as ancestry:
             ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), {KEY: entry})
@@ -378,7 +559,7 @@ class MergeFieldTest(unittest.TestCase):
                                          {"id": 6, "in_reply_to_id": None,
                                           "path": "scripts/factory-scan.py", "line": 22}]))
         self.unpin_gate_verifier()
-        led = {KEY: {"phase": "await-merge", "branch": "factory-software-factory-1"}}
+        led = {KEY: review_entry(phase="await-merge", ready_head=HEAD)}
         ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), led)
         self.assertFalse(ok)
         self.assertIn("open review threads", msg)

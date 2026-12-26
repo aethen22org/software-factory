@@ -19,7 +19,7 @@ import tempfile
 import unittest
 
 from tests.test_worker_lifecycle import CFG, KEY, REPO, _StubSubprocess, issue_item, offline_skills
-from tests.test_factory_scan_merge import OPEN, POLICY, SHA
+from tests.test_factory_scan_merge import HEAD, OPEN, POLICY, SHA, receipts, rest_reports, review_entry
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location("factory_scan",
@@ -44,8 +44,6 @@ CFG_L = {**CFG,
                          "factory:escalated"]}
 BUILD = ["bugfix", "factory:review"]
 BRANCH = "factory-software-factory-1"
-REVIEW_RUN = {"phase": "review", "branch": BRANCH, "adversary_attempt": 1,
-              "run_started_at": "2020-01-01T00:00:00Z"}
 PR = [OPEN]
 GATE_EV = [{"event": "labeled", "label": {"name": "factory:approve-merge"},
             "actor": {"login": "Aethen22"}, "created_at": "2026-12-24T09:00:00Z"}]
@@ -101,24 +99,21 @@ class LabelLifecycleTest(unittest.TestCase):
             if "api" in joined and "/pulls/" in joined and "/comments" in joined:
                 return self.thread_read
             if "/pulls/" in joined and "/reviews" in joined:
-                return True, [{"submitted_at": "2020-01-01T00:00:00Z", "state": "COMMENTED",
-                               "body": "Factory findings:\n" + scan.BOT_MARKER}]
+                return True, rest_reports()
             if "issues?state=closed" in joined:
                 return True, (closed if closed is not None else [])
             if "api" in joined and "/events" in joined:
                 return True, (events if events is not None else [])
             if "api" in joined and "/comments" in joined:
-                return True, (comments if comments is not None else [])
+                return True, (comments if comments is not None else receipts())
             if "api" in joined and "[.labels[].name]" in joined:
                 return True, (issue_labels if issue_labels is not None else [])
             if "repo view" in joined:
                 return True, POLICY
             if "pr view" in joined and args[-1] == scan.PR_FIELDS:
-                return True, OPEN
-            if "pr view" in joined and "mergeable,mergeStateStatus" in joined:
                 if isinstance(self.mergeable, tuple):
                     return self.mergeable
-                return True, self.mergeable
+                return True, {**OPEN, **self.mergeable}
             if "pr view" in joined and "mergeCommit" in joined:
                 return True, {"mergeCommit": {"oid": SHA}}
             if "pr view" in joined and "state" in joined:
@@ -254,7 +249,7 @@ class LabelLifecycleTest(unittest.TestCase):
         self.stub_gh([issue_item(1, labels)], events=GATE_EV, thread_read=(True, []),
                      mergeable={"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"})
         scan.issue_events_actor_label = self.orig["issue_events_actor_label"]
-        led = {KEY: {"phase": "await-merge", "branch": BRANCH}}
+        led = {KEY: review_entry(phase="await-merge", ready_head=HEAD)}
         ok, msg = scan.merge_stage(CFG_L, self.merge_item(labels), led)
         self.assertTrue(ok, msg)
         seq = self.calls_text()
@@ -275,7 +270,7 @@ class LabelLifecycleTest(unittest.TestCase):
         self.stub_gh([issue_item(1, labels)], events=GATE_EV, thread_read=(True, []),
                      merge=(False, "gh pr merge is not allowed in cron approval mode"))
         scan.issue_events_actor_label = self.orig["issue_events_actor_label"]
-        led = {KEY: {"phase": "await-merge", "branch": BRANCH}}
+        led = {KEY: review_entry(phase="await-merge", ready_head=HEAD)}
         ok, msg = scan.merge_stage(CFG_L, self.merge_item(labels), led)
         self.assertFalse(ok)
         self.assertIn("refused", msg)
@@ -360,7 +355,7 @@ class LabelLifecycleTest(unittest.TestCase):
 
     # --- 6. C4: ready-to-merge needs clean mergeability AND a delivered adversary ------
     def test_ready_to_merge_requires_clean_and_adversary(self):
-        entry = dict(REVIEW_RUN)
+        entry = review_entry(pr=7)
         self.stub_gh(thread_read=(True, []),
                     mergeable={"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"})
         rok, add, reason = scan.ready_to_merge(CFG_L, REPO, 1, BUILD, entry)
@@ -368,7 +363,8 @@ class LabelLifecycleTest(unittest.TestCase):
         self.assertTrue(add, reason)
         self.assertIn("MERGEABLE/CLEAN", reason)
         self.assertIn(["gh", "pr", "view", "7", "--repo", REPO,
-                       "--json", "mergeable,mergeStateStatus"], self.gh_calls)
+                       "--json", scan.PR_FIELDS], self.gh_calls)
+        self.assertIn("mergeable,mergeStateStatus", scan.PR_FIELDS)
         for c in self.calls_text():
             self.assertNotIn("reviewThreads", c)       # GraphQL-only field, #20
             self.assertNotIn("mergeCommitSha", c)
@@ -409,7 +405,7 @@ class LabelLifecycleTest(unittest.TestCase):
     def test_scan_adds_ready_to_merge_once(self):
         self.stub_gh([issue_item(1, BUILD)], thread_read=(True, []),
                     mergeable={"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"})
-        led = {KEY: dict(REVIEW_RUN)}
+        led = {KEY: review_entry(pr=7)}
         lines, work = scan.scan_issues(CFG_L, [REPO], led)
         self.assertEqual(lines, [f"{KEY} review none"])       # digest says waiting, no action
         self.assertEqual(work, [])
@@ -430,7 +426,7 @@ class LabelLifecycleTest(unittest.TestCase):
     def test_ready_to_merge_absent_when_mergeability_unreadable(self):
         self.stub_gh([issue_item(1, BUILD)], thread_read=(True, []),
                     mergeable=(False, "gh pr view: HTTP 500"))
-        led = {KEY: dict(REVIEW_RUN)}
+        led = {KEY: review_entry(pr=7)}
         lines, _ = scan.scan_issues(CFG_L, [REPO], led)
         self.assertEqual(lines, [f"{KEY} review none"])
         self.assertEqual(self.label_adds, [])
@@ -444,7 +440,7 @@ class LabelLifecycleTest(unittest.TestCase):
                                          "path": "scripts/factory-scan.py", "line": 12,
                                          "body": "finding"},
                                         {"id": 102, "in_reply_to_id": 101, "body": "rebuttal"}]))
-        led = {KEY: {**REVIEW_RUN, "review_attempt": 1}}
+        led = {KEY: review_entry()}
         lines, work = scan.scan_issues(CFG_L, [REPO], led)
         self.assertEqual(lines, [f"{KEY} review adversary-delivered->recheck-review"])
         self.assertEqual(work[0]["action"], "adversary-delivered->recheck-review")
@@ -491,7 +487,7 @@ class LabelLifecycleTest(unittest.TestCase):
                     thread_read=(True, [{"id": 101, "in_reply_to_id": None,
                                          "path": "scripts/factory-scan.py", "line": 12,
                                          "body": "re-raised finding"}]))
-        led = {KEY: {**REVIEW_RUN, "finding_rounds": {"101": 4}}}  # limit is 3
+        led = {KEY: review_entry(finding_rounds={"101": 4})}  # limit is 3 -> round 4 escalates
         lines, _ = scan.scan_issues(CFG_L, [REPO], led)
         self.assertEqual(lines, [f"{KEY} review review-turns->escalated"])
         self.assertEqual(self.popen_calls, [])                 # no spawn past the budget
@@ -517,7 +513,7 @@ class LabelLifecycleTest(unittest.TestCase):
                                          "body": "re-raised finding"}]))
         # rounds are bumped at each spawn, so {"101": 3} means three rechecks already spent:
         # with `> limit` this still spawned a 4th recheck and escalated only at 4.
-        led = {KEY: {**REVIEW_RUN, "finding_rounds": {"101": 3}}}
+        led = {KEY: review_entry(finding_rounds={"101": 3})}
         lines, _work = scan.scan_issues(CFG_L, [REPO], led)
         self.assertEqual(lines, [f"{KEY} review review-turns->escalated"])
         self.assertEqual(self.popen_calls, [])
@@ -526,7 +522,7 @@ class LabelLifecycleTest(unittest.TestCase):
         self.assertEqual(scan.over_budget({"finding_rounds": {"101": 2}}, [101], 3), [])
         # Two spent rounds still get the third recheck, and only then escalate.
         self.label_adds = []
-        led2 = {KEY: {**REVIEW_RUN, "finding_rounds": {"101": 2}}}
+        led2 = {KEY: review_entry(finding_rounds={"101": 2})}
         _l2, work2 = scan.scan_issues(CFG_L, [REPO], led2)
         self.assertEqual([w["action"] for w in work2],
                          ["adversary-delivered->recheck-review"])
