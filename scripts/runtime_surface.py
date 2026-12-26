@@ -19,10 +19,19 @@ JOB_FIELDS = ("schedule_kind", "schedule_minutes", "schedule_expr", "schedule_di
 
 
 def normalize_prompt(text, repo_root=""):
-    """Normalize path spelling, not words or URL schemes. Do not expand arbitrary braces."""
-    text = text.replace("{repo_root}", str(repo_root)).replace("\\", "/")
-    text = re.sub(r"\b([A-Za-z]:)/{2,}", r"\1/", text)
-    text = re.sub(r"(?<![:/\s])/{2,}", "/", text)
+    """Normalize ABSOLUTE filesystem path spelling only (#35 F6).
+
+    Collapsing separators used to run over the whole prompt, so arithmetic like `x//2` hashed
+    the same as `x/2`, and two URL paths differing only by a doubled slash looked identical.
+    Only drive-letter spans (and spans rooted at the resolved repo root) are re-spelled; words,
+    schemes and URL paths keep their own bytes. Braces are never expanded arbitrarily.
+    """
+    text = text.replace("{repo_root}", str(repo_root))
+    patterns = [r"(?<![\w:/.-])[A-Za-z]:[\\/][^\s]*"]
+    if repo_root:
+        patterns.append(re.escape(str(repo_root)) + r"[^\s]*")
+    text = re.sub("|".join(patterns),
+                  lambda m: re.sub(r"/{2,}", "/", m.group(0).replace("\\", "/")), text)
     return "\n".join(line.rstrip() for line in text.splitlines()).rstrip()
 
 

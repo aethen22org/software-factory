@@ -70,6 +70,12 @@ class RuntimeSurfaceTest(unittest.TestCase):
         self.assertNotIn("example.org", str(compare()))
         self.assertEqual(surface.normalize_prompt(r"Go C:\\repo\\logs https://host/a"),
                          "Go C:/repo/logs https://host/a")
+        # F6 negatives: only absolute path spelling is re-spelled, never arithmetic or URL paths.
+        self.assertEqual(surface.normalize_prompt("divide x//2 by x/2"), "divide x//2 by x/2")
+        self.assertNotEqual(surface.normalize_prompt("https://host/a//b"),
+                            surface.normalize_prompt("https://host/a/b"))
+        self.assertNotEqual(surface.assert_cron_job({"job": job}, {"jobs": [dict(
+            job, prompt="divide x//2 by x/2")]}, "C:/repo"), [])
 
     def _audit(self, tmp):
         targets = {key: str(Path(tmp, path)) for key, path in surface.LIVE_STORES.items()}
