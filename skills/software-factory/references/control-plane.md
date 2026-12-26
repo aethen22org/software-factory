@@ -15,6 +15,7 @@
 | `approve_labels` / `revise_labels` / `abort_label` | tag gates per stage |
 | `approve_comments` / `revise_prefix` | exact comment gates |
 | `working_labels` | lock label per in-flight stage |
+| `stage_skills` | ordered lists of installed roles; prepend `software-factory` at launch, not in this map |
 | `max_review_turns` | reviewer turns per thread before escalation (3) — read by `factory-scan.py` (#23 C5) |
 | `keep_labels` | labels a transition never prunes (#23 C3); `complexity-*` and a live `factory:working-*` lock label are kept by prefix too |
 | `sync_surface` | repo prefix -> destination key from `paths:`: exactly what `sync-runtime.py` installs (#27 §1). Optional — missing/empty falls back to `factory_config.DEFAULT_SYNC_SURFACE` (`scripts`, `skills/software-factory`). Sorted by prefix, so every report line stays byte-stable across ticks. |
@@ -69,7 +70,14 @@ rerun request (#27 adversary F2).
 reverts it. Sync generates `$HERMES_HOME/scripts/factory-config.yaml` from the merged
 `config.yaml`; never commit the marker. Unmapped files stay owner-owned.
 
-`daily-review.py` runs `--check` in a child, prints `declared_surface install=5 assert=3`
+Five separate directories install `factory-triage`, `factory-spec`, `factory-coding`,
+`factory-review` (also recheck) and `factory-adversary`. For a specialty, add the tracked
+skill, a dedicated `paths` key, its own `sync_surface` entry and its name after `factory-coding`.
+The scanner verifies each skill against origin's merged default at launch. Only use
+`factory-scan.py --launch-pending '<key>' '<action>'` for an outstanding handoff in
+`state/pending.json`; never relaunch `spawned` items or compose a prompt in cron.
+
+`daily-review.py` runs `--check` in a child, prints `declared_surface install=10 assert=3`
 and the diagnostics above. `daily-report.json` counts `drift.pending_user_decisions` once
 per path across live findings and in-window drift rows, honoring the latest answer. An
 audit failure is visible, not fatal.
@@ -87,7 +95,7 @@ Phase: `factory:queued`, `factory:waiting-acceptance`, `factory:triage`, `factor
 Locks: `factory:working-triage`, `factory:working-spec`, `factory:working-coding`, `factory:working-review`, `factory:working-adversary`, `factory:working-review-recheck`.
 Gates (you only): `factory:approve-triage`, `factory:approve-spec`, `factory:approve-merge`, `factory:revise-triage`, `factory:revise-spec`, `factory:abort`.
 
-**The reviewer recheck has no phase label (#23 F3).** There is no `factory:review-recheck`: nothing ever wrote it, and it is not in the repo's label inventory, so `gh issue edit --add-label` cannot create it and a detached worker cannot create labels at all (raw `gh api` POST is refused). The stage exists only as its lock `factory:working-review-recheck`, which reads as the phase `review-recheck-in-flight`; after the recheck worker finishes the item reads as `factory:review` again, which is where the ready-to-merge check and the next recheck both live. `config.yaml working_labels.review-recheck` is therefore the only config key for that stage.
+**The reviewer recheck has no phase label (#23 F3).** There is no `factory:review-recheck`. Its lock `factory:working-review-recheck` reads as `review-recheck-in-flight`; after the recheck the issue reads as `factory:review` again. `working_labels.review-recheck` is distinct, while `stage_skills.review-recheck` shares the review role.
 
 Labels must already exist in a watched repo for a transition to apply them: `gh issue edit --add-label` silently fails for a label the repo does not have, and `add_label()` (`scripts/factory-scan.py:306`) reports that failure rather than pretending success, so the item gets neither its lock nor its phase label. Creating them is a bootstrap/setup step owned by the orchestrator (`gh label create` — see "Working-label bootstrap" at the end of this file), never a worker's porcelain: a detached worker cannot create labels, because `gh label create` is not approved worker porcelain and raw `gh api` POST/PUT/DELETE is refused in cron approval mode.
 
@@ -124,6 +132,8 @@ verbatim so a multi-word stage never collapses to `review` (#23 C5).
 | `await-triage-approval` + your `factory:revise-triage` | `revise-triage` |
 | `await-spec-approval` + your `factory:approve-spec` | `approve-spec->coding` |
 | `await-spec-approval` + your `factory:revise-spec` | `revise-spec` |
+| `review` + delivered coding or review | pending `coding-delivered->review` or `review-delivered->adversary` |
+| `review` or merge preflight + `CONFLICTING` / `DIRTY` | `repair-required`; see [repair](repair.md). No readiness or automated rewrite. |
 | `await-merge` + your `factory:approve-merge` (actor-verified) or the exact comment | `approve-merge->merge` — reachable because `ready-to-merge` outranks `factory:review`/`factory:coding` |
 | `review` + adversary delivered + 0 open threads + `MERGEABLE`/`CLEAN` | `none`; the tick adds `factory:ready-to-merge` once (#23 C4) |
 | `review` + adversary delivered + open threads | `adversary-delivered->recheck-review` (stage `review-recheck`, lock `factory:working-review-recheck`); past `max_review_turns` for a thread id → `review-turns->escalated`, no spawn (#23 C5) |
@@ -162,19 +172,21 @@ re-verifies mergeability, checks and threads independently before any merge writ
 ## Merge stage rules (`merge_stage`, orchestrator only)
 
 `approve-merge->merge` is never a detached worker: merge carries no lock label (it is not one of
-the six `working_labels`) and
-`spawn_stage_worker()` derives stages only from `orphan-`/`empty-`. A refused write is reported,
+the six `working_labels`) and has no role skill. A refused write is reported,
 never rerouted through a child.
 
 Steps, strictly in order (#13 s3/s5): re-verify the gate → find the PR by branch (`--state all`,
 so a merge whose confirmation or teardown failed is retried instead of reporting "no open PR") →
-read checks → read unresolved review threads → `gh pr merge --squash` (skipped when the PR is
-already `MERGED`) → confirm `state == MERGED` → close the issue → add `factory:done` → **only
+verify open same-repo factory branch, main base, allowed rebase, `MERGEABLE`/`CLEAN` →
+read checks and unresolved review threads → recheck the same head and state →
+`gh pr merge --rebase --match-head-commit <checked-head-oid> --repo <repo> <pr>` only.
+Already `MERGED` skips open-PR checks and the write. In both paths confirm `state == MERGED`
+and a usable `mergeCommit.oid` → close the issue → add `factory:done` → **only
 then** remove `factory:review`, `factory:ready-to-merge` and the consumed `factory:approve-merge`
 (one porcelain `gh issue edit`, `remove_labels()` — the single removal primitive, #23 C1/C2) →
 mirror the linked Projects card →
-log `kind=merge` with `merged pr=<n> sha=<mergeCommitSha>; checks=<none-reported|pass>;
-card=<done|none>` (`sha=none` when the sha is unreadable). The sha also goes into the ledger as
+log `kind=merge` with `merged pr=<n> sha=<landing-tip>; checks=<none-reported|pass|already-merged>;
+card=<done|none>`. Missing landing tip stops teardown; never substitute the PR head. The sha also goes into the ledger as
 `merge_sha`; it never enters the digest. Swapping the last two would leave a merged item
 `untracked` and re-queued into triage; leaving the labels (blocked path) keeps `await-merge`, so
 the next tick re-requests the same merge.
@@ -205,7 +217,7 @@ intact. Open review threads → `factory:escalated`, labels kept.
 - `$HERMES_HOME/scripts/daily-review.py` — daily job script
 - `$HERMES_HOME/skills/software-factory/SKILL.md` — loaded by both jobs
 - repo `state/ledger.json`, `state/pending.json`, `state/daily-report.json`, `runs/` — gitignored
-- repo `logs/progress.jsonl` — committed by the daily job
+- repo `logs/progress.jsonl` — local evidence; never push directly to the default branch
 
 ## Working-label bootstrap (`gh label create`, #28)
 

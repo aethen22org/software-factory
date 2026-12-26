@@ -14,6 +14,29 @@ the tick's process group, and records the run in `state/ledger.json`.
 | `<stage>_attempt` > 5 | `cap-<stage>->factory:blocked` (orchestrator labels blocked and pings) |
 | no `run_started_at`, pid alive | `stale-<stage>->factory:blocked` after `stale_working_minutes` |
 
+## One launcher for every attempt
+
+`stage_skills` in `config.yaml` maps triage, spec, coding, review and adversary to
+`factory-triage`, `factory-spec`, `factory-coding`, `factory-review` and `factory-adversary`.
+`review-recheck` also loads `factory-review` but has its own lock, attempts and thread budget.
+Add a specialty after `factory-coding` in its sequence, with a tracked `skills/<name>/SKILL.md`,
+one `sync_surface` prefix and its own `paths` destination. Never install the whole skills tree.
+
+The scan handles transitions, rechecks, forced reruns and orphan/empty retries. For a handoff
+in `state/pending.json` not already in `spawned`, the orchestrator calls
+`python scripts/factory-scan.py --launch-pending '<key>' '<action>'` with the exact pair.
+This rechecks the request before taking a lock. Never compose another prompt or start a
+second child. Every launch verifies installed bytes against the merged factory default,
+renders the shared `factory-worker` template with run data and passes `-s software-factory`
+then separate `-s <role>` arguments in order. Only successful launches record role names on
+`kind=spawn` and spend an attempt. A failed launch rolls back only a newly acquired lock;
+existing retry locks stay. Report missing or stale skills to the orchestrator; never self-install.
+
+`repair-required` is not a launch action. Request an authorized coding/adversary rerun and
+follow [conflict repair](../skills/software-factory/references/repair.md). The worker ends
+after a verified leased push and marked report. Review and adversary must report on the new
+head before fresh readiness and owner approval. Only the orchestrator can land a PR by rebase.
+
 ## Attempts are per stage
 
 Keys are `<stage>_attempt`, not a single `run_attempt`. A legacy entry's `run_attempt` counts
@@ -41,7 +64,7 @@ path verifies the real artifact:
 | triage | `factory:awaiting-approval` is on the item |
 | spec | a `<!-- factory-bot -->` comment created at or after `run_started_at` |
 | coding | an open PR whose `headRefName` is the item's branch |
-| review / adversary / merge | treated as delivered (findings are PR threads; a false respawn would double-post them) |
+| review / review-recheck / adversary | avoid duplicate thread posts; after repair, readiness also requires head-specific reports |
 
 If the check cannot run (`gh` failure, missing `run_started_at`) it reports delivered, keeping the
 previous collect behaviour rather than respawning on an unverifiable state. `empty-<stage>->respawn`

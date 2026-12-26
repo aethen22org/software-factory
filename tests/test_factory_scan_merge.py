@@ -29,7 +29,12 @@ _spec.loader.exec_module(scan)
 CFG_M = {**CFG, "approve_labels": {"merge": "factory:approve-merge"},
          "approve_comments": {"merge": "factory: approve merge"}}
 BUILD = ["bugfix", "factory:review", "factory:ready-to-merge"]
-SHA = "abcdef0123456789"
+SHA = "a" * 40
+HEAD = "b" * 40
+OPEN = {"number": 7, "state": "OPEN", "headRefName": "factory-software-factory-1",
+        "headRefOid": HEAD, "baseRefName": "main", "isCrossRepository": False,
+        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}
+POLICY = {"rebaseMergeAllowed": True, "defaultBranchRef": {"name": "main"}}
 
 
 class MergeFieldTest(unittest.TestCase):
@@ -55,7 +60,8 @@ class MergeFieldTest(unittest.TestCase):
             setattr(scan, name, value)
 
     def stub_gh(self, issues=None, comments=None, events=None, prs=None, state=None,
-                merge=None, thread_read=None, merge_commit=None, checks=None, reviews=None):
+                merge=None, thread_read=None, merge_commit=None, checks=None, final=None, policy=None,
+                reviews=None):
         """Fake gh. The api /pulls/<pr>/comments branch is matched BEFORE the generic
         /comments branch, and NOTHING here fakes reviewThreads or mergeCommitSha."""
         self.thread_read = thread_read if thread_read is not None else (True, [])
@@ -73,6 +79,10 @@ class MergeFieldTest(unittest.TestCase):
                 return True, (events if events is not None else [])
             if "/comments" in joined:
                 return True, (comments if comments is not None else [])
+            if "repo view" in joined:
+                return policy if policy is not None else (True, POLICY)
+            if args[-1] == scan.PR_FIELDS and "pr view" in joined:
+                return final if final is not None else (True, OPEN)
             if "pr view" in joined and "mergeCommit" in joined:
                 return True, self.merge_commit
             if "pr view" in joined and "state" in joined:
@@ -83,8 +93,7 @@ class MergeFieldTest(unittest.TestCase):
             if "pr merge" in joined:
                 return merge if merge is not None else (True, "")
             if "pr list" in joined:
-                return True, (prs if prs is not None else
-                              [{"number": 7, "headRefName": "factory-software-factory-1"}])
+                return True, (prs if prs is not None else [OPEN])
             if "/issues" in joined:
                 return True, (issues if issues is not None else [])
             return True, ""
@@ -211,7 +220,8 @@ class MergeFieldTest(unittest.TestCase):
         self.assertTrue(ok, msg)
         seq = self.calls_text()
         self.assertTrue(any("/events" in c for c in seq), seq)
-        self.assertTrue(any(c.startswith("gh pr merge --squash") for c in seq), seq)
+        self.assertEqual([c for c in self.gh_calls if c[:3] == ["gh", "pr", "merge"]],
+                         [["gh", "pr", "merge", "--rebase", "--match-head-commit", HEAD, "--repo", REPO, "7"]])
         i_merge = next(i for i, s in enumerate(seq) if "pr merge" in s)
         i_close = next(i for i, s in enumerate(seq) if "issue close" in s)
         i_done = next(i for i, s in enumerate(seq)
@@ -235,6 +245,56 @@ class MergeFieldTest(unittest.TestCase):
         for c in seq:
             self.assertNotIn("reviewThreads", c)
             self.assertNotIn("mergeCommitSha", c)
+
+    def test_no_write_when_preflight_is_uncertain(self):
+        for kwargs in ({"events": []}, {"policy": (False, "unavailable")},
+                       {"policy": (True, {**POLICY, "rebaseMergeAllowed": False})},
+                       {"prs": [{**OPEN, "isCrossRepository": True}]},
+                       {"prs": [{**OPEN, "baseRefName": "dev"}]},
+                       {"final": (True, {**OPEN, "headRefOid": "c" * 40})},
+                       {"final": (True, {**OPEN, "mergeable": "UNKNOWN"})},
+                       {"final": (False, "unavailable")}, {"checks": (False, "failed")},
+                       {"checks": (True, [{"bucket": "pending"}])},
+                       {"comments": [{"body": scan.BOT_MARKER, "created_at": "2026-12-24T09:00:00Z"}]}):
+            with self.subTest(kwargs=kwargs):
+                self.gh_calls.clear()
+                self.stub_gh(**{"events": self.gate_events(), **kwargs})
+                ok, msg = scan.merge_stage(CFG_M, self.merge_item(BUILD + [scan.APPROVE_MERGE]), {})
+                self.assertFalse(ok, msg)
+                self.assertFalse(any(c[1:3] in (["pr", "merge"], ["issue", "close"]) for c in self.gh_calls))
+                self.assertFalse(self.label_adds)
+
+    def test_missing_landing_tip_resumes_without_second_write(self):
+        led, item = {}, self.merge_item(BUILD + [scan.APPROVE_MERGE])
+        self.stub_gh(events=self.gate_events(), merge_commit={"mergeCommit": None})
+        self.assertFalse(scan.merge_stage(CFG_M, item, led)[0])
+        self.assertFalse(self.label_adds)
+        self.assertNotIn("issue close", " ".join(self.calls_text()))
+        self.stub_gh(events=self.gate_events(), prs=[{**OPEN, "state": "MERGED", "mergeable": "UNKNOWN"}])
+        self.assertTrue(scan.merge_stage(CFG_M, item, led)[0])
+        self.assertEqual(led[KEY]["merge_sha"], SHA)
+        for command in ("merge", "checks"):
+            self.assertEqual(sum(c[1:3] == ["pr", command] for c in self.gh_calls), 1)
+
+    def test_conflict_requires_new_head_and_ordered_reports(self):
+        entry = {"adversary_attempt": 1, "ready_head": HEAD}
+        self.stub_gh(prs=[{**OPEN, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}])
+        action, _, _ = scan._review_gate(CFG_M, REPO, 1, [scan.REVIEW_LABEL], entry, "review")
+        self.assertEqual(action, "repair-required")
+        self.assertNotIn("ready_head", entry)
+        self.assertFalse(self.label_adds)
+        new = {**OPEN, "headRefOid": SHA}
+        comments = []
+        self.assertEqual(scan._next_review(CFG_M, entry, new, comments), "repair-required")
+        for body, expected in ((f"Factory repair: H={HEAD} B={'c' * 40} N={SHA}\nTests passed: suite", "coding-delivered->review"),
+                               (f"Factory review: N={SHA}\nPR evidence", "review-delivered->adversary"),
+                               (f"Factory adversary: N={SHA}\nPR evidence", "")):
+            comments.append({"body": body + "\n" + scan.BOT_MARKER, "user": {"login": "Aethen22"},
+                             "created_at": "2026-12-24T10:00:00Z"})
+            self.assertEqual(scan._next_review(CFG_M, entry, new, comments), expected)
+        self.stub_gh(events=self.gate_events(), comments=comments, prs=[new])
+        self.assertFalse(scan.merge_stage(CFG_M, self.merge_item(BUILD + [scan.APPROVE_MERGE]), {KEY: entry})[0])
+        self.assertNotIn("pr merge", " ".join(self.calls_text()))
 
     def test_merge_stage_blocks_without_merge_when_threads_unreadable(self):
         labels = BUILD + ["factory:approve-merge"]
@@ -279,7 +339,7 @@ class MergeFieldTest(unittest.TestCase):
             ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), {KEY: entry})
         self.assertTrue(ok, msg)
         ancestry.assert_called_once_with(REPO, old, new)
-        self.assertIn("pr merge --squash", " ".join(self.calls_text()))
+        self.assertIn(f"pr merge --rebase --match-head-commit {new}", " ".join(self.calls_text()))
 
     def test_merge_stage_escalates_on_open_threads(self):
         labels = BUILD + ["factory:approve-merge"]

@@ -39,7 +39,9 @@ MERGE_EVENT = [{"event": "labeled", "label": {"name": "factory:approve-merge"},
 
 class RerunGateTest(unittest.TestCase):
     def setUp(self):
+        from tests.test_worker_lifecycle import offline_skills
         self.tmp = tempfile.mkdtemp(prefix="factory-rerun-")
+        offline_skills(self, scan, self.tmp)
         # A real git repo fixture: spawn_stage_worker() refuses to spawn without a worktree,
         # so the spawn-path test needs a repo to build one from (issue #6).
         self.repo = os.path.join(self.tmp, "repo")
@@ -289,6 +291,8 @@ class RevisionGateTest(unittest.TestCase):
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="factory-revise-")
+        from tests.test_worker_lifecycle import offline_skills
+        offline_skills(self, scan, tmp.name)
         self.addCleanup(tmp.cleanup)
         self.cfg = {**CFG_R, "approve_labels": {s: f"factory:approve-{s}" for s in self.WAIT},
                     "approve_comments": {"abort": "factory: abort", "merge": "factory: approve merge"}}
@@ -340,6 +344,36 @@ class RevisionGateTest(unittest.TestCase):
         self.assertEqual(pending["spawned"], [])
         self.assertEqual(self.children, [])
         return output.getvalue().encode(), pending["work"]
+
+    def test_pending_revision_revalidates_then_launches_once(self):
+        scan.save_ledger(self.led)
+        _, work = self.tick()
+        self.assertEqual(work[0]["handoff"], 2)
+
+        def gh(args, timeout=60):
+            if args == ["gh", "api", self.ISSUES + "/35"]:
+                return True, {**issue_item(35, self.labels), "state": "open"}
+            return self.gh(args, timeout)
+
+        def launch():
+            return scan.launch_pending(self.cfg, self.KEY, "revise-spec")
+
+        with patch.object(scan, "run", gh), patch.object(scan, "add_label", return_value=(True, "")) as lock:
+            body = self.command["body"]
+            self.command["body"] += " changed"
+            self.assertFalse(launch()[0])
+            lock.assert_not_called()
+            self.command["body"] = body
+            ok, msg = launch()
+            self.assertTrue(ok, msg)
+            self.assertFalse(launch()[0])
+            lock.assert_called_once_with(REPO, 35, "factory:working-spec")
+        self.assertEqual(len(self.children), 1)
+        argv = self.children[0][0][0]
+        self.assertEqual(argv[5:9], ["-s", "software-factory", "-s", "factory-spec"])
+        with open(argv[3], encoding="utf-8") as fh:
+            self.assertEqual(fh.read().count(self.NOTES), 1)
+        self.assertEqual(scan.load_ledger()[self.KEY]["spec_attempt"], 2)
 
     def check_action(self, expected):
         lines, work = scan.scan_issues(self.cfg, [REPO], self.led)

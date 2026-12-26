@@ -36,7 +36,8 @@ scan = _load("factory_scan", os.path.join(ROOT, "scripts", "factory-scan.py"))
 SYNC_SCRIPT = os.path.join(ROOT, "scripts", "sync-runtime.py")
 REPO = "aethen22org/software-factory"
 KEY = f"{REPO}#1"
-CFG = {"gate_owner": "aethen22", "default_branch": "main", "approve_comments": {},
+from tests.test_worker_lifecycle import SKILLS, offline_skills
+CFG = {**SKILLS, "gate_owner": "aethen22", "default_branch": "main", "approve_comments": {},
        "approve_labels": {}, "revise_prefix": "factory: revise", "stale_working_minutes": 40}
 
 # #35 F7: expected job shape, written independently of the files under test, so the fixture's
@@ -409,6 +410,7 @@ class _StubSubprocess:
 class WorkerWorktreeTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="fsf-wt6-")
+        offline_skills(self, scan, self.tmp)
         self.repo = make_repo(self.tmp)
         self.orig = {"REPO_ROOT": scan.REPO_ROOT, "STATE": scan.STATE, "RUNS": scan.RUNS,
                      "PROGRESS": scan.PROGRESS, "subprocess": scan.subprocess,
@@ -743,6 +745,7 @@ class HermesSurfaceTest(unittest.TestCase):
     definitions = ("runtime/cron-tick.yaml", "runtime/cron-daily-review.yaml",
                    "runtime/hermes-config.fragment.yaml")
     skill = ("skills/strata-first/SKILL.md", "skills/strata-first/scripts/strata.py")
+    roles = ("triage", "spec", "coding", "review", "adversary")
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="fsf35-")
@@ -759,7 +762,8 @@ class HermesSurfaceTest(unittest.TestCase):
         self.jobs = self.home / "cron/jobs.json"
 
     def fixture(self, omit=()):
-        for name in (*self.definitions, *self.skill, ".env.example", "config.yaml"):
+        role_files = [f"skills/factory-{role}/SKILL.md" for role in self.roles]
+        for name in (*self.definitions, *self.skill, *role_files, ".env.example", "config.yaml"):
             if name in omit:
                 continue
             path = self.src / name
@@ -812,6 +816,39 @@ class HermesSurfaceTest(unittest.TestCase):
         self.assertFalse((self.home / "scripts/alpha.py").exists())
         self.assertFalse((self.home / "scripts/factory-config.yaml").exists())
         self.assertFalse(self.progress.exists())
+
+    def test_installed_roles_pinned_to_remote_default(self):
+        self.fixture()
+        shared = "skills/software-factory/SKILL.md"
+        (self.src / shared).write_bytes(Path(ROOT, shared).read_bytes())
+        merge_fixture(self.repo)
+        extra = self.home / "skills/unrelated/SKILL.md"
+        extra.parent.mkdir(parents=True)
+        extra.write_bytes(b"not ours")
+        before = self.live.read_bytes(), self.jobs.read_bytes()
+        self.cli()
+        cfg = scan.parse_config(self.cfg)
+        for role in self.roles:
+            name = f"skills/factory-{role}/SKILL.md"
+            self.assertEqual((self.home / name).read_bytes(), self.blob(name))
+        name = "skills/factory-review/SKILL.md"
+        (self.src / name).write_bytes(b"unmerged review")
+        with mock.patch.multiple(scan, REPO_ROOT=self.repo, HERMES_HOME=str(self.home)):
+            for stage in scan.STAGE_NAMES:
+                names, template = scan.resolve_worker_skills(cfg, stage)
+                self.assertEqual(names, ["software-factory", *cfg["stage_skills"][stage]])
+                self.assertIn("describes YOU", template)
+            (self.home / name).write_bytes(b"unmerged review")
+            with self.assertRaisesRegex(ValueError, "factory-review: stale"):
+                scan.resolve_worker_skills(cfg, "review-recheck")
+            self.assertIn(name, self.cli("--check"))
+            self.cli()
+            self.assertEqual((self.home / name).read_bytes(), self.blob(name))
+            (self.home / shared).unlink()
+            with self.assertRaisesRegex(ValueError, "software-factory: missing"):
+                scan.resolve_worker_skills(cfg, "coding")
+        self.assertEqual(extra.read_bytes(), b"not ours")
+        self.assertEqual((self.live.read_bytes(), self.jobs.read_bytes()), before)
 
     def test_strata_skill_and_helper_install_separately(self):
         self.fixture()
@@ -913,6 +950,7 @@ class HermesSurfaceTest(unittest.TestCase):
             return git(ROOT, "show", "HEAD:" + name)
         cfg = sync_mod.factory_config.parse_config_text(head("config.yaml"))
         self.assertEqual(cfg["sync_surface"], dict(sync_mod.DEFAULT_SURFACE, **{
+            **{f"skills/factory-{s}": f"{s}_skill_dir" for s in self.roles},
             "skills/strata-first": "strata_skill_dir", "runtime": "factory_runtime",
             ".env.example": "factory_env_example"}))
         self.assertEqual(cfg["assert_surface"], {name: "live_jobs" if "cron-" in name else "live_config"
@@ -933,7 +971,7 @@ class HermesSurfaceTest(unittest.TestCase):
             lowered = job["prompt"].lower()
             if name == TICK_NAME:
                 self.assertIn("<!-- factory-bot -->", job["prompt"], name)
-            for phrase in (("git fetch origin", "merge --ff-only", "persist_on_release",
+            for phrase in (("git fetch origin", "merge --ff-only", "--launch-pending",
                            "never spawn a second worker", "run_budget_overrides")
                            if name == TICK_NAME else
                            ("daily-report.json", "never run sync-runtime.py --ping",

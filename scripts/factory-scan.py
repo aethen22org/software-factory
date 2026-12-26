@@ -19,6 +19,7 @@ host, and resolved paths appear only in failure messages, never in the digest.
 """
 import errno
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -26,6 +27,7 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import NamedTuple, Optional
 from urllib.parse import urlencode
 
@@ -195,12 +197,17 @@ PRUNE_ON_APPROVE_SPEC = ["factory:spec-approval", "factory:spec", APPROVE_SPEC]
 
 # Action -> the stage it drives. Multi-word stages are spelled out, never split on '-' (#23 C5).
 ACTION_STAGE = {
+    "triage-new-repo": "triage",
+    "coding-delivered->review": "review",
+    "review-delivered->adversary": "adversary",
     "start-triage": "triage",
     "kickoff->triage": "triage",
     "approve-triage->spec": "spec",
     "approve-spec->coding": "coding",
     "adversary-delivered->recheck-review": "review-recheck",
 }
+HANDOFFS = {"triage-new-repo", "revise-triage", "revise-spec",
+            "coding-delivered->review", "review-delivered->adversary"}
 TRANSITION_SPAWNS = ("start-triage", "kickoff->triage", "approve-triage->spec",
                      "approve-spec->coding", "adversary-delivered->recheck-review")
 
@@ -744,7 +751,7 @@ def _attempt_pids(entry, stage):
     for k, v in (entry.get("attempt_pids") or {}).items():
         if k.startswith(f"{stage}-") and v is not None:
             try:
-                by_attempt.setdefault(int(k.split("-")[1]), v)
+                by_attempt.setdefault(int(k[len(stage) + 1:]), v)
             except (IndexError, ValueError):
                 # Not a real attempt number. next_attempt() never returns 0, so bucketing a
                 # malformed key ("coding-x") at 0 invented an attempt the orchestrator never
@@ -832,9 +839,11 @@ def reverify_before_spawn(cfg, key, led, stage=None):
         return True, "no recorded worker"
     # Probe each DISTINCT pid once and hand the verdicts to the duplicate check instead
     # of re-probing the same handles (#12 F3).
-    states = {p: probe_pid(p) for p in set(_attempt_pids(entry, stage).values())}
+    states = {p: probe_pid(p) for p in set(cands)}
     live_att = _duplicate_attempts(entry, stage, states)
     if not live_att:
+        if any(state != PROBE_DEAD for state, _ in states.values()):
+            return False, "worker process live/unknown; spawn suppressed"
         # Every recorded pid for this stage died: nothing to suppress. max() over an empty
         # dict crashed the whole tick (ValueError: max() iterable argument is empty), seen
         # 2026-12-24T02:04Z on #9/#10/#12 with three dead spec workers.
@@ -893,6 +902,8 @@ def scan_issues(cfg, repos, led):
             # prune/stage/thread ids travel with the item (#23 C2/C3/C5); main() applies the
             # prune only after the transition's spawn actually succeeded.
             action, prune, stage, seen_threads = "none", [], None, None
+            entry = led.get(key, {})
+            snapshot = {}
             if phase == "await-owner-acceptance" and sig and sig[0] == "kickoff":
                 action, prune, stage = "kickoff->triage", PRUNE_ON_KICKOFF, "triage"
             elif phase == "queued" and same_login(author, gate_owner):
@@ -915,8 +926,10 @@ def scan_issues(cfg, repos, led):
                 # when the adversary defended findings (#23 C5). Reads only, never a digest line.
                 # #23 F3: `review-recheck` is not a phase - the stage is only ever
                 # `review-recheck-in-flight` (its lock), handled by the in-flight branch below.
-                action, stage, seen_threads = _review_gate(cfg, repo, num, labels,
-                                                           led.get(key, {}), phase)
+                action, stage, seen_threads = _review_gate(cfg, repo, num, labels, entry,
+                                                           phase, snapshot, comments)
+                if entry:
+                    led[key] = entry
             elif phase == "untracked":
                 action = "label-queue"
             else:
@@ -1065,7 +1078,9 @@ def scan_issues(cfg, repos, led):
                 work.append({"key": key, "repo": repo, "number": num, "phase": phase,
                              "action": action, "approved": approved, "signal": sig,
                              "approval_meta": approval_meta, "labels": labels,
-                             "stage": stage, "prune": prune, "thread_ids": seen_threads})
+                             "stage": stage, "prune": prune, "thread_ids": seen_threads,
+                             "pr": snapshot.get("number"), "head": snapshot.get("headRefOid"),
+                             "repair": entry.get("repair")})
     return lines, work
 
 
@@ -1201,7 +1216,7 @@ def worker_worktree(key):
     """runs/wt-<safe>, using the same slug as the prompt and output files. Normalised
     (#33): every caller - git worktree add/remove, ledger, os.path.exists - sees one
     forward-slash spelling, never the backslash form collect cannot read."""
-    safe = key.replace("/", "-").replace("#", "-")
+    safe = re.sub(r"[^A-Za-z0-9._-]", "-", key)
     return posix_path(os.path.join(RUNS, f"wt-{safe}")) if RUNS else ""
 
 
@@ -2010,7 +2025,106 @@ def rerun_consumed(cfg, repo, num, stage, labels, entry, signal_id):
     return rerun_delivered(cfg, repo, num, stage, labels, entry) is True
 
 
-def spawn_stage_worker(cfg, item, led):
+def _worker_stage(item):
+    action = item["action"]
+    if action in ("revise-triage", "revise-spec") and action == f"revise-{item.get('stage')}":
+        return item["stage"]
+    return stage_from_action(action)
+
+
+def _skill_source():
+    """Use the installer's remote authority, not HEAD, a tracking ref or a worker tree."""
+    spec = importlib.util.spec_from_file_location("factory_sync", Path(__file__).with_name("sync-runtime.py"))
+    sync = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sync)
+    branch, sha = sync.remote_head(REPO_ROOT)
+    if not branch or not sha:
+        raise ValueError("cannot verify factory origin HEAD")
+    return lambda name: sync._blob(REPO_ROOT, sha, name)
+
+
+def resolve_worker_skills(cfg, stage):
+    """Validate declarations and every installed byte against ONE merged snapshot."""
+    mapping = cfg.get("stage_skills")
+    names = mapping.get(stage) if isinstance(mapping, dict) else None
+    base = "factory-" + ("review" if stage == "review-recheck" else stage)
+    if not isinstance(names, list) or not names or names[0] != base:
+        raise ValueError(f"stage_skills must start with {base}")
+    skills = ["software-factory", *names]
+    for i, name in enumerate(skills):
+        if (not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", name)
+                or name in skills[:i]):
+            raise ValueError(f"invalid or repeated skill {name!r}")
+    blob = _skill_source()
+    merged = factory_config.parse_config_text(blob("config.yaml").decode("utf-8"))
+    if (not factory_config.is_factory_config(merged) or
+            names != (merged.get("stage_skills") or {}).get(stage)):
+        raise ValueError(f"unmerged stage_skills for {base}")
+    home = Path(HERMES_HOME).resolve()
+    for name in skills:
+        prefix = f"skills/{name}"
+        dest = (cfg.get("sync_surface") or {}).get(prefix)
+        expected = "{hermes_home}/" + prefix
+        if (not dest or dest != (merged.get("sync_surface") or {}).get(prefix)
+                or any((c.get("paths") or {}).get(dest) != expected for c in (cfg, merged))):
+            raise ValueError(f"{name}: missing or mismatched sync destination")
+        path = home / prefix / "SKILL.md"
+        if path.resolve() != path or not path.is_file():
+            raise ValueError(f"{name}: missing or redirected SKILL.md")
+        content = path.read_bytes()
+        if content != blob(f"{prefix}/SKILL.md"):
+            raise ValueError(f"{name}: stale installed SKILL.md")
+        text = content.decode("utf-8").replace("\r\n", "\n")
+        front = re.match(r"---\n(.*?)\n---\n", text, re.S)
+        if not front or re.findall(r"^name: *([^\n]+)$", front[1], re.M) != [name]:
+            raise ValueError(f"{name}: mismatched skill front matter")
+        if name == "software-factory":
+            templates = re.findall(r"^```factory-worker\n(.*?)\n```$", text, re.M | re.S)
+            if len(templates) != 1 or not templates[0].strip():
+                raise ValueError("software-factory: expected one worker template")
+    return skills, templates[0]
+
+
+def _select_skills(cfg, key, stage):
+    try:
+        return resolve_worker_skills(cfg, stage), ""
+    except Exception as exc:  # an unreadable origin, declaration or installation stops just this item
+        msg = f"{stage} skill selection failed (software-factory / {stage}): {exc}"
+        print(f"SPAWN-FAIL {key} {msg}", file=sys.stderr)
+        log_progress({"kind": "spawn", "item": key, "stage": stage, "status": "fail",
+                      "worker": "none", "error": msg})
+        return None, msg
+
+
+def worker_prompt(template, cfg, item, entry, stage, attempt, worktree):
+    """Substitute data once. Only the shared, byte-verified skill supplies instructions."""
+    repo, num = item.get("repo"), item.get("number")
+    guidance = latest_owner_comment(repo, num, cfg.get("gate_owner", "aethen22"),
+                                    revise_prefix=cfg.get("revise_prefix", "factory: revise"),
+                                    rerun_prefix=cfg.get("rerun_prefix", "factory: rerun")) if repo else ""
+    revision = _revision_for_prompt(item, entry, stage, attempt)
+    retry = item["action"] in (f"orphan-{stage}->respawn", f"empty-{stage}->respawn")
+    scope = ""
+    if not revision and not entry.get("revise_owns_scope") and (
+            item["action"] == f"rerun-{stage}" or (retry and entry.get("stage") == stage
+                                                  and entry.get("rerun_stage", stage) == stage)):
+        scope = (entry.get("scope") or "").strip()
+    context = {k: item.get(k) or entry.get(k) for k in
+               ("project", "card", "branch", "pr", "head", "approved_scope", "artifacts", "repair")}
+    if repo:
+        context["branch"] = context["branch"] or f"factory-{repo.split('/')[-1]}-{num}"
+        context["spec"] = f"docs/specs/issue-{num}.md"
+    context["thread_ids"] = item.get("thread_ids") or (entry.get("thread_ids") if retry else None)
+    values = dict(key=item["key"], stage=stage, attempt=attempt, worktree=worktree,
+                  context=json.dumps({k: v for k, v in context.items() if v}, sort_keys=True),
+                  guidance=guidance, revision=revision, scope=scope,
+                  supplement=json.dumps(item["prompt"]) if item.get("prompt") else "")
+    return "\n".join(line.format(**values) for line in template.splitlines()
+                     if not any("{" + k + "}" in line and not values[k]
+                                for k in ("guidance", "revision", "scope", "supplement")))
+
+
+def spawn_stage_worker(cfg, item, led, selected=None):
     """Launch a detached stage worker that survives the tick.
 
     Doing this from the cron script instead of the agent removes the orphan class of
@@ -2018,8 +2132,8 @@ def spawn_stage_worker(cfg, item, led):
     session ends, which left locks pointing at dead pids. start_new_session + breakaway
     puts the child outside the gateway's process group.
     """
-    stage = item.get("stage") or stage_from_action(item["action"])
-    if not stage:
+    stage = _worker_stage(item)
+    if stage not in STAGE_NAMES:
         return False, "no stage"
     key = item["key"]
     entry = led.get(key, {})
@@ -2028,31 +2142,15 @@ def spawn_stage_worker(cfg, item, led):
     attempt = next_attempt(entry, stage)
     if attempt > max_attempts(cfg):
         return False, f"attempt cap reached ({attempt})"
-    safe = key.replace("/", "-").replace("#", "-")
+    if selected is None:
+        selected, msg = _select_skills(cfg, key, stage)
+        if not selected:
+            return False, msg
+    skills, template = selected
+    safe = re.sub(r"[^A-Za-z0-9._-]", "-", key)
     prompt_path = posix_path(os.path.join(STATE, f"{safe}-{stage}-{attempt}.prompt"))
     out_path = posix_path(os.path.join(RUNS, f"{safe}-{stage}-{attempt}.out"))
-    os.makedirs(STATE, exist_ok=True)
-    os.makedirs(RUNS, exist_ok=True)
     wt_path = worker_worktree(key)
-    revision = _revision_for_prompt(item, entry, stage, attempt)
-    notes = f"\nGate owner revision notes to implement:\n{revision}" if revision else ""
-    ctx = latest_owner_comment(item.get("repo", ""), item.get("number", 0),
-                               cfg.get("gate_owner", "aethen22"),
-                               revise_prefix=cfg.get("revise_prefix", "factory: revise"),
-                               rerun_prefix=cfg.get("rerun_prefix", ""))
-    if ctx:
-        notes += f"\nLatest owner comment on the issue (guidance, not a command):\n{ctx}"
-    scope = (entry.get("scope") or "").strip()
-    if (scope and not entry.get("revise_owns_scope") and not revision
-            and not item.get("action", "").startswith("approve-")):
-        notes += (f"\nScope this attempt to exactly: {scope}. Deliver every finding in that scope "
-                  f"in this attempt. Deferring part of it is a FAILED delivery: post "
-                  f"`Factory verdict: <id> deferred` only when you are blocked, and the tick will "
-                  f"respawn rather than collect it.")
-    identity = (
-        f"You are attempt {attempt} for stage {stage} for {key}. The ledger entry under "
-        f"state/ledger.json[\"{key}\"] describes YOU, including its pid - it is not an in-flight "
-        f"competitor. Do the stage work; never log \"skipped\" because of that entry.\n")
     ok, msg = reverify_before_spawn(cfg, key, led, stage)   # scan->spawn is not atomic
     if not ok:
         return False, msg                                   # no prompt file written yet
@@ -2063,8 +2161,6 @@ def spawn_stage_worker(cfg, item, led):
         log_progress({"kind": "worktree", "item": key, "stage": stage, "status": "fail",
                       "worker": "none", "error": wt_msg})
         return False, f"worktree unavailable: {wt_msg}"
-    work_dir = posix_path(wt_path)   # #33: ledger, spawn command and prompt share one spelling
-    prompt_dir = work_dir             # git-bash mangles backslashes in prompt text
     # #43 C1: push proof needs the remote head this attempt started from, read ONCE here with
     # git ls-remote (never inside the tick loop). Absent when unreadable -> delivery fails open.
     spawn_repo = item.get("repo") or key.rsplit("#", 1)[0]
@@ -2078,52 +2174,25 @@ def spawn_stage_worker(cfg, item, led):
         _flag_head_rewrite(entry, spawn_branch, old, spawn_head)
         _escalate_rewrite(key, entry, entry.get("lock"))
         return False, "branch history requires owner review"
-    label_policy = (
-        "\nLabel policy: never add, remove or re-add any factory:approve-* or factory:abort "
-        "label. Approvals belong to the gate owner alone. If you apply one, the next tick strips "
-        "it and escalates the item; your stage will not advance.")
-    # #23 C4: ready-to-merge is a gate the tick computes from mergeability + open threads.
-    ready_policy = ("\nNever add factory:ready-to-merge. The tick adds it only after the "
-                    "adversary delivered, gh reports mergeable=MERGEABLE with "
-                    "mergeStateStatus=CLEAN, and every finding has a terminal verdict.")
-    # #43 C1/C3: delivery is judged on machine-readable verdicts, never on prose.
-    verdict_policy = ""
-    status = "ok"
-    if stage in ("adversary", "review-recheck"):
-        status = "<status>"
-        verdict_policy = ("\nVerdict contract (#43 C1): use gh pr review --comment --body-file "
-                          "to publish one fresh bot-marked report covering all outstanding IDs, "
-                          "including inline IDs. If none, write `Factory findings:` alone. Include one "
-                          "machine-readable line per finding id - `Factory verdict: <id> fixed`, "
-                          "`Factory verdict: <id> withdrawn`, or `Factory verdict: <id> deferred` "
-                          "- plus `Factory head: <sha>` naming the full pushed head whenever anything "
-                          "is fixed. A deferred verdict, a finding id with no verdict, or a fixed "
-                          "verdict with no pushed descendant head is a FAILED delivery: the tick "
-                          "respawns this stage instead of collecting it. Set <status> to fail "
-                          "on any such failure; use ok only for complete, verified delivery.")
-    elif stage == "review":
-        verdict_policy = ("\nFindings block (#43 C3): publish one bot-marked COMMENTED review "
-                          "with gh pr review --comment --body-file. Its body must carry "
-                          "`Factory findings: <id> <path>:<line>` for every finding, one id per "
-                          "finding, so the finding has identity and a recheck can retire it.")
-    base = (
-        f"Software Factory stage: {stage} for {key}.\n"
-        f"Read the issue with gh (labels and comments are the state), produce the stage output, "
-        f"post comments ending with <!-- factory-bot -->, update labels, then log the stage:\n"
-        f"python scripts/factory-log.py --item {key} --stage {stage} --status {status} --duration <s> --worker strata --attempt {attempt}\n"
-        f"Work only inside {prompt_dir}. Never push to a default branch. execute_code is blocked "
-        f"in unattended runs - use terminal and file tools.{label_policy}{ready_policy}{verdict_policy}{notes}")
-    body = identity + (item.get("prompt") or base)
-    with open(prompt_path, "w", encoding="utf-8") as fh:
-        fh.write(body)
     try:
-        proc = subprocess.Popen(
-            ["hermes", "chat", "--query-file", prompt_path,
-             "--oneshot", "-s", "software-factory", "--run-budget", str(run_budget(cfg, stage))],
-            stdout=open(out_path, "w", encoding="utf-8"), stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL, start_new_session=True, cwd=work_dir)
+        body = worker_prompt(template, cfg, item, entry, stage, attempt, wt_path)
+        os.makedirs(STATE, exist_ok=True)
+        os.makedirs(RUNS, exist_ok=True)
+        Path(prompt_path).write_text(body, encoding="utf-8")
+        argv = ["hermes", "chat", "--query-file", prompt_path, "--oneshot"]
+        for name in skills:
+            argv.extend(["-s", name])
+        argv.extend(["--run-budget", str(run_budget(cfg, stage))])
+        with open(out_path, "w", encoding="utf-8") as out:
+            started = utc_now()
+            proc = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, start_new_session=True, cwd=wt_path)
     except Exception as e:                                  # noqa: BLE001
-        return False, f"{type(e).__name__}: {e}"
+        msg = f"{type(e).__name__}: {e}"
+        log_progress({"kind": "spawn", "item": key, "stage": stage, "status": "fail",
+                      "worker": "none", "error": msg})
+        print(f"SPAWN-FAIL {key} {stage} {msg}", file=sys.stderr)
+        return False, msg
     attempt_pids = dict(entry.get("attempt_pids") or {})
     attempt_pids[f"{stage}-{attempt}"] = proc.pid
     if (item.get("action") == f"rerun-{stage}" and entry.get("revise_stage") == stage
@@ -2131,7 +2200,11 @@ def spawn_stage_worker(cfg, item, led):
         # A successful forced run supersedes the revision's clock. Its retries belong to
         # the rerun even when the next tick cannot read the command; a refusal changes nothing.
         entry["revise_attempt"] = None
-    entry.update({"phase": f"{stage}-in-flight", "lock": f"factory:working-{stage}",
+    if item["action"] == f"rerun-{stage}":
+        entry["rerun_stage"] = stage
+    if item.get("thread_ids") is not None:
+        entry["thread_ids"] = item["thread_ids"]
+    entry.update({"phase": f"{stage}-in-flight", "lock": None if item.get("card") else f"factory:working-{stage}",
                   f"{stage}_attempt": attempt, f"{stage.replace('-', '_')}_attempt": attempt,
                   "stage": stage,
                   "pid": proc.pid, "run_out": out_path,
@@ -2139,22 +2212,23 @@ def spawn_stage_worker(cfg, item, led):
                   "worktree": wt_path,
                   "key": key, "spawn_repo": spawn_repo, "branch": spawn_branch,
                   "spawn_head": spawn_head or "",
-                  "run_started_at": utc_now()})
+                  "run_started_at": started})
     led[key] = entry
+    save_ledger(led)
     log_progress({"kind": "spawn", "item": key, "stage": stage, "status": "ok",
-                  "worker": "strata", "attempt": attempt,
+                  "worker": "strata", "attempt": attempt, "skills": skills[1:],
                   "worktree": wt_path,
                   "note": f"detached attempt {attempt}, pid {proc.pid}"})
     return True, f"spawned {stage} attempt {attempt} pid {proc.pid}"
 
 
 # --- merge stage (orchestrator only) -----------------------------------------------------
-# Spec #13 s3/s5 fixes the teardown ORDER: verify -> squash-merge -> confirm MERGED -> close
+# Spec #13 s3/s5 fixes the teardown ORDER: verify -> rebase -> confirm MERGED and tip -> close
 # issue -> add factory:done -> only THEN remove factory:review + factory:ready-to-merge.
 # Removing the stage labels early would leave a merged item untracked and re-queued into triage;
 # leaving them (the blocked path) keeps await-merge, so the next tick re-requests this merge.
 # Merge is never a detached worker stage: no factory:working-merge lock exists and
-# spawn_stage_worker() derives stages only from orphan-/empty-. A refused write is reported,
+# merge is absent from STAGE_NAMES. A refused write is reported,
 # never rerouted through a child, which would be the same write by another route.
 
 
@@ -2188,8 +2262,9 @@ def merge_gate(cfg, repo, num, labels, gate_owner):
     approve_text = ((cfg.get("approve_comments") or {}).get("merge", "") or "").lower()
     label_ok, label_at = False, None
     ok, events = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/events",
-                                "--jq", '[.[] | select(.event=="labeled" or .event=="unlabeled")]'])
-    if not ok:
+                                "--jq", '[.[] | select(.event=="labeled" or .event=="unlabeled")]'],
+                               arrays_only=True)
+    if not ok or not all(isinstance(ev, dict) for ev in events):
         return False, f"events unreadable: {events}"
     for ev in events:
         if (ev.get("event") == "labeled"
@@ -2203,8 +2278,8 @@ def merge_gate(cfg, repo, num, labels, gate_owner):
     if approve_label not in (labels or []):
         label_ok, label_at = False, None      # a label the owner later removed does not approve
     comment_ok, comment_at = False, None
-    ok, comments = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
-    if not ok:
+    comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
+    if comments is None or not all(isinstance(c, dict) for c in comments):
         return False, f"comments unreadable: {comments}"
     bot_latest = None
     for c in comments:
@@ -2234,13 +2309,72 @@ def merge_gate(cfg, repo, num, labels, gate_owner):
         # postdates it, and that ordering cannot be established without a timestamp.
         # An unparsable/absent created_at must never read as an approval.
         return False, "approval signal has no timestamp; ordering unverifiable"
-    if bot_latest is not None and bot_latest > sig_at:
+    if any(BOT_MARKER in (c.get("body") or "") and not _signal_ts(c) for c in comments):
+        return False, "bot comment has no timestamp; ordering unverifiable"
+    if bot_latest is not None and bot_latest >= sig_at:
         return False, "bot comment postdates the approval"
     return True, ("approve-merge label by " + gate_owner if label_ok else
                   "approve-merge comment by " + gate_owner)
 
 
-def pr_for_issue(cfg, repo, num, entry):
+PR_FIELDS = "number,state,headRefName,headRefOid,baseRefName,isCrossRepository,mergeable,mergeStateStatus"
+
+
+def _oid(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{40}", value)) and value != "0" * 40
+
+
+def _open_identity(data, repo, num):
+    return (isinstance(data, dict) and data.get("state") == "OPEN" and data.get("baseRefName") == "main"
+            and data.get("isCrossRepository") is False and _oid(data.get("headRefOid"))
+            and data.get("headRefName") == f"factory-{repo.split('/')[-1]}-{num}")
+
+
+def _conflicting(data):
+    return data.get("mergeable") == "CONFLICTING" or data.get("mergeStateStatus") == "DIRTY"
+
+
+def _require_repair(key, entry, snapshot, stage):
+    """Record the original head. A later clean status alone cannot retire a conflict."""
+    entry["repair"] = {"pr": snapshot.get("number"), "H": snapshot.get("headRefOid")}
+    entry.pop("ready_head", None)
+    log_progress({"kind": "repair-required", "item": key, "stage": stage, "status": "blocked",
+                  "worker": "none", "note": "authorized coding/adversary rebase onto refreshed origin/main required"})
+
+
+def _next_review(cfg, entry, snapshot, comments):
+    """A repair consumes no review turn. Require ordered, head-specific delivery evidence."""
+    repair = entry.get("repair")
+    if not repair:
+        if not entry.get("adversary_attempt"):
+            if entry.get("review_attempt"):
+                return "review-delivered->adversary"
+            if entry.get("coding_attempt"):
+                return "coding-delivered->review"
+        return ""
+    head = snapshot.get("headRefOid")
+    if (not _oid(head) or not _oid(repair.get("H")) or head == repair["H"]
+            or snapshot.get("number") != repair.get("pr")):
+        return "repair-required"
+    next_action = "repair-required"
+    for comment in comments or []:
+        if (not isinstance(comment, dict) or not _signal_ts(comment)
+                or not same_login((comment.get("user") or {}).get("login"), cfg.get("gate_owner", "aethen22"))):
+            continue
+        lines = (comment.get("body") or "").strip().splitlines()
+        if len(lines) < 3 or lines[-1] != BOT_MARKER:
+            continue
+        if (re.fullmatch(rf"Factory repair: H={repair['H']} B=[0-9a-f]{{40}} N={head}", lines[0])
+                and lines[1].startswith("Tests passed: ")):
+            next_action = "coding-delivered->review"
+        elif next_action == "coding-delivered->review" and lines[0] == f"Factory review: N={head}":
+            next_action = "review-delivered->adversary"
+        elif next_action == "review-delivered->adversary" and lines[0] == f"Factory adversary: N={head}":
+            next_action = ""
+    return next_action
+
+
+def pr_for_issue(cfg, repo, num, entry, snapshot=None):
     """PR for this item, open OR merged -> (ok, pr, already_merged).
 
     No state filter (#13 review F1): spec S3 keeps the labels when the merge write succeeds
@@ -2251,27 +2385,26 @@ def pr_for_issue(cfg, repo, num, entry):
     """
     branch = (entry or {}).get("branch") or f"factory-{repo.rsplit('/', 1)[-1]}-{num}"
     # Filter before the limit: an active branch may be older than the latest 50 PRs.
-    ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "all", "--head", branch,
-                   "--json", "number,state,headRefName", "--limit", "50"])
+    ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "all",
+                   "--head", branch, "--json", PR_FIELDS, "--limit", "50"])
     if ok and isinstance(prs, list):
         for p in prs:
-            if isinstance(p, dict) and p.get("headRefName") == branch:
-                if type(p.get("number")) is not int or p["number"] <= 0:
+            if isinstance(p, dict) and p.get("headRefName") == branch and type(p.get("number")) is int:
+                if p["number"] <= 0:
                     break
+                if snapshot is not None:
+                    snapshot.update(p)
                 merged = str(p.get("state") or "").upper() == "MERGED"
                 return True, p["number"], merged
     return False, f"no PR found for branch {branch}", False
 
 
 def merge_sha(cfg, repo, pr):
-    """Squash-merge commit sha of the merged PR (#13 review F4, field name fixed by #20).
-    --json mergeCommitSha is not a gh field; mergeCommit.oid is the squash sha. Read-only;
-    '' when unreadable or mergeCommit is null, which the log line reports as sha=none rather
-    than pretending a sha exists."""
+    """GitHub's landing tip, not the pre-rebase PR head. No fallback."""
     ok, data = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "mergeCommit"])
     if ok and isinstance(data, dict):
         mc = data.get("mergeCommit") or {}
-        return str(mc.get("oid") or "")
+        return mc["oid"] if isinstance(mc, dict) and _oid(mc.get("oid")) else ""
     return ""
 
 
@@ -2279,11 +2412,12 @@ def pr_checks(cfg, repo, pr):
     """-> (green, label). gh exits non-zero for failing checks AND for 'no checks reported';
     the latter is green here (this repo runs no CI) and is reported as none-reported (#13 s6).
     A real failing check blocks."""
-    ok, data = run(["gh", "pr", "checks", str(pr), "--repo", repo])
+    ok, data = run(["gh", "pr", "checks", str(pr), "--repo", repo, "--json", "bucket"])
     text = str(data or "")
-    if NO_CHECKS_TEXT in text.lower():
+    if not ok and re.fullmatch(r"no checks reported(?: on the '.+' branch)?", text.strip(), re.I):
         return True, "none-reported"
-    if not ok or "fail" in text.lower():
+    if (not ok or not isinstance(data, list) or not data or
+            not all(isinstance(row, dict) and row.get("bucket") in ("pass", "skipping") for row in data)):
         return False, f"checks failed: {text[:200]}"
     return True, "pass"
 
@@ -2415,7 +2549,7 @@ def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None, *, revi
     return True, True, f"pr={pr} MERGEABLE/CLEAN open threads=0"
 
 
-def _review_gate(cfg, repo, num, labels, entry, phase):
+def _review_gate(cfg, repo, num, labels, entry, phase, snapshot=None, comments=None):
     """C4 + C5 for review-phase items only - never a PR read for queued/triage/spec items.
     -> (action, stage, thread ids). Zero open threads + delivered adversary + MERGEABLE/CLEAN
     adds factory:ready-to-merge once; open threads drive a reviewer recheck, and a finding
@@ -2426,14 +2560,23 @@ def _review_gate(cfg, repo, num, labels, entry, phase):
     that item already carries factory:ready-to-merge and the single-writer guard below never
     re-adds it. Behaviourally identical, and the merge gate re-verifies independently."""
     key = f"{repo}#{num}"
-    pok, pr = _review_pr(cfg, repo, num, entry)
+    snapshot = {} if snapshot is None else snapshot
+    pok, pr, _merged = pr_for_issue(cfg, repo, num, entry, snapshot)
     if not pok:
         print(f"READY-CHECK-FAIL {key}: {str(pr)[:200]}", file=sys.stderr)
         log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
                       "worker": "none", "error": str(pr)[:200]})
         return "none", None, None
-    snapshot = _finding_ids(cfg, repo, pr, entry=entry)
-    tok, ids, evidence = snapshot
+    if _merged:
+        return "none", None, None
+    if _conflicting(snapshot):
+        _require_repair(key, entry, snapshot, phase)
+        return "repair-required", None, None
+    action = _next_review(cfg, entry, snapshot, comments)
+    if action:
+        return action, stage_from_action(action) or None, None
+    findings = _finding_ids(cfg, repo, pr, entry=entry)
+    tok, ids, evidence = findings
     if entry.get("head_rewrite"):
         _escalate_rewrite(key, entry)
         return "none", None, None
@@ -2462,11 +2605,16 @@ def _review_gate(cfg, repo, num, labels, entry, phase):
                   file=sys.stderr)
             return "review-turns->escalated", None, ids
         return "adversary-delivered->recheck-review", "review-recheck", ids
-    rok, add, reason = ready_to_merge(cfg, repo, num, labels, entry, pr=pr, snapshot=snapshot)
+    rok, add, reason = ready_to_merge(cfg, repo, num, labels, entry, pr=pr, snapshot=findings)
     if not rok:
         return "none", None, ids
+    if "mergeable=CONFLICTING" in reason or "mergeStateStatus=DIRTY" in reason:
+        _require_repair(key, entry, snapshot, phase)
+        return "repair-required", None, ids
     if add and READY_TO_MERGE not in (labels or []):
         lok, lmsg = add_label(repo, num, READY_TO_MERGE)
+        if lok and _oid(snapshot.get("headRefOid")):
+            entry["ready_head"] = snapshot["headRefOid"]
         print(f"READY-TO-MERGE {key} {reason} add={lok} {str(lmsg)[:120]}", file=sys.stderr)
         if not lok:
             log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
@@ -2585,7 +2733,7 @@ def merge_stage(cfg, item, led):
     """Run the merge stage for an approve-merge->merge item. -> (ok, msg); all writes porcelain.
 
     Steps, in order (#13 s3): re-verify the gate, find the PR, read checks, read open threads,
-    squash-merge, confirm state == MERGED, close the issue, add factory:done, and only then
+    rebase the checked head, confirm MERGED and landing tip, close issue, add done, then
     remove factory:review + factory:ready-to-merge, mirror the card, log the line. If gh refuses
     the merge (cron approval mode): post ONE bot-marked evidence comment naming the PR, gate
     actor, checks and intended teardown, log kind=merge status=blocked, and change no labels --
@@ -2607,18 +2755,49 @@ def merge_stage(cfg, item, led):
     gok, reason = merge_gate(cfg, repo, num, labels, gate_owner)
     if not gok:
         return blocked(reason)
-    pok, pr, already_merged = pr_for_issue(cfg, repo, num, entry)
+    snapshot = {}
+    pok, pr, already_merged = pr_for_issue(cfg, repo, num, entry, snapshot)
     if not pok:
         return blocked(pr)
-    cok, checks = pr_checks(cfg, repo, pr)
-    if not cok:
-        return blocked(f"pr={pr} {checks}")
-    tok, threads = open_threads(cfg, repo, pr, entry=entry)
-    if entry.get("head_rewrite"):
-        _escalate_rewrite(key, entry)
-        return blocked(f"pr={pr} branch history requires owner review")
-    if not tok:
-        return blocked(f"pr={pr} {threads}")
+    if (snapshot.get("isCrossRepository") is not False or snapshot.get("baseRefName") != "main"
+            or snapshot.get("headRefName") != f"factory-{repo.split('/')[-1]}-{num}"):
+        return blocked(f"pr={pr} unexpected PR identity")
+
+    def conflict(data):
+        _require_repair(key, entry, data, "merge")
+        led[key] = entry
+        item.update(action="repair-required", pr=pr, repair=entry["repair"])
+        # Return to review without touching the owner's approval or the review label.
+        if REVIEW_LABEL in labels and READY_TO_MERGE in labels:
+            remove_label(repo, num, READY_TO_MERGE)
+        return blocked(f"pr={pr} repair-required: rebase onto refreshed origin/main")
+
+    checks, threads = entry.get("merge_checks", "already-merged"), 0
+    if not already_merged:
+        if not _open_identity(snapshot, repo, num) or READY_TO_MERGE not in labels:
+            return blocked(f"pr={pr} unverifiable open PR or readiness")
+        if _conflicting(snapshot):
+            return conflict(snapshot)
+        head = snapshot["headRefOid"]
+        if entry.get("ready_head", head) != head:
+            return blocked(f"pr={pr} head changed since readiness")
+        if entry.get("repair"):
+            comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
+            if entry.get("ready_head") != head or _next_review(cfg, entry, snapshot, comments):
+                return blocked(f"pr={pr} missing repair or fresh review evidence")
+        ok, policy = run(["gh", "repo", "view", repo, "--json", "rebaseMergeAllowed,defaultBranchRef"])
+        if (not ok or not isinstance(policy, dict) or policy.get("rebaseMergeAllowed") is not True
+                or (policy.get("defaultBranchRef") or {}).get("name") != "main"):
+            return blocked(f"pr={pr} rebase not enabled or unexpected default branch")
+        cok, checks = pr_checks(cfg, repo, pr)
+        if not cok:
+            return blocked(f"pr={pr} {checks}")
+        tok, threads = open_threads(cfg, repo, pr, entry=entry)
+        if entry.get("head_rewrite"):
+            _escalate_rewrite(key, entry)
+            return blocked(f"pr={pr} branch history requires owner review")
+        if not tok:
+            return blocked(f"pr={pr} {threads}")
     if threads:
         _escalate_label(key, ESCALATED)
         plain = (f"{threads} open review threads (inline and review-body findings without "
@@ -2630,17 +2809,28 @@ def merge_stage(cfg, item, led):
         return False, plain
 
     if not already_merged:
-        mok, mmsg = run(["gh", "pr", "merge", "--squash", "--repo", repo, str(pr)])
+        ok, final = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", PR_FIELDS])
+        if (not ok or not _open_identity(final, repo, num) or final.get("number") != pr
+                or final["headRefOid"] != head):
+            return blocked(f"pr={pr} head changed or unreadable after checks")
+        if _conflicting(final):
+            return conflict(final)
+        if any(d.get("mergeable") != "MERGEABLE" or d.get("mergeStateStatus") != "CLEAN"
+               for d in (snapshot, final)):
+            return blocked(f"pr={pr} not MERGEABLE/CLEAN")
+        mok, mmsg = run(["gh", "pr", "merge", "--rebase", "--match-head-commit", head, "--repo", repo, str(pr)])
         if not mok:
-            body = (f"Merge gate verified; the merge write itself is refused (cron approval mode).\n"
+            body = (f"Merge gate verified; the rebase write was refused or failed.\n"
                     f"PR #{pr} | gate actor {gate_owner} ({reason}) | checks={checks} | "
                     f"open review threads 0.\n"
-                    f"Intended teardown: squash-merge PR #{pr}, close #{num}, add {DONE}, "
-                    f"then remove {REVIEW_LABEL} and {READY_TO_MERGE}, card -> Done.\n"
+                    f"Intended teardown: rebase PR #{pr} at {head}, confirm landing tip, close #{num}, add {DONE}, "
+                    f"then remove {REVIEW_LABEL}, {READY_TO_MERGE} and the consumed gate, card -> Done.\n"
                     f"Labels left intact; the next tick re-requests this merge.\n"
                     f"{BOT_MARKER}")
             _post_comment(repo, num, body)
             return blocked(f"pr={pr} checks={checks} merge refused: {str(mmsg)[:200]}")
+        entry["merge_checks"] = checks
+        led[key] = entry
 
     sok, state = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "state"])
     if not sok or not isinstance(state, dict) or state.get("state") != "MERGED":
@@ -2648,8 +2838,12 @@ def merge_stage(cfg, item, led):
         return blocked(f"pr={pr} merge not confirmed: state={state}")
 
     sha = merge_sha(cfg, repo, pr)                   # S5 step 7 / S7: sha in the log line and ledger
-    run(["gh", "issue", "close", str(num), "--repo", repo])
-    add_label(repo, num, DONE)                       # terminal marker first
+    if not sha:
+        return blocked(f"pr={pr} missing landing tip")
+    if not run(["gh", "issue", "close", str(num), "--repo", repo])[0]:
+        return blocked(f"pr={pr} issue close failed")
+    if not add_label(repo, num, DONE)[0]:
+        return blocked(f"pr={pr} terminal label failed")
     # Confirmed MERGED only: this is where the approve-merge signal is consumed (#23 C2).
     # The refused-write and not-confirmed paths above change NO labels, so await-merge stays
     # retryable (#13 s3/s5) and merge_gate() still verifies approval from surviving events.
@@ -2666,16 +2860,106 @@ def merge_stage(cfg, item, led):
     card, _cmsg = card_done(cfg, repo, num)
     led[key] = {**entry, "phase": "terminal", "lock": None, "pr": pr, "merge_sha": sha}
     suffix = "; already-merged" if already_merged else ""   # retry of a partially torn-down merge
-    note = f"merged pr={pr} sha={sha or 'none'}; checks={checks}; card={card}{suffix}"
+    note = f"merged pr={pr} sha={sha}; checks={checks}; card={card}{suffix}"
     log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "ok",
                   "worker": "hermes", "note": note, **approver})
-    return True, f"merged PR #{pr} sha={sha or 'none'}; checks={checks}; card={card}{suffix}"
+    return True, f"merged PR #{pr} sha={sha}; checks={checks}; card={card}{suffix}"
+
+
+def launch_fresh(cfg, item, led):
+    """One lock owner for transitions, reruns and pending work. Retries keep their lock."""
+    key, stage = item["key"], _worker_stage(item)
+    if stage not in STAGE_NAMES:
+        return False, "no stage"
+    ok, msg = reverify_before_spawn(cfg, key, led, stage)
+    if not ok:
+        return False, msg
+    selected, msg = _select_skills(cfg, key, stage)
+    if not selected:
+        return False, msg
+    if item.get("card"):
+        return spawn_stage_worker(cfg, item, led, selected)
+    repo, num = item["repo"], item["number"]
+    lock = f"factory:working-{stage}"
+    if (cfg.get("working_labels") or {}).get(stage, lock) != lock:
+        return False, "invalid lock declaration"
+    ok, msg = add_label(repo, num, lock)
+    if not ok:
+        log_progress({"kind": "lock", "item": key, "stage": stage, "status": "fail",
+                      "worker": "none", "error": str(msg)[:200]})
+        return False, f"lock label failed: {msg}"
+    ok, msg = spawn_stage_worker(cfg, item, led, selected)
+    if not ok and reverify_before_spawn(cfg, key, led, stage)[0]:
+        release_lock(key, repo, num, lock, stage)
+        if msg.startswith("attempt cap reached"):
+            add_label(repo, num, BLOCKED)
+            led[key] = {**led.get(key, {}), "phase": "blocked", "lock": None}
+            log_progress({"kind": "stage", "item": key, "stage": stage, "status": "blocked",
+                          "worker": "none", "error": msg})
+            save_ledger(led)
+    return ok, msg
+
+
+def _handoff_current(cfg, item, led):
+    """Probe only this request. A second full scan here could advance unrelated items."""
+    key, action = item["key"], item["action"]
+    entry, stage = led.get(key, {}), _worker_stage(item)
+    if stage not in STAGE_NAMES or item.get("handoff") != next_attempt(entry, stage):
+        return False
+    if action == "triage-new-repo":
+        return any(all(fresh[k] == item.get(k) for k in fresh) for fresh in scan_projects(cfg, led)[1])
+    repo, num = item["repo"], item["number"]
+    if key != f"{repo}#{num}" or item.get("card"):
+        return False
+    ok, issue = run(["gh", "api", f"repos/{repo}/issues/{num}"])
+    if not ok or not isinstance(issue, dict) or issue.get("state") != "open" or "pull_request" in issue:
+        return False
+    labels = labels_of(issue)
+    if sorted(labels) != sorted(item["labels"]) or phase_from_labels(labels) != item["phase"]:
+        return False
+    comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
+    if comments is None:
+        return False
+    sig = gate_comment(repo, num, cfg.get("gate_owner", "aethen22"), cfg.get("approve_comments", {}),
+                       cfg.get("revise_prefix", ""), cfg.get("rerun_prefix", ""), comments=comments)
+    if sig and sig[0].startswith("revise:") and item["phase"] == "review":
+        sig = None  # match the scan's suppression of out-of-phase revision instructions
+    if list(sig or ()) != list(item.get("signal") or ()):
+        return False
+    if action.startswith("revise-"):
+        return (sig and sig[0].startswith("revise:") and f"factory:approve-{stage}" not in labels
+                and sig[1] == entry.get("revise_signal_id") and sig[0].split(":", 2)[2] == entry.get("revise_notes")
+                and _revision_gate(repo, num, item["phase"], "none", labels, dict(entry), sig, comments) == stage)
+    snapshot = {}
+    ok, pr, merged = pr_for_issue(cfg, repo, num, entry, snapshot)
+    return (ok and not merged and item["phase"] == "review" and pr == item.get("pr")
+            and _open_identity(snapshot, repo, num) and snapshot["headRefOid"] == item.get("head")
+            and not _conflicting(snapshot) and _next_review(cfg, entry, snapshot, comments) == action)
+
+
+def launch_pending(cfg, key, action):
+    """The only orchestrator launch interface: no free-form stage, prompt, cwd or skill."""
+    path = Path(STATE, "pending.json")
+    pending = json.loads(path.read_text(encoding="utf-8"))
+    matches = [it for it in pending["work"] if it["key"] == key and it["action"] == action]
+    if (action not in HANDOFFS or len(matches) != 1 or
+            any(s["key"] == key for s in pending["spawned"])):
+        return False, "not an outstanding handoff"
+    led = load_ledger()
+    if not _handoff_current(cfg, matches[0], led):
+        return False, "pending request changed or unverifiable"
+    ok, msg = launch_fresh(cfg, matches[0], led)
+    if ok:
+        matches[0].pop("handoff")
+        pending["spawned"].append({"key": key, "ok": True, "msg": msg})
+        path.write_text(json.dumps(pending, indent=2), encoding="utf-8")
+    return ok, msg
 
 
 def _revision_state(led):
     """Snapshot just the request records: pending-only and idle ticks can both change them."""
-    return {key: {k: v for k, v in entry.items() if k.startswith("revise_")}
-            for key, entry in led.items() if "revise_signal_id" in entry}
+    return {key: {k: v for k, v in entry.items() if k.startswith("revise_") or k in ("repair", "ready_head")}
+            for key, entry in led.items() if any(k in entry for k in ("revise_signal_id", "repair", "ready_head"))}
 
 
 def main():
@@ -2690,6 +2974,9 @@ def main():
     print("\n".join(digest))
     # machine-readable side file for the orchestrator (not part of the monitor digest)
     pending = {"work": work + proj_work}
+    for item in pending["work"]:
+        if item["action"] in HANDOFFS:
+            item["handoff"] = next_attempt(led.get(item["key"], {}), _worker_stage(item))
     spawned = []
     capped = []
     cleaned = []
@@ -2712,47 +2999,17 @@ def main():
                 if not rok:
                     spawned.append({"key": item["key"], "ok": False, "msg": rmsg})
                     continue
-            ok, msg = spawn_stage_worker(cfg, item, led)
+            launch = launch_fresh if item["action"].startswith("rerun-") else spawn_stage_worker
+            ok, msg = launch(cfg, item, led)
             spawned.append({"key": item["key"], "ok": ok, "msg": msg})
         elif item["action"] in TRANSITION_SPAWNS:
             # The tick drives the transition: lock label first, spawn second, prune only after
             # a spawn that succeeded (#23 C2/C3). A failed spawn changes no labels at all.
-            stage = item.get("stage") or stage_from_action(item["action"])
-            lock = (cfg.get("working_labels") or {}).get(stage, f"factory:working-{stage}")
-            lok, lmsg = add_label(item["repo"], item["number"], lock)
-            if not lok:
-                log_progress({"kind": "lock", "item": item["key"], "stage": stage,
-                              "status": "fail", "worker": "none", "error": str(lmsg)[:200]})
-                spawned.append({"key": item["key"], "ok": False, "msg": f"lock label failed: {lmsg}"})
-                continue
-            ok, msg = spawn_stage_worker(cfg, item, led)
+            ok, msg = launch_fresh(cfg, item, led)
             spawned.append({"key": item["key"], "ok": ok, "msg": msg})
             if not ok:
                 if str(msg).startswith("attempt cap reached"):
-                    # A transition spawn at the cap has no worker behind the lock we just added.
-                    # Rolling it back leaves the item in await-triage-approval / await-spec-approval
-                    # and re-fires the same transition every tick with no job-log line (#23 F2):
-                    # terminalise it like the in-flight cap path instead.
-                    release_lock(item["key"], item["repo"], item["number"], lock, stage)
-                    add_label(item["repo"], item["number"], BLOCKED)
-                    led[item["key"]] = {**led.get(item["key"], {}), "phase": "blocked",
-                                        "lock": None}
-                    log_progress({"kind": "stage", "item": item["key"], "stage": stage,
-                                  "status": "blocked", "worker": "none",
-                                  "error": f"attempt cap reached on transition, needs you"})
                     capped.append(item["key"])
-                    print(f"CAPPED {item['key']} {stage}: {str(msg)[:200]}", file=sys.stderr)
-                    continue
-                # Nothing was consumed: undo the lock we added so the item keeps its prior
-                # state and the next tick retries (#23 C2). Re-probe first - if a worker is
-                # live for this stage, its lock stays, exactly like reverify_before_spawn.
-                rok2, _r2 = reverify_before_spawn(cfg, item["key"], led, stage)
-                if rok2:
-                    lok2, lmsg2 = release_lock(item["key"], item["repo"], item["number"],
-                                               lock, stage)   # #23 C1 + F5
-                    if lok2:
-                        print(f"LOCK-ROLLBACK {item['key']} {lock}: {str(msg)[:200]}",
-                              file=sys.stderr)
                 continue
             pok, pmsg = prune_consumed(cfg, item, led)
             print(f"PRUNE {item['key']} ok={pok} {pmsg}", file=sys.stderr)
@@ -2761,7 +3018,7 @@ def main():
                 led[item["key"]] = {**led.get(item["key"], {}), "finding_rounds": rounds}
         elif item["action"] == "approve-merge->merge":
             # Orchestrator step, never a detached worker: there is no factory:working-merge
-            # lock and spawn_stage_worker() derives stages only from orphan-/empty-. A refused
+            # lock and merge is not a worker stage. A refused
             # write is reported inside merge_stage(), never rerouted through a child (#13 s5).
             mok, mmsg = merge_stage(cfg, item, led)
             merges.append({"key": item["key"], "ok": mok, "msg": mmsg})
@@ -2832,9 +3089,34 @@ def main():
     })
 
 
+def cli(args):
+    """Serialize the two ledger writers across processes; the OS releases on exit."""
+    cfg, _ = resolve_locations()
+    os.makedirs(STATE, exist_ok=True)
+    with open(Path(STATE, "scan.lock"), "a+b") as lock:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args[:1] == ["--launch-pending"]:
+            if len(args) != 3:
+                raise ValueError("expected --launch-pending KEY ACTION")
+            ok, msg = launch_pending(cfg, *args[1:])
+            print(msg, file=sys.stdout if ok else sys.stderr)
+            return 0 if ok else 1
+        main()
+    return 0
+
+
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(cli(sys.argv[1:]))
     except Exception as e:                                # noqa: BLE001
+        if sys.argv[1:2] == ["--launch-pending"]:
+            print(f"HANDOFF-FAILED {e}", file=sys.stderr)
+            sys.exit(1)
         print(f"SCAN-FAILED {type(e).__name__}: {e}")
         sys.exit(0)                                        # never kill the tick with a traceback

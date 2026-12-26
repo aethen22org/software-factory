@@ -18,7 +18,8 @@ import subprocess
 import tempfile
 import unittest
 
-from tests.test_worker_lifecycle import CFG, KEY, REPO, _StubSubprocess, issue_item
+from tests.test_worker_lifecycle import CFG, KEY, REPO, _StubSubprocess, issue_item, offline_skills
+from tests.test_factory_scan_merge import OPEN, POLICY, SHA
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location("factory_scan",
@@ -42,11 +43,10 @@ CFG_L = {**CFG,
          "keep_labels": ["enhancement", "bugfix", "factory:done", "factory:blocked",
                          "factory:escalated"]}
 BUILD = ["bugfix", "factory:review"]
-SHA = "abcdef0123456789"
 BRANCH = "factory-software-factory-1"
 REVIEW_RUN = {"phase": "review", "branch": BRANCH, "adversary_attempt": 1,
               "run_started_at": "2020-01-01T00:00:00Z"}
-PR = [{"number": 7, "headRefName": BRANCH}]
+PR = [OPEN]
 GATE_EV = [{"event": "labeled", "label": {"name": "factory:approve-merge"},
             "actor": {"login": "Aethen22"}, "created_at": "2026-12-24T09:00:00Z"}]
 
@@ -54,6 +54,7 @@ GATE_EV = [{"event": "labeled", "label": {"name": "factory:approve-merge"},
 class LabelLifecycleTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="factory-label-lifecycle-")
+        offline_skills(self, scan, self.tmp)
         # A real git repo: transitions now spawn workers, and a spawn needs a worktree (#6).
         self.repo = os.path.join(self.tmp, "repo")
         os.makedirs(os.path.join(self.repo, "scripts"))
@@ -110,6 +111,10 @@ class LabelLifecycleTest(unittest.TestCase):
                 return True, (comments if comments is not None else [])
             if "api" in joined and "[.labels[].name]" in joined:
                 return True, (issue_labels if issue_labels is not None else [])
+            if "repo view" in joined:
+                return True, POLICY
+            if "pr view" in joined and args[-1] == scan.PR_FIELDS:
+                return True, OPEN
             if "pr view" in joined and "mergeable,mergeStateStatus" in joined:
                 if isinstance(self.mergeable, tuple):
                     return self.mergeable

@@ -17,6 +17,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from tests.test_factory_scan_merge import OPEN, POLICY, SHA
 
 from tests.test_worker_lifecycle import CFG, KEY, REPO, _StubSubprocess, issue_item
 
@@ -71,14 +72,18 @@ class PrecedenceTest(unittest.TestCase):
             if "/comments" in joined:
                 return True, (comments or [])
             if "pr checks" in joined:
-                return self.checks if self.checks is not None else (True, "")
+                return self.checks if self.checks is not None else (True, [{"bucket": "pass"}])
             if "pr merge" in joined:
                 return self.merge if self.merge is not None else (True, "")
+            if "repo view" in joined:
+                return True, POLICY
+            if "pr view" in joined and args[-1] == scan.PR_FIELDS:
+                return True, OPEN
             if "pr view" in joined:
                 return True, (self.pr_view or {"state": "MERGED",
-                                               "mergeCommit": {"oid": "abcdef0123456789"}})
+                                               "mergeCommit": {"oid": SHA}})
             if "pr list" in joined:
-                return True, (prs or [])
+                return True, [{**OPEN, **p} for p in (prs or [])]
             if "/issues" in joined:
                 return True, (issues or [])
             return True, ""
