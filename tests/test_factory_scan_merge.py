@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -71,6 +72,21 @@ def rest_reports(head=HEAD, verdict="Factory findings:"):
              "submitted_at": row["submittedAt"], "body": row["body"]} for row in reports(head)]
     rows[-1]["body"] = rows[-1]["body"].replace("Clean; tests passed", verdict)
     return rows
+
+
+def review_history(head, started, attempt=1):
+    """Ordered handoffs at a verdict test's clock, without supplying any verdicts."""
+    entry = review_entry(head, run_started_at=started, adversary_attempt=attempt)
+    comments, reviews = receipts(head), rest_reports(head, "PR evidence")
+    for i, stage in enumerate(STAGES):
+        at = datetime.fromisoformat(started) - timedelta(minutes=2 - i)
+        entry["review_runs"][stage]["started"] = at.isoformat()
+        comments[i]["created_at"] = (at + timedelta(seconds=30)).isoformat()
+        if i:
+            reviews[i - 1]["submitted_at"] = at.isoformat()
+    for row in (comments[-1], reviews[-1]):
+        row["body"] = row["body"].replace("Attempt 1:", f"Attempt {attempt}:")
+    return entry, comments, reviews
 
 
 class MergeFieldTest(unittest.TestCase):

@@ -19,7 +19,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from tests.test_worker_lifecycle import CFG, REPO
+from tests.test_factory_scan_merge import OPEN, review_history
+from tests.test_worker_lifecycle import CFG, REPO, offline_skills
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location("factory_scan",
@@ -84,6 +85,7 @@ class VerdictTest(unittest.TestCase):
         self.logs, self.adds, self.calls = [], [], []
         self.remote, self.ancestor = Mock(return_value=HEAD_NEW), Mock(return_value=True)
         self.comments, self.reviews = (True, []), (True, [])
+        self.history, self.receipts, self.reports = review_history(HEAD_NEW, STARTED, attempt=2)
 
         def fake_run(args, timeout=60):
             joined = " ".join(args)
@@ -91,11 +93,14 @@ class VerdictTest(unittest.TestCase):
             if args == ["gh", "api", "--paginate", COMMENTS]:
                 return self.comments
             if args == ["gh", "api", "--paginate", REVIEWS]:
+                ok, rows = self.reviews
+                if ok and isinstance(rows, list):
+                    return True, self.reports + rows
                 return self.reviews
             if "pr list" in joined:
                 return True, [{"number": 7, "headRefName": BRANCH, "state": "OPEN"}]
             if "pr view" in joined and "mergeable" in joined:
-                return True, {"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}
+                return True, {**OPEN, "headRefOid": HEAD_NEW}
             self.fail(f"unexpected transport: {args}")
 
         stubs = patch.multiple(scan, REPO_ROOT=self.tmp, STATE=self.tmp, RUNS=self.tmp,
@@ -106,9 +111,8 @@ class VerdictTest(unittest.TestCase):
         self.addCleanup(stubs.stop)
 
     def entry(self, **extra):
-        e = {"phase": "adversary-in-flight", "stage": "adversary", "branch": BRANCH,
-             "spawn_repo": REPO, "spawn_head": HEAD_OLD, "run_started_at": STARTED,
-             "adversary_attempt": 2, "pr": 7}
+        e = {**self.history, "phase": "adversary-in-flight", "stage": "adversary",
+             "spawn_repo": REPO, "spawn_head": HEAD_OLD, "pr": 7}
         e.update(extra)
         return e
 
@@ -118,15 +122,17 @@ class VerdictTest(unittest.TestCase):
         return scan.stage_delivered(CFG, REPO, 1, stage, LABELS, entry or self.entry())
 
     def ready(self, **overrides):
-        return scan.ready_to_merge(CFG, REPO, 1, LABELS, self.entry(**overrides))
+        return scan.ready_to_merge(CFG, REPO, 1, LABELS, self.entry(**overrides), comments=self.receipts)
 
     def gate(self, **overrides):
-        return scan._review_gate(CFG, REPO, 1, LABELS, self.entry(**overrides), "review")
+        return scan._review_gate(CFG, REPO, 1, LABELS, self.entry(**overrides), "review",
+                                 comments=self.receipts)
 
     def assert_reads(self, ready=False):
         expected = [f"gh api --paginate {endpoint}" for endpoint in (COMMENTS, REVIEWS)]
         if ready:
-            expected.append(f"gh pr view 7 --repo {REPO} --json mergeable,mergeStateStatus")
+            self.assertIn("mergeable,mergeStateStatus", scan.PR_FIELDS)
+            expected.append(f"gh pr view 7 --repo {REPO} --json {scan.PR_FIELDS}")
         self.assertEqual(self.calls, expected)
 
     # --- C1 ------------------------------------------------------------------------
@@ -314,6 +320,18 @@ class VerdictTest(unittest.TestCase):
         self.remote.assert_called_once_with(REPO, BRANCH)
         self.ancestor.assert_called_once_with(REPO, HEAD_OLD, HEAD_NEW)
 
+    def test_terminal_verdict_does_not_replace_a_head_bound_handoff(self):
+        self.reviews = True, [report(["F1"], [("F1", "fixed")], HEAD_NEW)]
+        self.reports[0]["commit_id"] = HEAD_OLD
+        self.assertEqual(self.gate(), ("coding-delivered->review", "review", None))
+        self.assertEqual(self.adds, [])
+        self.assert_reads(ready=True)
+
+    def test_handoff_alone_is_not_a_verdict(self):
+        self.assertEqual(self.gate(), ("none", None, []))
+        self.assertEqual(self.adds, [])
+        self.assert_reads()
+
     def test_only_remaining_review_body_finding_spends_turns(self):
         self.comments = True, [{"id": 12345, "created_at": BEFORE}]
         self.reviews = True, [report(["F2"], [("12345", "withdrawn")])]
@@ -340,6 +358,7 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(scan.max_attempts({**CFG, "max_stage_attempts": "abc"}), 5)
 
     def test_scope_prompt_has_no_deferral_clause(self):
+        offline_skills(self, scan, self.tmp)
         key = f"{REPO}#1"
         item = {"key": key, "repo": REPO, "number": 1, "stage": "adversary",
                 "action": "rerun-adversary"}
