@@ -203,7 +203,8 @@ def drift_audit():
         return {"lines": [], "files": [], "failed": "drift audit failed: sync-runtime.py "
                                                     "not installed beside this script"}
     try:
-        p = subprocess.run([sys.executable, script, "--check"], capture_output=True, timeout=60)
+        p = subprocess.run([sys.executable, script, "--check"], capture_output=True, timeout=60,
+                           env=dict(os.environ, FACTORY_AUDIT="1"))
     except Exception as e:                                   # noqa: BLE001
         return {"lines": [], "files": [],
                 "failed": f"drift audit failed: {type(e).__name__}: {e}"}

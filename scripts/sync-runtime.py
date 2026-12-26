@@ -169,27 +169,85 @@ def _bare(ref):
             return out
 
 
-def resolve_default_branch(repo_root, cfg_default=""):
-    """origin/HEAD -> config.yaml default_branch -> literal "main". Never raises.
+HEX40 = "0123456789abcdef"
 
-    Same precedence as factory-scan.default_ref, so the sync and the worker worktrees can
-    never disagree about which branch is canonical (review F4).
+
+def _is_sha(value):
+    return len(value) == 40 and all(c in HEX40 for c in value.lower())
+
+
+def remote_head(repo_root):
+    """origin's own default branch and its commit, asked of the remote (#35 F1).
+
+    `git ls-remote --symref origin HEAD` is the only authority for which branch is canonical.
+    The checkout, its refs/remotes/origin/HEAD and config.yaml default_branch are all
+    writable by a stage branch, so none of them may decide what gets installed. A remote HEAD
+    whose symref target has no commit prints nothing, which reads as unverifiable.
+    Returns (branch, sha), ("", "") when unverifiable.
     """
-    ok, ref = _git_text(repo_root, ["symbolic-ref", "refs/remotes/origin/HEAD"])
-    if ok and ref.startswith("refs/remotes/"):
-        return ref[len("refs/remotes/"):]
+    ok, out = _git_text(repo_root, ["ls-remote", "--symref", "origin", "HEAD"])
+    if not ok:
+        return "", ""
+    branch = sha = ""
+    for line in out.splitlines():
+        left, _sep, name = line.partition("\t")
+        if name.strip() != "HEAD":
+            continue
+        ref = left.strip()
+        if ref.startswith("ref: refs/heads/"):
+            branch = ref[len("ref: refs/heads/"):]
+        elif _is_sha(ref):
+            sha = ref
+    if branch and not _is_sha(sha):
+        sha = remote_commit(repo_root, branch)
+    return branch, sha
+
+
+def remote_commit(repo_root, default):
+    """Live commit of refs/heads/<default> on origin; "" when the branch is absent remotely.
+
+    Never a local or remote-tracking ref: a stale tracking ref could pass a staleness check
+    while origin already moved (#35 F4).
+    """
+    ok, out = _git_text(repo_root, ["ls-remote", "origin", "refs/heads/" + default])
+    if not ok or not out:
+        return ""
+    first = out.splitlines()[0].split()[0]
+    return first if _is_sha(first) else ""
+
+
+def resolve_default_branch(repo_root, cfg_default=""):
+    """The verified remote default wins; config only fills a gap when origin is unreadable.
+
+    Never raises. A config default_branch that disagrees with origin HEAD is a refusal in
+    sync(), not a silent override: a pushed topic branch naming itself must never satisfy the
+    install checks (#35 F1). factory-scan.default_ref keeps its own precedence for worktree
+    start points, which is only ever a start point, never a write grant.
+    """
+    branch, _sha = remote_head(repo_root)
+    if branch:
+        return branch
     if cfg_default:
         return str(cfg_default)
     return "main"
 
 
 def remote_backed(repo_root, default):
-    """True when <default> has a remote counterpart. A ref that exists only as a local branch
-    was never merged, so syncing from it would install unmerged code."""
-    if default.startswith("refs/remotes/") or default.startswith("origin/"):
-        return True
-    ok, _out = _git_text(repo_root, ["rev-parse", "--verify", "refs/remotes/origin/" + default])
+    """True when <default> exists on origin itself. A ref that exists only locally (or only as
+    a stale tracking ref) was never merged, so syncing from it would install unmerged code."""
+    return bool(remote_commit(repo_root, default))
+
+
+def commit_present(repo_root, sha):
+    """The pinned remote commit must be readable locally, or its blobs cannot be copied."""
+    ok, _out = _git_text(repo_root, ["cat-file", "-e", sha + "^{commit}"])
     return ok
+
+
+def refresh_remote(repo_root, default):
+    """Fetch origin's default branch so the pinned commit's objects exist locally (#35 F4)."""
+    ok, err = _git_text(repo_root, ["fetch", "-q", "origin", "refs/heads/" + default])
+    return ok, err
 
 
 def default_sha(repo_root, default):
@@ -289,7 +347,78 @@ def _canonical(path):
     return os.path.normcase(os.path.abspath(path))
 
 
-def _allowed(home, path, is_file):
+def _inside(root, target):
+    """True when target is root or a descendant of it, compared canonically."""
+    try:
+        return os.path.commonpath([root, target]) == root
+    except ValueError:
+        return False
+
+
+def granted_runtime(paths):
+    """Canonical runtime/ subtrees the APPROVED surface declares (#35 F3).
+
+    The exception is bound to the approved source -> target mapping: only the definitions
+    prefix `runtime/` and its exact `.env.example` template may land in
+    runtime/software-factory/, and only through canonical containment. Any other prefix
+    pointing there, and the generated marker redirected into that subtree, gets no grant and
+    reports DESTINATION-PROTECTED. PROTECTED_DESTINATIONS stays its own safety boundary, and
+    destination key names are never switched on.
+    """
+    home = paths["hermes_home"]
+    exception = _canonical(os.path.join(home, *RUNTIME_EXCEPTION))
+    granted = []
+    for prefix, key in paths.get("surface") or []:
+        if prefix not in ("runtime", ".env.example"):
+            continue
+        dest = paths.get(key) or ""
+        if not dest:
+            continue
+        try:
+            c = _canonical(dest)
+        except (OSError, ValueError):
+            continue
+        if _inside(exception, c):
+            granted.append(c)
+    return granted
+
+
+def _truthy(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def worker_context(paths):
+    """True when this process runs inside a stage worker's worktree (runs/wt-<key>, #35 F2).
+
+    Two signals, because a worker can point FACTORY_REPO at the control-plane checkout while
+    executing its own copy under runs/: the script's derived repo root and the current
+    directory. Either one under repo_root/runs means a detached stage worker.
+    """
+    runs = _canonical(paths.get("runs") or os.path.join(paths["repo_root"], "runs"))
+    for probe in (_canonical(_derived_repo_root()), _canonical(os.getcwd())):
+        if probe == runs or _inside(runs, probe):
+            return True
+    return False
+
+
+def authority(paths):
+    """orchestrator | audit | worker | unprivileged. Fail closed (#35 F2).
+
+    Only the orchestrator may install bytes or ping the owner. Only the orchestrator and the
+    daily audit may read the two live stores; every other context reads nothing there. The
+    markers are environment, not config, so a worker running in its own worktree stays a
+    worker even with FACTORY_ORCHESTRATOR set.
+    """
+    if worker_context(paths):
+        return "worker"
+    if _truthy("FACTORY_ORCHESTRATOR"):
+        return "orchestrator"
+    if _truthy("FACTORY_AUDIT"):
+        return "audit"
+    return "unprivileged"
+
+
+def _allowed(home, path, is_file, granted=()):
     """Validate every component before descending. Never follow a redirected destination."""
     if not os.path.isabs(path) or ".." in path.replace("\\", "/").split("/"):
         return False
@@ -298,8 +427,11 @@ def _allowed(home, path, is_file):
         if target == root or os.path.commonpath([root, target]) != root:
             return False
         parts = tuple(os.path.relpath(target, root).split(os.sep))
-        if parts[0] in PROTECTED_DESTINATIONS and parts[:2] != RUNTIME_EXCEPTION:
-            return False
+        if parts[0] in PROTECTED_DESTINATIONS:
+            # runtime/ is reachable only through a declared mapping into runtime/software-factory.
+            if parts[:2] != RUNTIME_EXCEPTION or not any(
+                    g == target or _inside(g, target) for g in granted):
+                return False
         if is_file and parts == RUNTIME_EXCEPTION:
             return False
         if runtime_surface.redirected(root):
@@ -332,23 +464,30 @@ def _install_plan(paths, names):
     roots may coincide, but two blobs may never claim one path or a parent of another blob.
     """
     home = paths["hermes_home"]
-    files, roots, protected = {}, {}, set()
+    granted = granted_runtime(paths)
+    files, roots, protected, blocked = {}, {}, set(), set()
 
     def register(prefix, path, source=None):
         key = _canonical(path)
-        if not _allowed(home, path, source is not None):
+        if not _allowed(home, path, source is not None, granted):
             protected.add(f"DESTINATION-PROTECTED {prefix} {path}")
+            blocked.add(key)
         elif source is None:
             roots.setdefault(key, []).append(prefix)
         elif key in files:
             protected.add(f"DESTINATION-PROTECTED {prefix} {path} (also {files[key][0]})")
+            blocked.add(key)
         else:
             files[key] = (source, path)  # preserve original case for the actual copy
 
+    # The generated marker is not declared repo content: its root must sit outside the
+    # protected tree entirely, so a redirected runtime_scripts reports and copies nothing (#35 F3).
     if not _allowed(home, paths["runtime_scripts"], False):
         protected.add(f"DESTINATION-PROTECTED marker {paths['runtime_scripts']}")
-    register("marker", os.path.join(paths["runtime_scripts"], factory_config.MARKER_NAME),
-             factory_config.MARKER_NAME)
+        blocked.add(_canonical(paths["runtime_scripts"]))
+    else:
+        register("marker", os.path.join(paths["runtime_scripts"], factory_config.MARKER_NAME),
+                 factory_config.MARKER_NAME)
     for prefix, root in paths["destinations"].items():
         if prefix not in names:
             register(prefix, root)
@@ -365,7 +504,13 @@ def _install_plan(paths, names):
                 protected.add(f"DESTINATION-PROTECTED {files[parent][0]} {parent} (directory collision)")
                 break
             parent = os.path.dirname(parent)
-    return files, roots, sorted(protected)
+    return files, roots, sorted(protected), blocked
+
+
+def _safe(mapping, blocked):
+    """Only the paths that passed validation (#35 F5): one unsafe mapping must not hide the
+    ownership and byte diagnostics of unrelated destinations."""
+    return {key: value for key, value in mapping.items() if key not in blocked}
 
 
 def _ownership(files, roots, merged):
@@ -412,18 +557,50 @@ def sync(check_only=False):
     _, local = factory_config.find_config(__file__)
     paths = resolve_locations(local)
     repo_root = paths["repo_root"]
-    default = resolve_default_branch(repo_root, paths["default_branch"])
+    role = authority(paths)
+    if not check_only and role != "orchestrator":
+        raise SyncRefusedError(f"install requires the orchestrator context (role={role}); run "
+                               "FACTORY_ORCHESTRATOR=1 python scripts/sync-runtime.py from the "
+                               "control-plane checkout. Stage workers never install (#35 F2)")
+    # Which branch is canonical is origin's own answer, never the checkout or its config (#35 F1).
+    remote_branch, remote_sha = remote_head(repo_root)
+    cfg_default = str(paths["default_branch"] or "")
+    branch = resolve_default_branch(repo_root, cfg_default)
+    # Display keeps the origin/ spelling every report has always used; the remote lookups
+    # below take the bare branch, never a local or tracking ref.
+    default = f"origin/{branch}" if remote_branch else branch
     head = head_branch(repo_root)
     refused = _bare(head) != _bare(default)
     if refused and not check_only:
         raise SyncRefusedError(f"HEAD is on {head}, not {default}; refusing to sync")
-    local_ref = not remote_backed(repo_root, default)
+    unverifiable = not remote_branch
+    conflict = bool(remote_branch) and bool(cfg_default) and _bare(cfg_default) != _bare(remote_branch)
+    if (unverifiable or conflict) and not check_only:
+        raise SyncRefusedError(
+            f"default branch unverifiable: origin HEAD reports "
+            f"{remote_branch or 'no resolvable branch'}, config declares "
+            f"{cfg_default or 'nothing'}; refusing to sync (#35 F1)")
+    local_ref = not remote_backed(repo_root, branch)
     if local_ref and not check_only:
-        raise SyncRefusedError(f"{default} has no remote counterpart; refusing to sync")
+        raise SyncRefusedError(f"{branch} has no remote counterpart; refusing to sync")
 
-    # Even when origin/HEAD is missing, never read the local branch of the same name.
-    remote = "refs/remotes/origin/" + _bare(default)
-    sha = default_sha(repo_root, default if local_ref else remote)
+    # Pin the LIVE remote commit for inventory, blobs, declarations, marker and assertions,
+    # then require its objects to be readable locally (#35 F1/F4). A topic branch naming
+    # itself never reaches this point: the default came from origin HEAD.
+    sha = remote_commit(repo_root, branch) or remote_sha
+    if not _is_sha(sha):
+        raise GitError(f"cannot resolve {branch} on origin: git ls-remote reported no commit")
+    if not commit_present(repo_root, sha):
+        refresh_remote(repo_root, branch)
+    stale_source = not commit_present(repo_root, sha)
+    if stale_source and not check_only:
+        raise SyncRefusedError(f"remote commit {sha} of {default} is not present locally; run "
+                               "git fetch origin before syncing (#35 F4)")
+    ok_head, head_sha = _git_text(repo_root, ["rev-parse", "HEAD"])
+    # A checkout behind or ahead of origin's default is reported, never a silent install: the
+    # bytes always come from the pinned remote commit, so --check names the divergence and the
+    # orchestrator fetches + --ff-only before syncing (#35 F4).
+    stale_head = bool(ok_head and _is_sha(head_sha) and head_sha != sha)
     config_blob = _blob(repo_root, sha, "config.yaml")
     merged = factory_config.parse_config_text(config_blob.decode("utf-8"))
     if not factory_config.is_factory_config(merged):
@@ -440,10 +617,12 @@ def sync(check_only=False):
     names = set(default_files(repo_root, sha, surface))
     missing = set(_tracked_paths(repo_root, surface)) - names
     empty = sorted(p for p, _ in surface if not any(n == p or n.startswith(p + "/") for n in names))
-    files, roots, protected = _install_plan(paths, names | missing)
+    files, roots, protected, blocked = _install_plan(paths, names | missing)
     if protected and not check_only:
         raise SyncRefusedError("; ".join(protected))
-    stray, user = _ownership(files, roots, names) if not protected else ([], {})
+    # Install refuses globally on any unsafe mapping; --check still audits the paths that
+    # validated, without traversing an unsafe root (#35 F5).
+    stray, user = _ownership(_safe(files, blocked), _safe(roots, blocked), names)
     if not check_only and (missing or stray):
         detail = [f"MISSING-IN-DEFAULT {p}" for p in sorted(missing)]
         detail.extend(f"STRAY-RUNTIME {p}" for p in stray)
@@ -456,28 +635,36 @@ def sync(check_only=False):
     if artifacts - names:
         available = names | set(default_files(repo_root, sha, paths["assert_surface"]))
     definitions = {a: _blob(repo_root, sha, a) for a in sorted(artifacts & available)}
-    assertions = runtime_surface.audit(paths, definitions)
+    # Live stores are read only by the orchestrator and the daily audit; a stage worker or an
+    # unmarked caller reads nothing there, and the skip is visible instead of silent (#35 F2).
+    assertions = (runtime_surface.audit(paths, definitions) if role in ("orchestrator", "audit")
+                  else [f"AUDIT-SKIPPED {a}" for a in sorted(artifacts)])
     changed, marker = [], None
-    if not protected:
-        for name, dst in sorted(files.values()):
-            if name not in names:
-                continue
-            blob = definitions[name] if name in definitions else _blob(repo_root, sha, name)
-            if os.path.isfile(dst):
-                with open(dst, "rb") as fh:
-                    if fh.read() == blob:
-                        continue
-            changed.append(name)
-            if not check_only:
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                with open(dst, "wb") as fh:
-                    fh.write(blob)
+    for name, dst in sorted(files.values()):
+        if _canonical(dst) in blocked:
+            continue
+        if name not in names:
+            continue
+        blob = definitions[name] if name in definitions else _blob(repo_root, sha, name)
+        if os.path.isfile(dst):
+            with open(dst, "rb") as fh:
+                if fh.read() == blob:
+                    continue
+        changed.append(name)
+        if not check_only:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as fh:
+                fh.write(blob)
+    if _canonical(os.path.join(paths["runtime_scripts"], factory_config.MARKER_NAME)) not in blocked:
         marker = _sync_marker(config_blob, paths["runtime_scripts"], check_only)
     return {"changed": changed, "missing_in_default": sorted(missing),
             "stray_runtime": stray, "user_config": sorted(user), "user_paths": user,
             "assertions": assertions, "protected": protected, "empty": empty,
             "sha": sha, "default": default, "head": head,
             "refused": refused, "local_ref": local_ref, "marker": marker,
+            "role": role, "remote_branch": remote_branch, "remote_sha": remote_sha,
+            "cfg_default": cfg_default, "unverifiable": unverifiable, "conflict": conflict,
+            "stale_source": stale_source, "stale_head": stale_head, "head_sha": head_sha,
             "surface": surface, "destinations": paths["destinations"],
             "progress": approved["progress"], "hermes_home": approved["hermes_home"]}
 
@@ -628,6 +815,13 @@ def main():
     # --ping reports and asks: it runs the check path so no runtime content is ever written.
     result = sync(check or item is not None)
     if item is not None:
+        # Ping is orchestrator-only, preview included: a worker's report would land on the
+        # item it is working as owner noise (#27 adversary F2, #35 F2).
+        if result["role"] != "orchestrator":
+            raise SyncRefusedError(f"--ping requires the orchestrator context "
+                                   f"(role={result['role']}); set FACTORY_ORCHESTRATOR=1 from "
+                                   "the control-plane checkout. Workers never ping, not even "
+                                   "with --dry-run (#35 F2)")
         dest_of = result["destinations"]
         files = sorted(result["user_config"])
         dry = "--dry-run" in args
@@ -662,6 +856,16 @@ def main():
             print(f"USER-CONFIG {rel}")   # informational: user-owned, never written, never blocks
         if result["local_ref"]:
             print(f"LOCAL-REF {result['default']} has no remote counterpart: sync would refuse")
+        if result["unverifiable"]:
+            print("REMOTE-UNVERIFIED origin HEAD reports no resolvable default branch: sync would refuse")
+        if result["conflict"]:
+            print(f"DEFAULT-CONFLICT config default_branch {result['cfg_default']} != "
+                  f"origin {result['remote_branch']}")
+        if result["stale_source"]:
+            print(f"REMOTE-COMMIT-MISSING {result['sha']} of {result['default']} is not present "
+                  "locally: git fetch origin first")
+        if result["stale_head"]:
+            print(f"HEAD-STALE {result['head_sha']} != {result['default']} {result['sha']}")
         if result["refused"]:
             print(f"HEAD {result['head']} != {result['default']}")
         # Reports, never refusals: the marker is generated by sync, so drift here is diagnosable.

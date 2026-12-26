@@ -39,6 +39,32 @@ KEY = f"{REPO}#1"
 CFG = {"gate_owner": "aethen22", "default_branch": "main", "approve_comments": {},
        "approve_labels": {}, "revise_prefix": "factory: revise", "stale_working_minutes": 40}
 
+# #35 F7: expected job shape, written independently of the files under test, so the fixture's
+# fake live store is not derived from the definitions the audit is comparing.
+TICK_NAME = "runtime/cron-tick.yaml"
+EXPECTED_JOBS = {
+    "software-factory-tick": {
+        "schedule_kind": "interval", "schedule_minutes": 1, "schedule_display": "every 1m",
+        "skills": ["software-factory"], "model": "gyro-gyro-s", "provider": "strata-local",
+        "script": "", "monitor_script": "factory-scan.py", "deliver": "inbox", "enabled": True},
+    "software-factory-daily-review": {
+        "schedule_kind": "cron", "schedule_expr": "0 9 * * *", "schedule_display": "0 9 * * *",
+        "skills": ["software-factory"], "model": "gyro-gyro-s", "provider": "strata-local",
+        "script": "daily-review.py", "monitor_script": "", "deliver": "inbox", "enabled": False},
+}
+
+
+def job_fields(declared, expected):
+    """Declared job fields normalized for comparison (#35 F7): the YAML subset keeps scalars
+    as strings, so enabled is coerced before it is compared with EXPECTED_JOBS."""
+    out = {}
+    for key, want in expected.items():
+        got = declared.get(key)
+        if key == "enabled" and not isinstance(got, bool):
+            got = str(got).lower() == "true"
+        out[key] = got
+    return out
+
 
 def git(repo, *args):
     p = subprocess.run(["git", "-C", repo, *args], capture_output=True)
@@ -74,16 +100,34 @@ def make_repo(tmp):
     subprocess.run(["git", "init", "-q", "--bare", bare], capture_output=True)
     git(repo, "remote", "add", "origin", bare)
     git(repo, "push", "-q", "origin", "main:main")
+    # A real remote points its own HEAD at the default branch. sync-runtime.py asks ORIGIN for
+    # that symref (#35 F1), so the fixture must model the remote's answer, not only the local
+    # tracking ref a checkout can rewrite.
+    git(bare, "symbolic-ref", "HEAD", "refs/heads/main")
+    git(repo, "fetch", "-q", "origin")
     # update-ref resolves the value to a commit and writes a HARD ref, which symbolic-ref
     # then rejects; origin/HEAD must be an actual symref, as a real clone has.
     git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
     return repo
 
 
-def sync_env(repo, tmp):
-    return dict(os.environ, FACTORY_REPO=repo, HERMES_HOME=os.path.join(tmp, "hermes"),
-                FACTORY_CONFIG=os.path.join(repo, "config.yaml"),
-                FACTORY_PROGRESS=os.path.join(tmp, "progress.jsonl"))
+def sync_env(repo, tmp, role="orchestrator"):
+    """Fixture environment. Only the orchestrator role may install or ping (#35 F2);
+    worker/unprivileged contexts must fail closed."""
+    env = dict(os.environ, FACTORY_REPO=repo, HERMES_HOME=os.path.join(tmp, "hermes"),
+               FACTORY_CONFIG=os.path.join(repo, "config.yaml"),
+               FACTORY_PROGRESS=os.path.join(tmp, "progress.jsonl"))
+    if role == "orchestrator":
+        env["FACTORY_ORCHESTRATOR"] = "1"
+    elif role == "audit":
+        env["FACTORY_AUDIT"] = "1"
+    return env
+
+
+def run_sync(repo, tmp, args=(), role="orchestrator"):
+    p = subprocess.run([sys.executable, SYNC_SCRIPT, *args], env=sync_env(repo, tmp, role),
+                       capture_output=True)
+    return p, sync_env(repo, tmp, role)
 
 
 def merge_fixture(repo):
@@ -92,12 +136,6 @@ def merge_fixture(repo):
     git(repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
         "commit", "-q", "-m", "merge surface")
     git(repo, "push", "-q", "origin", "main:main")
-
-
-def run_sync(repo, tmp, args=()):
-    p = subprocess.run([sys.executable, SYNC_SCRIPT, *args], env=sync_env(repo, tmp),
-                       capture_output=True)
-    return p, sync_env(repo, tmp)
 
 
 def dec(b):
@@ -290,8 +328,8 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         self.assertEqual(scan.default_ref({"default_branch": "main"}, self.repo), "main")
 
     def test_local_only_default_is_refused(self):
-        """F4: a default_branch that exists only as a local branch was never merged, so
-        installing from it would ship unmerged code."""
+        """F4/#35 F1: a default_branch that exists only as a local branch was never merged, and
+        origin's own HEAD says otherwise, so installing from it would ship unmerged code."""
         git(self.repo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
         git(self.repo, "checkout", "-q", "-b", "local-only")
         with open(os.path.join(self.repo, "scripts", "alpha.py"), "wb") as fh:
@@ -302,11 +340,47 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
             fh.write("gate_owner: aethen22\ndefault_branch: local-only\n")
         p, env = run_sync(self.repo, self.tmp)
         self.assertEqual(p.returncode, 1)
-        self.assertIn("no remote counterpart", dec(p.stderr))
+        err = dec(p.stderr)
+        self.assertIn("HEAD is on local-only, not origin/main", err)
+        self.assertIn("refusing to sync", err)
         self.assertFalse(os.path.exists(os.path.join(env["HERMES_HOME"], "scripts")))
         p2, _env2 = run_sync(self.repo, self.tmp, ["--check"])
         self.assertEqual(p2.returncode, 0, dec(p2.stderr))
-        self.assertIn("LOCAL-REF local-only", dec(p2.stdout))
+        self.assertIn("DEFAULT-CONFLICT config default_branch local-only != origin main",
+                      dec(p2.stdout))
+        self.assertIn("HEAD local-only != origin/main", dec(p2.stdout))
+
+    def test_pushed_topic_branch_naming_itself_installs_nothing(self):
+        """#35 F1: the canonical branch is origin's HEAD, so a topic branch cannot nominate
+        itself. The branch is pushed (a tracking ref exists), the working config declares it as
+        default_branch, and HEAD sits on the real default - both old checks passed; now nothing
+        installs and --check names the disagreement."""
+        topic = "factory-software-factory-9"
+        git(self.repo, "checkout", "-q", "-b", topic)
+        with open(os.path.join(self.repo, "scripts", "alpha.py"), "wb") as fh:
+            fh.write(b"topic bytes, never merged\n")
+        git(self.repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-q", "-am", "topic")
+        git(self.repo, "push", "-q", "origin", f"{topic}:{topic}")
+        git(self.repo, "checkout", "-q", "main")
+        git(self.repo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        with open(os.path.join(self.repo, "config.yaml"), "w", encoding="utf-8") as fh:
+            fh.write(f"gate_owner: aethen22\ndefault_branch: {topic}\n")
+        self.assertEqual(git(self.repo, "rev-parse", "refs/remotes/origin/" + topic),
+                         git(self.repo, "rev-parse", topic))     # the self-nomination is real
+        p, env = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 1, dec(p.stdout))
+        err = dec(p.stderr)
+        self.assertIn("default branch unverifiable", err)
+        self.assertIn(f"config declares {topic}", err)
+        self.assertIn("refusing to sync", err)
+        self.assertFalse(os.path.exists(os.path.join(env["HERMES_HOME"], "scripts")))
+        self.assertFalse(os.path.exists(os.path.join(env["HERMES_HOME"], "skills")))
+        self.assertFalse(os.path.exists(env["FACTORY_PROGRESS"]))    # zero files, zero rows
+        p2, _env2 = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p2.returncode, 0, dec(p2.stderr))
+        self.assertIn(f"DEFAULT-CONFLICT config default_branch {topic} != origin main",
+                      dec(p2.stdout))
 
 
 class FakeProc:
@@ -694,18 +768,32 @@ class HermesSurfaceTest(unittest.TestCase):
         merge_fixture(self.repo)
         self.jobs.parent.mkdir(parents=True)
         self.live.write_bytes(Path(ROOT, self.definitions[2]).read_bytes())
+        # Built from EXPECTED_JOBS, not from the definitions under test (#35 F7): deriving the
+        # live store made every field comparison a tautology, so dropping or renaming a field
+        # could never fail. Only the prompt text is mirrored - a live job carries its own
+        # prompt - and prompt content is pinned by phrases in test_head_pins_....
         jobs = []
         for name in self.definitions[:2]:
-            job = sync_mod.factory_config.parse_config(Path(ROOT, name))["job"]
-            job["schedule"] = {k[9:]: job.pop(k) for k in list(job) if k.startswith("schedule_")}
-            job["enabled"] = job["enabled"] == "true"
-            job["prompt"] = job["prompt"].replace("{repo_root}", self.repo).strip()
-            job["workdir"] = self.repo
+            declared = sync_mod.factory_config.parse_config(Path(ROOT, name))["job"]
+            expected = EXPECTED_JOBS[declared["name"]]
+            self.assertEqual(job_fields(declared, expected), dict(expected),
+                             f"{name} disagrees with EXPECTED_JOBS")
+            job = {"name": declared["name"],
+                   "schedule": {"kind": expected["schedule_kind"],
+                                "minutes": expected.get("schedule_minutes"),
+                                "expr": expected.get("schedule_expr"),
+                                "display": expected["schedule_display"]},
+                   "skills": list(expected["skills"]), "model": expected["model"],
+                   "provider": expected["provider"], "script": expected["script"],
+                   "monitor_script": expected["monitor_script"],
+                   "deliver": expected["deliver"], "enabled": expected["enabled"],
+                   "workdir": self.repo,
+                   "prompt": declared["prompt"].replace("{repo_root}", self.repo).strip()}
             jobs.append(job)
         self.jobs.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
 
-    def cli(self, *args, status=0):
-        p, _ = run_sync(self.repo, self.tmp, args)
+    def cli(self, *args, status=0, role="orchestrator"):
+        p, _ = run_sync(self.repo, self.tmp, args, role)
         self.assertEqual(p.returncode, status, dec(p.stderr) + dec(p.stdout))
         return dec(p.stderr if status else p.stdout).strip()
 
@@ -837,8 +925,22 @@ class HermesSurfaceTest(unittest.TestCase):
                 self.assertIn(term, text, name)
         for name in self.definitions[:2]:
             job = sync_mod.factory_config.parse_config_text(head(name))["job"]
+            self.assertEqual(job_fields(job, EXPECTED_JOBS[job["name"]]),
+                             dict(EXPECTED_JOBS[job["name"]]), name)   # F7: fields pinned here
             self.assertIn("{repo_root}", job["prompt"])
             self.assertNotIn("C:/github", job["prompt"])
+            # F7: the prompt is pinned by behaviour it orders, not just by path tokens.
+            lowered = job["prompt"].lower()
+            if name == TICK_NAME:
+                self.assertIn("<!-- factory-bot -->", job["prompt"], name)
+            for phrase in (("git fetch origin", "merge --ff-only", "persist_on_release",
+                           "never spawn a second worker", "run_budget_overrides")
+                           if name == TICK_NAME else
+                           ("daily-report.json", "never run sync-runtime.py --ping",
+                            "at most three")):
+                self.assertIn(phrase, lowered, f"{name}: prompt must order {phrase}")
+            self.assertNotIn("notify=true", lowered, name)      # unavailable in cron
+            self.assertNotRegex(lowered, r"run-budget\s+\d+", name)   # budget comes from config
         self.assertNotRegex(head(".env.example"), r"(?m)^\s*GH_TOKEN=")
         self.assertNotIn("scripts/factory-config.yaml", git(ROOT, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
         self.assertIn("${HERMES_SKILL_DIR}", head(self.skill[0]))
@@ -903,6 +1005,81 @@ class HermesSurfaceTest(unittest.TestCase):
         self.assertIn("DESTINATION-PROTECTED template", self.cli(status=1))
         self.assertEqual(list(outside.iterdir()), [])
         self.no_install()
+
+    def test_runtime_exception_is_bound_to_the_declared_mapping(self):
+        """#35 F3: reaching runtime/software-factory needs the approved source prefix, not a
+        destination that happens to spell it."""
+        (self.src / "template").write_bytes(b"example")
+        self.mapping("{hermes_home}/runtime/software-factory", key="innocent", source="template")
+        for line in ("DESTINATION-PROTECTED template", ):
+            self.assertIn(line, self.cli("--check"))
+            self.assertIn(line, self.cli(status=1))
+        self.no_install()
+        self.assertFalse(self.runtime.exists())
+
+    def test_marker_redirected_into_runtime_is_protected(self):
+        """#35 F3: the generated marker is never runtime-definition content, so a redirected
+        runtime_scripts refuses instead of copying scripts and the marker into that subtree."""
+        self.mapping("{hermes_home}/runtime/software-factory", key="runtime_scripts",
+                     source="scripts")
+        self.assertIn("DESTINATION-PROTECTED marker", self.cli(status=1))
+        self.assertFalse((self.runtime / "factory-config.yaml").exists())
+        self.assertFalse((self.runtime / "alpha.py").exists())
+        self.no_install()
+
+    def test_one_protected_mapping_hides_no_other_diagnostics(self):
+        """#35 F5: install still refuses globally, but --check audits every validated path."""
+        self.fixture()
+        self.cli()
+        rows_before = self.progress.read_text().count('"kind": "sync"')
+        owner = self.runtime / "notes.md"
+        owner.write_bytes(b"owner file")
+        cfg = self.cfg.read_text()
+        self.cfg.write_text(cfg + "paths:\n  bad: '{hermes_home}/runtime/private'\n"
+                            "  factory_runtime: '{hermes_home}/runtime/software-factory'\n"
+                            "  factory_env_example: '{factory_runtime}/.env.example'\n"
+                            "  live_config: '{hermes_home}/config.yaml'\n"
+                            "  live_jobs: '{hermes_home}/cron/jobs.json'\n"
+                            "sync_surface:\n  scripts: runtime_scripts\n"
+                            "  skills/software-factory: skill_dir\n  runtime: factory_runtime\n"
+                            "  .env.example: factory_env_example\n  template: bad\n")
+        merge_fixture(self.repo)
+        (self.src / "template").write_bytes(b"example")
+        git(self.repo, "add", "template")
+        check = self.cli("--check")
+        self.assertIn("DESTINATION-PROTECTED template", check)
+        self.assertIn("USER-CONFIG runtime/notes.md", check)   # owner file under the granted dest
+        self.assertIn("DRIFT", check)
+        private = self.home / "runtime" / "private"
+        self.assertEqual(sorted(os.listdir(private)) if private.exists() else [], [])
+        self.assertEqual(owner.read_bytes(), b"owner file")
+        self.assertIn("DESTINATION-PROTECTED template", self.cli(status=1))
+        self.assertEqual(self.progress.read_text().count('"kind": "sync"'), rows_before)
+
+    def test_worker_and_unprivileged_contexts_read_no_live_store(self):
+        """#35 F2: authority is code, not prose. The daily audit keeps its read-only access."""
+        self.fixture()
+        drifted = self.live.read_bytes().replace(b"http://127.0.0.1:47831/v1",
+                                                 b"http://127.0.0.1:9/v1")
+        self.live.write_bytes(drifted)
+        audited = self.cli("--check", role="audit")
+        self.assertIn("ASSERT-DRIFT runtime/hermes-config.fragment.yaml "
+                      "providers.strata-local.base_url", audited)
+        quiet = self.cli("--check", role="unprivileged")
+        self.assertNotIn("ASSERT-DRIFT", quiet)
+        for name in self.definitions:
+            self.assertIn("AUDIT-SKIPPED " + name, quiet)
+        self.assertEqual(self.live.read_bytes(), drifted)     # read-only either way
+        for role in ("unprivileged", "worker"):
+            self.assertIn("--ping requires the orchestrator context",
+                          self.cli("--ping", REPO + "#35", status=1, role=role))
+            self.assertIn("--ping requires the orchestrator context",
+                          self.cli("--ping", REPO + "#35", "--dry-run", status=1, role=role))
+        self.assertIn("install requires the orchestrator context",
+                      self.cli(status=1, role="unprivileged"))
+        self.assertFalse(self.runtime.exists())
+        self.assertFalse(self.progress.exists())
+
 
     def test_unmerged_mapping_refuses_and_dirty_definitions_cannot_mask_live_drift(self):
         self.fixture()
@@ -1176,6 +1353,30 @@ class RuntimeContentIsRepoContentTest(unittest.TestCase):
         ok, blob = sync_mod._git(repo, ["show", "origin/main:config.yaml"])
         self.assertTrue(ok, blob)
         self.assertEqual(open(marker, "rb").read(), blob)
+
+
+class StageWorkerWorktreeBoundaryTest(unittest.TestCase):
+    """#35 F2: a detached worker is identified structurally, so its own environment cannot
+    promote it - FACTORY_REPO pointing at the control plane and FACTORY_ORCHESTRATOR=1 both lie."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fsf35-worker-")
+        self.repo = make_repo(self.tmp)
+        self.wt = os.path.join(self.repo, "runs", "wt-aethen22org-software-factory-1")
+        os.makedirs(self.wt)
+
+    def test_worker_worktree_refuses_install_and_ping_with_the_marker_set(self):
+        env = sync_env(self.repo, self.tmp)      # orchestrator marker present
+        self.assertEqual(env["FACTORY_ORCHESTRATOR"], "1")
+        for args in ([], ["--ping", f"{REPO}#35"], ["--ping", f"{REPO}#35", "--dry-run"]):
+            p = subprocess.run([sys.executable, SYNC_SCRIPT, *args], env=env, cwd=self.wt,
+                               capture_output=True)
+            self.assertEqual(p.returncode, 1, dec(p.stdout))
+            err = dec(p.stderr)
+            self.assertIn("SYNC-FAILED SyncRefusedError", err)
+            self.assertIn("role=worker", err)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "hermes")))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "progress.jsonl")))
 
 
 if __name__ == "__main__":
