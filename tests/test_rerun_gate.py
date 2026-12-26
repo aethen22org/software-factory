@@ -606,6 +606,65 @@ class RevisionGateTest(unittest.TestCase):
             self.assertNotIn(self.NOTES, prompt)
             self.assertNotIn("Scope this attempt", prompt)
 
+    # --- #38 review F1: negation or in-progress wording is never delivery proof ----------
+    def test_negated_or_in_progress_titles_cannot_consume(self):
+        for title in ("Spec revision started; no changes yet.", "Spec: not delivered",
+                     "Spec: work in progress", "Spec report: nothing changed",
+                     "Spec awaiting owner input", "Spec revision planned", "Spec: incomplete"):
+            with self.subTest(title=title):
+                self.assertFalse(scan._revision_report(self.report(title)["body"], "spec", 35), title)
+        for stage, title in (("spec", "Spec delivered"), ("spec", "### Spec ready for review"),
+                             ("spec", "Spec complete."), ("spec", "The revised spec is on the branch."),
+                             ("triage", "### Triage result: bugfix")):
+            with self.subTest(title=title):
+                self.assertTrue(scan._revision_report(self.report(title)["body"], stage, 35), title)
+
+        self.launch()
+        self.pages[self.COMMENTS] = [self.command, self.report("Spec revision started; no changes yet.")]
+        self.assertIs(scan.revise_delivered(REPO, 35, "spec", self.labels, self.entry,
+                                            self.pages[self.COMMENTS]), False)
+        self.check_action("revise-spec")          # nothing revised: the request stays live
+        self.assertFalse(self.entry["revise_consumed"])
+        self.pages[self.COMMENTS].append(self.report("Spec delivered"))
+        self.check_action("none")                 # genuine delivery consumes it
+        self.assertTrue(self.entry["revise_consumed"])
+
+    # --- #38 review F2: a spent rerun command is not guidance for the next worker --------
+    def test_spent_rerun_command_never_reaches_a_worker_prompt(self):
+        prose = {**self.command, "id": 1, "created_at": self.OLD, "body": "Use the documented spelling."}
+        rerun = {**self.command, "id": 2, "created_at": self.OLD,
+                 "body": "factory: rerun spec: finish part B\nsecond scope line"}
+        self.assertEqual(scan._rerun_command("factory: rerun spec: part B", CFG_R["rerun_prefix"]),
+                         ("spec", "part B"))
+        self.assertIsNone(scan._rerun_command("factory: rerun merge: x", CFG_R["rerun_prefix"]))
+        self.assertIsNone(scan._rerun_command("ordinary prose", CFG_R["rerun_prefix"]))
+        self.pages[self.COMMENTS] = [prose, rerun, self.command]
+        self.assertEqual(scan.latest_owner_comment(REPO, 35, "aethen22",
+                                                  rerun_prefix=CFG_R["rerun_prefix"]), prose["body"])
+        self.assertEqual(scan.latest_owner_comment(REPO, 35, "aethen22"), rerun["body"])
+
+        item = self.check_action("revise-spec")
+        prompt = self.prompt(item)
+        self.assertIn(self.NOTES, prompt)
+        self.assertIn(prose["body"], prompt)
+        self.assertNotIn("factory: rerun", prompt)
+        self.assertNotIn("finish part B", prompt)
+        self.assertNotIn("second scope line", prompt)
+
+        self.launch()                             # the run the delivery report must follow
+        self.pages[self.COMMENTS].append(self.report("Spec delivered"))
+        self.check_action("none")
+        self.assertTrue(self.entry["revise_consumed"])
+        self.labels = [self.WAIT["spec"], scan.APPROVE_SPEC]
+        self.entry.update(run_started_at=self.START)
+        self.pages[self.EVENTS] = [{"event": "labeled", "label": {"name": scan.APPROVE_SPEC},
+                                    "actor": {"login": "Aethen22"}, "created_at": "2026-12-25T23:05:00Z"}]
+        prompt = self.prompt(self.check_action("approve-spec->coding"))
+        self.assertIn(prose["body"], prompt)
+        self.assertNotIn("factory: rerun", prompt)
+        self.assertNotIn("finish part B", prompt)
+        self.assertNotIn("Scope this attempt", prompt)
+
     def test_rerun_and_its_retry_do_not_inherit_pending_revision(self):
         self.launch()
         self.pages[self.COMMENTS].append({**self.command, "id": 88, "body": "factory: rerun spec: part B"})

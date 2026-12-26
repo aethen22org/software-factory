@@ -536,15 +536,38 @@ def _revision_command(body, prefix):
     return (match[1] or "").lower(), match[2].strip()
 
 
-def latest_owner_comment(repo, num, gate_owner, limit=1200, revise_prefix="factory: revise"):
+def _rerun_command(body, prefix):
+    """Parse "factory: rerun <stage>[: <scope>]"; None for anything that is not that command.
+
+    Shared by gate_comment() (which forces attempt n+1) and latest_owner_comment() (which must
+    not hand a spent command back as guidance). Only the first non-empty line names the stage.
+    """
+    if not prefix or not isinstance(body, str) or not body.strip():
+        return None
+    first_raw = body.strip().splitlines()[0].strip()
+    if not first_raw.lower().startswith(prefix.lower()):
+        return None
+    rest = first_raw[len(prefix):].strip()
+    stage, _sep, notes = rest.partition(":")
+    stage = stage.strip().lower()
+    if stage not in STAGE_NAMES:
+        return None                                   # unknown stage: not a command
+    tail = " ".join(body.splitlines()[1:]).strip()
+    return stage, " ".join(x for x in (notes.strip(), tail) if x)
+
+
+def latest_owner_comment(repo, num, gate_owner, limit=1200, revise_prefix="factory: revise",
+                         rerun_prefix=""):
     """Newest comment from the gate owner that is not pipeline-authored. Context only,
-    never a command -- plain prose like 'resolve risks' is guidance for the worker."""
+    never a command -- plain prose like 'resolve risks' is guidance for the worker.
+    Revision and rerun commands are skipped: #38 F2, a spent rerun's scope text would
+    otherwise leak verbatim into the next worker's prompt after that scope was cleared."""
     data = _api_rows(f"repos/{repo}/issues/{num}/comments")
     for c in reversed(data or []):
         if not _owner_comment(c, gate_owner):
             continue
         body = c["body"]
-        if _revision_command(body, revise_prefix):
+        if _revision_command(body, revise_prefix) or _rerun_command(body, rerun_prefix):
             continue
         return body[:limit]
     return ""
@@ -584,16 +607,10 @@ def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix, rerun_p
                 stage, notes = command
                 if notes and c.get("id"):  # blank notes need clarification, not work
                     signals.append((f"revise:{stage}:{notes}", c["id"]))
-        elif rerun_prefix and first.startswith(rerun_prefix.lower()):
+        elif _rerun_command(body, rerun_prefix):
             # "factory: rerun <stage>[: <scope>]" forces that stage as attempt n+1 even when
             # the phase is not in-flight; <scope> splits the work across attempts.
-            rest = first_raw[len(rerun_prefix):].strip()
-            stage, _sep, notes = rest.partition(":")
-            stage = stage.strip().lower()
-            if stage not in STAGE_NAMES:
-                continue                                   # unknown stage: not a command
-            tail = " ".join(body.splitlines()[1:]).strip()
-            scope = " ".join(x for x in (notes.strip(), tail) if x)
+            stage, scope = _rerun_command(body, rerun_prefix)
             signals.append((f"rerun:{stage}:{scope}", c.get("id")))
         else:
             for name, text in approve_comments.items():
@@ -1522,6 +1539,12 @@ def _revision_report(body, stage, num):
     title = text.splitlines()[0].lstrip("# *_").replace("**", "").lower()
     if re.search(r"\b(ping|blocked|failed|pending|unavailable)\b", title):
         return False
+    # #38 F1: negation or in-progress wording is not delivery proof. "Spec revision started;
+    # no changes yet." and "Spec: not delivered" must never spend the owner's revise signal.
+    if re.search(r"\b(?:not|no|none|nothing|unfinished|incomplete|unrevised|unchanged|"
+                 r"started|starting|in[ -]?progress|in[ -]?flight|awaiting|waiting|"
+                 r"partial|planned|to[ -]?do)\b", title):
+        return False
     if stage == "spec":
         paths = re.findall(r"docs/specs/issue-(\d+)\.md\b", text)
         if paths and str(num) not in paths:
@@ -1530,10 +1553,12 @@ def _revision_report(body, stage, num):
                 and f"docs/specs/issue-{num}.md" in title):
             return True
     # Accept a report heading or an explicit result, not e.g. "Spec approval requested".
+    # #38 F1: the match must also name completion, not just the stage ("Spec revision").
+    affirmative = (r"(?:completed|complete|delivered|updated|revised|written|committed|ready|"
+                   r"result|results|done|merged)")
     return bool(re.match(rf"(?:the )?(?:revised|updated) {stage}\b", title)
-                or re.match(rf"{stage}\b\s*(?:$|[#:.(\-\u00b7\u2013\u2014]|(?:is |was )?"
-                            r"(?:for|report|result|revision|ready|completed?|delivered|updated|"
-                            r"revised|written|committed)\b)", title))
+                or re.match(rf"{stage}\b\s*(?:$|[#:.\(\-\u00b7\u2013\u2014]|(?:is |was )?"
+                            rf"(?:{affirmative})\b)", title))
 
 
 def _revision_dates(repo, num, stage, labels, entry, comments):
@@ -1740,7 +1765,8 @@ def spawn_stage_worker(cfg, item, led):
     notes = f"\nGate owner revision notes to implement:\n{revision}" if revision else ""
     ctx = latest_owner_comment(item.get("repo", ""), item.get("number", 0),
                                cfg.get("gate_owner", "aethen22"),
-                               revise_prefix=cfg.get("revise_prefix", "factory: revise"))
+                               revise_prefix=cfg.get("revise_prefix", "factory: revise"),
+                               rerun_prefix=cfg.get("rerun_prefix", ""))
     if ctx:
         notes += f"\nLatest owner comment on the issue (guidance, not a command):\n{ctx}"
     scope = (entry.get("scope") or "").strip()
