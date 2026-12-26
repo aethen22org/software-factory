@@ -1,5 +1,6 @@
 """No network: private bare origin, two clones, and only GitHub identity stubbed."""
 import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -101,6 +102,21 @@ class RepairTest(unittest.TestCase):
         self.run_repair("continue")
         self.assertEqual(git(self.origin, "show", f"{BRANCH}:file"), "combined resolution")
         self.assertEqual(self.tip("main"), self.b)
+
+    def test_continue_rejects_a_substituted_test_command(self):
+        """The argv pinned at start is the suite the reviewer approved; a trivial
+        passing substitute must never publish while the real suite never ran."""
+        self.advance(True)
+        failing = [sys.executable, "-c", "raise SystemExit(1)"]
+        with self.assertRaisesRegex(repair.Stop, "file"):
+            repair.repair(REPO, 7, 9, "start", failing)
+        Path("file").write_text("combined resolution\n")
+        git(self.worker, "add", "file")
+        with self.assertRaisesRegex(repair.Stop, "pinned"):
+            repair.repair(REPO, 7, 9, "continue", self.tests)
+        record = Path(git(self.worker, "rev-parse", "--absolute-git-dir")) / "factory-repair.json"
+        self.assertEqual(json.loads(record.read_text(encoding="utf-8"))["tests"], failing)
+        self.assertEqual(self.tip(BRANCH), self.h)
 
     def test_writer_after_final_check_is_protected_by_original_lease(self):
         self.advance()
