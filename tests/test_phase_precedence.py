@@ -66,6 +66,8 @@ class PrecedenceTest(unittest.TestCase):
             joined = " ".join(args)
             if "/events" in joined:
                 return True, (events if events is not None else [])
+            if "/pulls/" in joined and "/reviews" in joined:
+                return True, []
             if "/comments" in joined:
                 return True, (comments or [])
             if "pr checks" in joined:

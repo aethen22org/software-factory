@@ -1,4 +1,4 @@
-"""#39: a finished adversary or reviewer recheck needs its own PR review comment."""
+"""#39/#43: a finished adversary or reviewer recheck needs its own fresh verdict report."""
 import json
 import os
 import tempfile
@@ -12,8 +12,10 @@ STAGES = ("adversary", "review-recheck")
 START = "2020-01-01T12:00:00"  # naive ledger stamps are UTC
 BRANCH = "factory-software-factory-1"
 COMMENTS = ["gh", "api", "--paginate", f"repos/{REPO}/pulls/7/comments"]
+REVIEWS = ["gh", "api", "--paginate", f"repos/{REPO}/pulls/7/reviews"]
 OLD = {"id": 11, "created_at": "2020-01-01T11:59:59Z", "updated_at": "2020-01-01T12:01:00Z"}
-REPLY = {"id": 12, "in_reply_to_id": 11, "created_at": "2020-01-01T13:00:01+01:00"}
+REPLY = {"id": 12, "in_reply_to_id": 11, "created_at": "2020-01-01T13:00:01+01:00",
+         "body": "Factory verdict: 11 withdrawn\n" + scan.BOT_MARKER}
 
 
 class ReviewDeliveryTest(unittest.TestCase):
@@ -26,6 +28,7 @@ class ReviewDeliveryTest(unittest.TestCase):
         self.calls, self.logs = [], []
         self.prs = True, [{"number": 7, "headRefName": BRANCH, "state": "OPEN"}]
         self.comments = True, []
+        self.reviews = True, []
         stubs = patch.multiple(scan, run=self.gh, probe_pid=lambda pid: (scan.PROBE_DEAD, "exited"),
                                log_progress=self.logs.append, STATE=tmp.name, RUNS=tmp.name,
                                _LIVENESS_CHANGED=[])
@@ -40,6 +43,8 @@ class ReviewDeliveryTest(unittest.TestCase):
             return self.prs
         if args == COMMENTS:
             return self.comments
+        if args == REVIEWS:
+            return self.reviews
         if args[:3] == ["gh", "pr", "view"]:
             return True, {"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}
         if f"repos/{REPO}/issues" in args:
@@ -105,7 +110,8 @@ class ReviewDeliveryTest(unittest.TestCase):
 
     def test_fresh_comment_or_reply_on_later_page_collects(self):
         for stage in STAGES:
-            for payload in ([{"id": 13, "created_at": "2020-01-01T12:00:01Z"}],
+            for payload in ([{"id": 13, "created_at": "2020-01-01T12:00:01Z",
+                              "body": "Factory verdict: 13 withdrawn\n" + scan.BOT_MARKER}],
                             json.dumps([OLD]) + "\n" + json.dumps([REPLY])):
                 self.comments = True, payload
                 self.tick(stage, f"collect-{stage}")
@@ -183,13 +189,51 @@ class ReviewDeliveryTest(unittest.TestCase):
 
     def test_old_finding_alone_cannot_trigger_adversary_delivered_recheck(self):
         entry = {"adversary_attempt": 1, "run_started_at": START}
-        for rows, action in (([OLD], "none"), ([OLD, REPLY], "adversary-delivered->recheck-review")):
+        other = {**REPLY, "body": "Factory verdict: F2 withdrawn\n" + scan.BOT_MARKER}
+        for rows, action in (([OLD], "none"), ([OLD, other], "adversary-delivered->recheck-review")):
             self.calls.clear()
             self.comments = True, rows
             result = scan._review_gate(CFG, REPO, 1, ["factory:review"], entry, "review")
             self.assertEqual(result[0], action)
             self.assertEqual(result[2], [OLD["id"]])
             self.assertEqual(self.calls.count(COMMENTS), 1)
+            self.assertEqual(self.calls.count(REVIEWS), 1)
+
+    def test_deferred_verdict_is_not_delivery(self):
+        self.reviews = True, [{"state": "COMMENTED", "submitted_at": START,
+                               "body": "Factory verdict: F2 deferred\n" + scan.BOT_MARKER}]
+        for stage in STAGES:
+            self.tick(stage, f"empty-{stage}->respawn")
+            self.assertEqual(scan.next_attempt(self.ledger[KEY], stage), 2)
+            self.assertEqual(self.ledger[KEY]["lock"], f"factory:working-{stage}")
+            self.assertFalse(any(row.get("status") == "ok" for row in self.logs))
+
+    def test_confirmed_rewrite_escalates_instead_of_collecting_or_respawning(self):
+        old, new = "a" * 40, "b" * 40
+        self.reviews = True, [{"state": "COMMENTED", "submitted_at": START,
+                               "body": f"Factory verdict: F10 fixed\nFactory head: {new}\n"
+                                       + scan.BOT_MARKER}]
+        for stage in STAGES:
+            lock = f"factory:working-{stage}"
+            self.labels = ["factory:review", lock]
+            entry = {"key": KEY, "stage": stage, "pid": 101, "pid_state": scan.PROBE_DEAD,
+                     "run_started_at": START, "run_out": self.footer, "branch": BRANCH,
+                     "spawn_repo": REPO, "spawn_head": old, "lock": lock}
+            with patch.object(scan, "_remote_head", return_value=new), \
+                    patch.object(scan, "_descendant", return_value=False), \
+                    patch.object(scan, "add_label", return_value=(True, "")) as add, \
+                    patch.object(scan, "remove_label", return_value=(True, "")) as remove:
+                lines, work = scan.scan_issues(CFG, [REPO], {KEY: entry})
+            self.assertEqual(work, [])
+            self.assertEqual(lines, [f"{KEY} {stage}-in-flight none"])
+            self.assertEqual(entry["phase"], "escalated")
+            self.assertEqual(entry["spawn_head"], old)
+            add.assert_called_once_with(REPO, "1", scan.ESCALATED)
+            remove.assert_called_once_with(REPO, 1, lock)
+            self.assertEqual(self.logs[-1]["kind"], "head-rewrite")
+            self.assertEqual(self.logs[-1]["status"], "fail")
+            self.assertFalse(scan.spawn_stage_worker(CFG, {"key": KEY, "stage": stage},
+                                                     {KEY: entry})[0])
 
 
 if __name__ == "__main__":

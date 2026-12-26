@@ -114,6 +114,12 @@ worker:
 run_budget: 420
 run_budget_overrides:
   spec: 900
-  coding: 1500
-  review: 600
-  adversary: 1500
+  coding: 1800
+  review: 900
+  adversary: 2400
+
+# Attempt cap per stage (#43 C5). Was the hardcoded MAX_STAGE_ATTEMPTS = 5, which the adversary
+# burned on three attempts of the SAME deferred finding set. Budgets are advisory for detached
+# workers (#36), so the cap plus the verdict contract is the real backstop. max_attempts(cfg)
+# falls back to 5 when this key is absent or non-positive.
+max_stage_attempts: 8
