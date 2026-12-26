@@ -2343,7 +2343,15 @@ def _require_repair(key, entry, snapshot, stage):
 
 
 def _next_review(cfg, entry, snapshot, comments):
-    """A repair consumes no review turn. Require ordered, head-specific delivery evidence."""
+    """A repair consumes no review turn. Require ordered, head-specific delivery evidence.
+
+    #40 F1: the receipt names the head the repair rewrote TO, not the head read now. After
+    H->N, a review of N followed by an adversary push of N2 (a defended finding fixed on the
+    same branch) used to read as another rewrite: the regex demanded N == current head, so
+    readiness returned repair-required on a clean descendant, and repair-pr.py refuses an
+    already up-to-date branch - N2 deadlocked. A descendant head is retired only by fresh
+    review/adversary evidence naming THAT head, never by another rebase.
+    """
     repair = entry.get("repair")
     if not repair:
         if not entry.get("adversary_attempt"):
@@ -2364,8 +2372,8 @@ def _next_review(cfg, entry, snapshot, comments):
         lines = (comment.get("body") or "").strip().splitlines()
         if len(lines) < 3 or lines[-1] != BOT_MARKER:
             continue
-        if (re.fullmatch(rf"Factory repair: H={repair['H']} B=[0-9a-f]{{40}} N={head}", lines[0])
-                and lines[1].startswith("Tests passed: ")):
+        if (re.fullmatch(rf"Factory repair: H={repair['H']} B=[0-9a-f]{{40}} N=([0-9a-f]{{40}})", lines[0])
+                and lines[1].startswith("Tests passed: ") and lines[0].rsplit("N=", 1)[1] != repair["H"]):
             next_action = "coding-delivered->review"
         elif next_action == "coding-delivered->review" and lines[0] == f"Factory review: N={head}":
             next_action = "review-delivered->adversary"

@@ -296,6 +296,35 @@ class MergeFieldTest(unittest.TestCase):
         self.assertFalse(scan.merge_stage(CFG_M, self.merge_item(BUILD + [scan.APPROVE_MERGE]), {KEY: entry})[0])
         self.assertNotIn("pr merge", " ".join(self.calls_text()))
 
+    def test_repaired_head_descendant_needs_fresh_evidence_not_another_rewrite(self):
+        """#40 F1: an adversary fix pushed after the repair (N -> N2) is a descendant, not a
+        new conflict. It must never ask for repair again - repair-pr.py refuses an up-to-date
+        branch, so that request deadlocks - and it must not merge without head-specific proof."""
+        entry = {"repair": {"pr": OPEN["number"], "H": HEAD}, "adversary_attempt": 1}
+        repaired = {**OPEN, "headRefOid": SHA}
+        descendant = {**OPEN, "headRefOid": "d" * 40}
+        comments = [{"body": f"Factory repair: H={HEAD} B={'c' * 40} N={SHA}\nTests passed: suite\n"
+                             + scan.BOT_MARKER, "user": {"login": "Aethen22"},
+                     "created_at": "2026-12-24T10:00:00Z"}]
+        self.assertEqual(scan._next_review(CFG_M, entry, repaired, comments), "coding-delivered->review")
+        self.assertEqual(scan._next_review(CFG_M, entry, descendant, comments), "coding-delivered->review")
+        for body, expected in ((f"Factory review: N={'d' * 40}\nPR evidence", "review-delivered->adversary"),
+                               (f"Factory adversary: N={'d' * 40}\nPR evidence", "")):
+            comments.append({"body": body + "\n" + scan.BOT_MARKER, "user": {"login": "Aethen22"},
+                             "created_at": "2026-12-24T11:00:00Z"})
+            self.assertEqual(scan._next_review(CFG_M, entry, descendant, comments), expected)
+        # Evidence pinned to N2 never retires the older head: descendant proof is head-specific.
+        self.assertEqual(scan._next_review(CFG_M, entry, repaired, comments), "coding-delivered->review")
+
+    def test_repair_receipt_naming_the_original_head_is_rejected(self):
+        """#40 F1 fail-closed: a receipt whose N equals H proves nothing was rewritten."""
+        entry = {"repair": {"pr": OPEN["number"], "H": HEAD}}
+        comments = [{"body": f"Factory repair: H={HEAD} B={'c' * 40} N={HEAD}\nTests passed: suite\n"
+                             + scan.BOT_MARKER, "user": {"login": "Aethen22"},
+                     "created_at": "2026-12-24T10:00:00Z"}]
+        self.assertEqual(scan._next_review(CFG_M, entry, {**OPEN, "headRefOid": SHA}, comments),
+                         "repair-required")
+
     def test_merge_stage_blocks_without_merge_when_threads_unreadable(self):
         labels = BUILD + ["factory:approve-merge"]
         self.stub_gh([issue_item(1, labels)], events=self.gate_events(),
