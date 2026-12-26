@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tests.test_worker_lifecycle import CFG, KEY, REPO, issue_item, scan
+from tests.test_factory_scan_merge import HEAD, OPEN, review_history
+from tests.test_worker_lifecycle import CFG, KEY, REPO, issue_item, offline_skills, scan
 
 
 STAGES = ("adversary", "review-recheck")
@@ -22,6 +23,7 @@ class ReviewDeliveryTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        offline_skills(self, scan, tmp.name)
         self.footer = os.path.join(tmp.name, "worker.out")
         with open(self.footer, "w", encoding="utf-8") as fh:
             fh.write("Resume this session\nSession: proc_test\n")
@@ -73,6 +75,7 @@ class ReviewDeliveryTest(unittest.TestCase):
                 item = self.tick(stage, f"empty-{stage}->respawn")
                 self.assertEqual(self.calls.count(COMMENTS), 1)
                 with patch.object(scan, "ensure_worker_worktree", return_value=(True, "")), \
+                        patch.object(scan, "_remote_head", return_value=HEAD), \
                         patch.object(scan.subprocess, "Popen") as launch:
                     launch.return_value.pid = 202
                     ok, msg = scan.spawn_stage_worker(CFG, item, self.ledger)
@@ -164,36 +167,39 @@ class ReviewDeliveryTest(unittest.TestCase):
             self.assertTrue(scan.rerun_delivered(CFG, REPO, 1, stage, [], entry))
         self.assertEqual(self.calls, [])
 
+    def gate(self):
+        entry, receipts, reports = review_history(HEAD, START)
+        self.prs, self.reviews = (True, [OPEN]), (True, reports)
+        return scan._review_gate(CFG, REPO, 1, ["factory:review"], entry, "review", comments=receipts)
+
     def test_review_gate_reuses_one_snapshot_even_when_empty(self):
-        entry = {"adversary_attempt": 1, "run_started_at": START}
         for rows, ready in (([], False), ([REPLY], True)):
             self.calls.clear()
             self.comments = True, rows
             with patch.object(scan, "add_label", return_value=(True, "")) as add:
-                scan._review_gate(CFG, REPO, 1, ["factory:review"], entry, "review")
+                self.gate()
                 self.assertEqual(add.called, ready)
             self.assertEqual(self.calls.count(COMMENTS), 1)
+            self.assertEqual(self.calls.count(REVIEWS), 1)
             self.assertEqual(len([c for c in self.calls if c[1:3] == ["pr", "list"]]), 1)
 
     def test_review_gate_rejects_non_array_reply_pages(self):
-        entry = {"adversary_attempt": 1, "run_started_at": START}
         for payload in (REPLY, "[]\n" + json.dumps(REPLY)):
             with self.subTest(payload=payload), \
                     patch.object(scan, "add_label", return_value=(True, "")) as add:
                 self.calls.clear()
                 self.comments = True, payload
-                result = scan._review_gate(CFG, REPO, 1, ["factory:review"], entry, "review")
+                result = self.gate()
                 add.assert_not_called()
                 self.assertEqual(result, ("none", None, None))
                 self.assertEqual(self.calls.count(COMMENTS), 1)
 
     def test_old_finding_alone_cannot_trigger_adversary_delivered_recheck(self):
-        entry = {"adversary_attempt": 1, "run_started_at": START}
         other = {**REPLY, "body": "Factory verdict: F2 withdrawn\n" + scan.BOT_MARKER}
         for rows, action in (([OLD], "none"), ([OLD, other], "adversary-delivered->recheck-review")):
             self.calls.clear()
             self.comments = True, rows
-            result = scan._review_gate(CFG, REPO, 1, ["factory:review"], entry, "review")
+            result = self.gate()
             self.assertEqual(result[0], action)
             self.assertEqual(result[2], [OLD["id"]])
             self.assertEqual(self.calls.count(COMMENTS), 1)
@@ -232,8 +238,9 @@ class ReviewDeliveryTest(unittest.TestCase):
             remove.assert_called_once_with(REPO, 1, lock)
             self.assertEqual(self.logs[-1]["kind"], "head-rewrite")
             self.assertEqual(self.logs[-1]["status"], "fail")
-            self.assertFalse(scan.spawn_stage_worker(CFG, {"key": KEY, "stage": stage},
-                                                     {KEY: entry})[0])
+            item = {"key": KEY, "stage": stage, "action": f"rerun-{stage}"}
+            self.assertEqual(scan.spawn_stage_worker(CFG, item, {KEY: entry}),
+                             (False, "branch history requires owner review"))
 
 
 if __name__ == "__main__":
