@@ -157,11 +157,15 @@ class MergeFieldTest(unittest.TestCase):
                                           "path": "scripts/factory-scan.py", "line": 14,
                                           "body": "resolved in the UI"}]))
         self.assertEqual(scan.open_threads(CFG_M, REPO, 7), (True, 1))
-        # An unexpected object payload counts as one, never as zero.
-        self.stub_gh(thread_read=(True, {"comments": []}))
+        # An unexpected element in an array counts as one, never as zero.
+        self.stub_gh(thread_read=(True, [{"comments": []}]))
         self.assertEqual(scan.open_threads(CFG_M, REPO, 7), (True, 1))
 
     def test_open_threads_fail_closed(self):
+        self.stub_gh(thread_read=(True, {"comments": []}))
+        ok, msg = scan.open_threads(CFG_M, REPO, 7)
+        self.assertFalse(ok)
+        self.assertIn("review threads unreadable", msg)
         self.stub_gh(thread_read=(False, "gh api: HTTP 500"))
         ok, msg = scan.open_threads(CFG_M, REPO, 7)
         self.assertFalse(ok)

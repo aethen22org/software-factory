@@ -305,10 +305,10 @@ def gh_json_pages(args, timeout=60, *, arrays_only=False, allow_missing=True):
         return False, data
     if isinstance(data, list):
         return True, data
+    if data is None:
+        return (True, []) if allow_missing and not arrays_only else (False, None)
     if arrays_only and not (isinstance(data, str) and data.strip()):
         return False, "expected an array response"
-    if data is None:
-        return (True, []) if allow_missing else (False, None)
     if isinstance(data, str):
         try:
             return True, _decode_json_pages(data, arrays_only)
@@ -1515,9 +1515,10 @@ def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=Non
                 return True
         # A reply counts here even though it does not open a thread. Neither a COMMENTED
         # review nor an edit to a pre-run finding is a new comment from this attempt (#39).
+        # GitHub reports whole seconds: equality cannot prove the attempt was empty.
         for comment in review_comments:
             created = _utc(comment.get("created_at")) if isinstance(comment, dict) else None
-            if created is None or created > started:
+            if created is None or created >= started:
                 return True  # unreadable evidence is not proof of an empty attempt
         return False
     if stage == "triage":
@@ -2015,14 +2016,14 @@ def _thread_snapshot(repo, pr):
     escalates instead of looping forever. Unreadable reads fail closed: non-ok, non-list and
     empty stdout never read as zero threads (spec 2)."""
     args = ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/comments"]
-    ok, items = gh_json_pages(args, allow_missing=False)
+    ok, items = gh_json_pages(args, arrays_only=True, allow_missing=False)
     if items is None or (ok and not isinstance(items, list)):
         return False, "review comments missing from api read", None
     if not ok:
         return False, f"review threads unreadable: {str(items)[:200]}", None
     ids = []
     for c in items:
-        if not isinstance(c, dict):        # an object page is an over-count, not a zero
+        if not isinstance(c, dict):        # count malformed entries inside valid array pages
             ids.append(f"unattributed-{len(ids)}")
             continue
         if c.get("in_reply_to_id"):

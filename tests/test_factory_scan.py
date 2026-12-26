@@ -80,15 +80,22 @@ class ReviewDeliveryTest(unittest.TestCase):
                 self.assertEqual(entry["review_attempt"], 1)
                 self.assertEqual(entry["lock"], f"factory:working-{stage}")
 
-    def test_previous_findings_and_same_instant_are_not_new_delivery(self):
+    def test_previous_finding_edited_after_start_is_not_new_delivery(self):
         self.prs = True, [{"number": 8, "headRefName": BRANCH},
                           {"number": 7, "headRefName": "custom", "state": "MERGED"}]
-        self.comments = True, [OLD, {"created_at": "2020-01-01T13:00:00+01:00"}]
+        self.comments = True, [OLD]
         for stage in STAGES:
             self.tick(stage, f"empty-{stage}->respawn", branch="custom")
             lookup, = [c for c in self.calls if c[1:3] == ["pr", "list"]]
             self.assertEqual(lookup[lookup.index("--head") + 1], "custom")
             self.assertEqual(self.calls.count(COMMENTS), 1)
+
+    def test_reply_at_same_instant_as_naive_utc_start_collects(self):
+        self.comments = True, [OLD, {**REPLY, "created_at": "2020-01-01T13:00:00+01:00"}]
+        for stage in STAGES:
+            with self.subTest(stage=stage):
+                self.tick(stage, f"collect-{stage}")
+                self.assertEqual(self.calls.count(COMMENTS), 1)
 
     def test_orphan_without_footer_skips_pr_reads(self):
         for stage in STAGES:
@@ -161,6 +168,18 @@ class ReviewDeliveryTest(unittest.TestCase):
                 self.assertEqual(add.called, ready)
             self.assertEqual(self.calls.count(COMMENTS), 1)
             self.assertEqual(len([c for c in self.calls if c[1:3] == ["pr", "list"]]), 1)
+
+    def test_review_gate_rejects_non_array_reply_pages(self):
+        entry = {"adversary_attempt": 1, "run_started_at": START}
+        for payload in (REPLY, "[]\n" + json.dumps(REPLY)):
+            with self.subTest(payload=payload), \
+                    patch.object(scan, "add_label", return_value=(True, "")) as add:
+                self.calls.clear()
+                self.comments = True, payload
+                result = scan._review_gate(CFG, REPO, 1, ["factory:review"], entry, "review")
+                add.assert_not_called()
+                self.assertEqual(result, ("none", None, None))
+                self.assertEqual(self.calls.count(COMMENTS), 1)
 
     def test_old_finding_alone_cannot_trigger_adversary_delivered_recheck(self):
         entry = {"adversary_attempt": 1, "run_started_at": START}
