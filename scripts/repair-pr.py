@@ -107,11 +107,13 @@ def repair(repo, issue, pr, mode, tests):
         check_remote(branch, h, b)
         count = linear_count(b, h)
         require(count and git("merge-base", h, b) != b, "no repair needed")
-        state = dict(repo=repo, pr=pr, branch=branch, H=h, B=b, count=count)
+        state = dict(repo=repo, pr=pr, branch=branch, H=h, B=b, count=count, tests=list(tests))
         args = ["--no-update-refs", "--no-autostash", "--no-rebase-merges", "--no-fork-point",
                 "--reapply-cherry-picks", "--empty=stop", "origin/main"]
     else:
         require(current == h, "PR moved; abort")
+        require(state.get("tests") == list(tests),
+                "approved test command differs from the one pinned at start")
         check_remote(branch, h, b)
         require(not git("ls-files", "-u") and not git("diff", "--name-only"), "stage resolutions first")
         changed = set(git("diff", "--cached", "--name-only", "-z").strip("\0").split("\0"))
