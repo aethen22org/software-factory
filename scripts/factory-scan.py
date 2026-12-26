@@ -295,19 +295,20 @@ def _decode_json_pages(body, arrays_only=False):
     return out
 
 
-def gh_json_pages(args, timeout=60, *, arrays_only=False):
+def gh_json_pages(args, timeout=60, *, arrays_only=False, allow_missing=True):
     """Every page of a paginated gh api read -> list. Never raises: a failed call returns
     (False, msg), like run(). Use for events and comments, where a signal on page 2 must not
-    be missed (#13 s4)."""
+    be missed (#13 s4). Set allow_missing=False to distinguish missing stdout from a real
+    empty array without a second request."""
     ok, data = run(args, timeout=timeout)
     if not ok:
         return False, data
     if isinstance(data, list):
         return True, data
+    if data is None:
+        return (True, []) if allow_missing and not arrays_only else (False, None)
     if arrays_only and not (isinstance(data, str) and data.strip()):
         return False, "expected an array response"
-    if data is None:
-        return True, []
     if isinstance(data, str):
         try:
             return True, _decode_json_pages(data, arrays_only)
@@ -960,14 +961,15 @@ def scan_issues(cfg, repos, led):
                     lines.append(f"{key} {phase} {action}")
                     continue
                 if dead:
-                    if run_finished(entry):
-                        # A footer is not a deliverable. Check GitHub truth before advancing.
-                        delivered = stage_delivered(cfg, repo, num, stage, labels, entry)
-                        action = f"collect-{stage}" if delivered else f"empty-{stage}->respawn"
+                    # Check delivery before the cap: the final attempt can still succeed.
+                    finished = run_finished(entry)
+                    if finished and stage_delivered(cfg, repo, num, stage, labels, entry):
+                        action = f"collect-{stage}"
                     elif next_attempt(entry, stage) > MAX_STAGE_ATTEMPTS:
                         action = f"cap-{stage}->{BLOCKED}"
                     else:
-                        action = f"orphan-{stage}->respawn"
+                        prefix = "empty" if finished else "orphan"
+                        action = f"{prefix}-{stage}->respawn"
                 elif state == PROBE_UNKNOWN and started and run_finished(entry):
                     # No wait-state verdict on this host: the session footer is the evidence
                     # that the worker finished, so the run is collected instead of blocking.
@@ -1483,14 +1485,42 @@ def _utc(ts):
     return parsed
 
 
-def stage_delivered(cfg, repo, num, stage, labels, entry):
-    """Did the finished worker actually deliver the artifact? Read-only GitHub checks, never
-    inferred from the run output text. review/adversary/merge count as delivered: their findings
-    are PR review threads and a false respawn would double-post them. A gh failure never respawns."""
-    if stage in ("review", "adversary", "merge"):
-        return True
-    if stage == "review-recheck":
-        return True          # findings are PR review threads, same rationale (#23 C5)
+def _future_start(repo, num, stage, raw, started):
+    """Report an unusable lower bound to the job log, never the monitor digest (#16)."""
+    now = utc_now()
+    if started <= _utc(now):
+        return False
+    log_progress({"kind": "stamp-anomaly", "item": f"{repo}#{num}", "stage": stage,
+                  "run_started_at": raw, "now": now,
+                  "reason": "future stamp: delivery lower bound skipped"})
+    return True
+
+
+def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=None):
+    """Verify the artifact on GitHub, not in run output. Unverifiable runs never respawn.
+    The review gate passes the same comments it already read to count threads (#23 F4)."""
+    if stage in ("review", "merge"):
+        return True          # never double-post the initial review findings
+    if stage in ("adversary", "review-recheck"):
+        raw = entry.get("run_started_at")
+        started = _utc(raw)
+        if started is None or _future_start(repo, num, stage, raw, started):
+            return True
+        if review_comments is None:
+            ok, pr, _merged = pr_for_issue(cfg, repo, num, entry)
+            if not ok:
+                return True
+            review_comments = _api_rows(f"repos/{repo}/pulls/{pr}/comments")
+            if review_comments is None:
+                return True
+        # A reply counts here even though it does not open a thread. Neither a COMMENTED
+        # review nor an edit to a pre-run finding is a new comment from this attempt (#39).
+        # GitHub reports whole seconds: equality cannot prove the attempt was empty.
+        for comment in review_comments:
+            created = _utc(comment.get("created_at")) if isinstance(comment, dict) else None
+            if created is None or created >= started:
+                return True  # unreadable evidence is not proof of an empty attempt
+        return False
     if stage == "triage":
         return "factory:awaiting-approval" in labels
     if stage == "spec":
@@ -1505,13 +1535,7 @@ def stage_delivered(cfg, repo, num, stage, labels, entry):
             return True
         if not isinstance(comments, list):
             return True
-        if started > _utc(utc_now()):
-            # Future stamp: it cannot be a lower bound, so ordering is unverifiable. Drop the
-            # bound, collect on any bot-marked comment, and report the anomaly to the job log -
-            # never to the digest, which must stay byte-stable (#16 C3).
-            log_progress({"kind": "stamp-anomaly", "item": f"{repo}#{num}", "stage": stage,
-                          "run_started_at": raw, "now": utc_now(),
-                          "reason": "future stamp: delivery lower bound skipped"})
+        if _future_start(repo, num, stage, raw, started):
             return bool(comments)
         for c in comments:
             created = _utc(c.get("created_at"))
@@ -1940,13 +1964,16 @@ def pr_for_issue(cfg, repo, num, entry):
     found here skips the merge write and continues teardown from S3 step 4.
     """
     branch = (entry or {}).get("branch") or f"factory-{repo.rsplit('/', 1)[-1]}-{num}"
-    ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "all",
+    # Filter before the limit: an active branch may be older than the latest 50 PRs.
+    ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "all", "--head", branch,
                    "--json", "number,state,headRefName", "--limit", "50"])
     if ok and isinstance(prs, list):
         for p in prs:
-            if p.get("headRefName") == branch:
+            if isinstance(p, dict) and p.get("headRefName") == branch:
+                if type(p.get("number")) is not int or p["number"] <= 0:
+                    break
                 merged = str(p.get("state") or "").upper() == "MERGED"
-                return True, p.get("number"), merged
+                return True, p["number"], merged
     return False, f"no PR found for branch {branch}", False
 
 
@@ -1975,14 +2002,12 @@ def pr_checks(cfg, repo, pr):
     return True, "pass"
 
 
-def thread_report(cfg, repo, pr):
-    """ONE read of repos/<repo>/pulls/<pr>/comments -> (ok, thread ids). Thread identity: a
+def _thread_snapshot(repo, pr):
+    """ONE read of repos/<repo>/pulls/<pr>/comments -> (ok, thread ids, comments). A
     top-level inline review comment starts a thread and replies carry in_reply_to_id, so the ids
     are the top-level comments and len(ids) IS the open-thread count (#20 review F1).
-    #23 adversary F4 folds the ids out of that single read: open_threads() and thread_ids() each
-    GET the same endpoint per tick, so a review item cost 4 gh reads where the spec budgeted 3,
-    and the two reads could disagree if a comment landed between them. Same endpoint, same fold
-    rule, no new transport, never reviewThreads (#20).
+    Keep the raw comments too: a reply can prove delivery even though it doesn't open a
+    thread. Counting and checking delivery must see the same page set (#23 F4, #39).
     REST review comments carry no thread-resolution flag, so a thread resolved in the UI still
     counts as open. The error direction is over-count only, never under-count: an over-count
     escalates to the gate owner instead of merging (#13 s6), while an under-count would merge an
@@ -1991,30 +2016,27 @@ def thread_report(cfg, repo, pr):
     escalates instead of looping forever. Unreadable reads fail closed: non-ok, non-list and
     empty stdout never read as zero threads (spec 2)."""
     args = ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/comments"]
-    ok, items = gh_json_pages(args)
+    ok, items = gh_json_pages(args, arrays_only=True, allow_missing=False)
+    if items is None or (ok and not isinstance(items, list)):
+        return False, "review comments missing from api read", None
     if not ok:
-        return False, f"review threads unreadable: {str(items)[:200]}"
-    if not isinstance(items, list):        # fail closed, never a zero count (spec 2)
-        return False, "review comments missing from api read"
-    if not items:
-        # gh_json_pages collapses an empty stdout ((True, None) from run()) to [], the same
-        # shape as a genuine no-comment read (real gh 2.97 prints [] for that endpoint, so
-        # nothing on stdout really means the payload is missing). Fail closed on it.
-        rok, raw = run(args)
-        if not rok:
-            return False, f"review threads unreadable: {str(raw)[:200]}"
-        if raw is None:
-            return False, "review comments missing from api read"
+        return False, f"review threads unreadable: {str(items)[:200]}", None
     ids = []
     for c in items:
-        if not isinstance(c, dict):        # an object page is an over-count, not a zero
+        if not isinstance(c, dict):        # count malformed entries inside valid array pages
             ids.append(f"unattributed-{len(ids)}")
             continue
         if c.get("in_reply_to_id"):
             continue                       # replies fold into their parent thread
         cid = c.get("id")
         ids.append(cid if cid is not None else f"unattributed-{len(ids)}")
-    return True, ids
+    return True, ids, items
+
+
+def thread_report(cfg, repo, pr):
+    """Public (ok, thread ids) view for callers that don't need delivery evidence."""
+    ok, ids, _comments = _thread_snapshot(repo, pr)
+    return ok, ids
 
 
 def open_threads(cfg, repo, pr):
@@ -2042,14 +2064,17 @@ def pr_mergeability(cfg, repo, pr):
     return True, str(data.get("mergeable") or ""), str(data.get("mergeStateStatus") or "")
 
 
+def _review_run_delivered(cfg, repo, num, labels, entry, comments):
+    # A recheck replaces the adversary's run_started_at. Check the run that owns the stamp.
+    stage = "review-recheck" if entry.get("stage") == "review-recheck" else "adversary"
+    return stage_delivered(cfg, repo, num, stage, labels, entry, review_comments=comments)
 
 
-
-def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None):
+def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None, *, review_comments=None):
     """-> (ok, add, reason). Add factory:ready-to-merge ONLY when the adversary delivered, the
     PR is MERGEABLE with mergeStateStatus CLEAN and open_threads() == 0 (#23 C4). Reuses
-    pr_for_issue()/stage_delivered()/open_threads(); the scan may pass pr/threads it already
-    read. Unreadable reads fail closed: no label, kind=ready-check status=fail, stderr only."""
+    the scan's PR and thread snapshot for both the count and the delivery check. Unreadable
+    reads fail closed: no label, kind=ready-check status=fail, stderr only."""
     key = f"{repo}#{num}"
 
     def fail(reason):
@@ -2063,16 +2088,17 @@ def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None):
         pok, pr, _merged = pr_for_issue(cfg, repo, num, entry)
         if not pok:
             return fail(pr)
-    if threads is None:
-        tok, threads = open_threads(cfg, repo, pr)
+    if threads is None or review_comments is None:
+        tok, ids, review_comments = _thread_snapshot(repo, pr)
         if not tok:
-            return fail(threads)
+            return fail(ids)
+        threads = max(threads or 0, len(ids))
     mok, mergeable, merge_state = pr_mergeability(cfg, repo, pr)
     if not mok:
         return fail(f"pr={pr} mergeability unreadable")
     if int((entry or {}).get("adversary_attempt") or 0) <= 0:
         return True, False, f"pr={pr} adversary not delivered"
-    if not stage_delivered(cfg, repo, num, "adversary", labels or [], entry or {}):
+    if not _review_run_delivered(cfg, repo, num, labels, entry, review_comments):
         return True, False, f"pr={pr} adversary run not delivered"
     if mergeable != "MERGEABLE" or merge_state != "CLEAN":
         return True, False, f"pr={pr} mergeable={mergeable} mergeStateStatus={merge_state}"
@@ -2086,9 +2112,8 @@ def _review_gate(cfg, repo, num, labels, entry, phase):
     -> (action, stage, thread ids). Zero open threads + delivered adversary + MERGEABLE/CLEAN
     adds factory:ready-to-merge once; open threads drive a reviewer recheck, and a finding
     re-raised past max_review_turns escalates instead of spawning.
-    Cost: THREE gh reads per tick (#23 F4) - pr_for_issue, thread_report (count and ids from the
-    same comments read), pr_mergeability - because ready_to_merge() is handed the pr/threads it
-    would otherwise re-read.
+    Cost: at most THREE gh reads per tick (#23 F4) - pr_for_issue, _thread_snapshot (count,
+    ids and delivery from the same comments read), pr_mergeability.
     #23 F6: this gate runs for the `review` phase only (phase_from_labels has no
     `review-recheck` phase - see F3), so spec C4's `await-merge` case is not re-checked here:
     that item already carries factory:ready-to-merge and the single-writer guard below never
@@ -2100,7 +2125,7 @@ def _review_gate(cfg, repo, num, labels, entry, phase):
         log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
                       "worker": "none", "error": str(pr)[:200]})
         return "none", None, None
-    tok, ids = thread_report(cfg, repo, pr)      # ONE read: count and ids (#23 F4)
+    tok, ids, comments = _thread_snapshot(repo, pr)
     if not tok:
         print(f"READY-CHECK-FAIL {key}: {str(ids)[:200]}", file=sys.stderr)
         log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
@@ -2108,6 +2133,8 @@ def _review_gate(cfg, repo, num, labels, entry, phase):
         return "none", None, None
     threads = len(ids)
     if int(entry.get("adversary_attempt") or 0) > 0 and threads:
+        if not _review_run_delivered(cfg, repo, num, labels, entry, comments):
+            return "none", None, ids  # old reviewer findings alone cannot spend a recheck
         limit = int(cfg.get("max_review_turns", 3))
         over = over_budget(entry, ids, limit)
         if over:
@@ -2125,7 +2152,8 @@ def _review_gate(cfg, repo, num, labels, entry, phase):
                   file=sys.stderr)
             return "review-turns->escalated", None, ids
         return "adversary-delivered->recheck-review", "review-recheck", ids
-    rok, add, reason = ready_to_merge(cfg, repo, num, labels, entry, pr=pr, threads=threads)
+    rok, add, reason = ready_to_merge(cfg, repo, num, labels, entry, pr=pr, threads=threads,
+                                     review_comments=comments)
     if not rok:
         return "none", None, ids
     if add and READY_TO_MERGE not in (labels or []):
