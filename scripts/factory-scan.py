@@ -965,7 +965,7 @@ def scan_issues(cfg, repos, led):
                     finished = run_finished(entry)
                     if finished and stage_delivered(cfg, repo, num, stage, labels, entry):
                         action = f"collect-{stage}"
-                    elif next_attempt(entry, stage) > MAX_STAGE_ATTEMPTS:
+                    elif next_attempt(entry, stage) > max_attempts(cfg):
                         action = f"cap-{stage}->{BLOCKED}"
                     else:
                         prefix = "empty" if finished else "orphan"
@@ -1144,6 +1144,19 @@ def run_finished(entry):
 
 
 MAX_STAGE_ATTEMPTS = 5
+
+
+def max_attempts(cfg):
+    """Attempt cap for one stage (#43 C5). config.yaml `max_stage_attempts` wins; an absent,
+    non-numeric or non-positive value falls back to MAX_STAGE_ATTEMPTS, so a config without the
+    key behaves exactly as the hardcoded 5 did. The cap stays a caller-side comparison:
+    next_attempt() remains pure and stage_attempt()'s legacy run_attempt rule is untouched."""
+    raw = (cfg or {}).get("max_stage_attempts")
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return MAX_STAGE_ATTEMPTS
+    return n if n > 0 else MAX_STAGE_ATTEMPTS
 
 
 # --- per-item worker worktrees -----------------------------------------------------------
@@ -1777,7 +1790,7 @@ def spawn_stage_worker(cfg, item, led):
     key = item["key"]
     entry = led.get(key, {})
     attempt = next_attempt(entry, stage)
-    if attempt > MAX_STAGE_ATTEMPTS:
+    if attempt > max_attempts(cfg):
         return False, f"attempt cap reached ({attempt})"
     safe = key.replace("/", "-").replace("#", "-")
     prompt_path = posix_path(os.path.join(STATE, f"{safe}-{stage}-{attempt}.prompt"))
@@ -1796,8 +1809,10 @@ def spawn_stage_worker(cfg, item, led):
     scope = (entry.get("scope") or "").strip()
     if (scope and not entry.get("revise_owns_scope") and not revision
             and not item.get("action", "").startswith("approve-")):
-        notes += (f"\nScope this attempt to exactly: {scope}. Deliver only that part; leave "
-                  f"the remainder for the next attempt, and say so in your report.")
+        notes += (f"\nScope this attempt to exactly: {scope}. Deliver every finding in that scope "
+                  f"in this attempt. Deferring part of it is a FAILED delivery: post "
+                  f"`Factory verdict: <id> deferred` only when you are blocked, and the tick will "
+                  f"respawn rather than collect it.")
     identity = (
         f"You are attempt {attempt} for stage {stage} for {key}. The ledger entry under "
         f"state/ledger.json[\"{key}\"] describes YOU, including its pid - it is not an in-flight "
