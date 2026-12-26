@@ -34,6 +34,8 @@ CFG_R = {**CFG, "max_review_turns": 3,
                             "review-recheck": "factory:working-review-recheck"}}
 BRANCH = "factory-software-factory-1"
 REVIEW_LABELS = ["bugfix", "factory:review"]
+REVIEW_RUN = {"phase": "review", "branch": BRANCH, "pr": 7, "review_attempt": 1,
+              "adversary_attempt": 1, "run_started_at": "2020-01-01T00:00:00Z"}
 FINDING_READ = [{"id": 101, "in_reply_to_id": None, "path": "scripts/factory-scan.py",
                  "line": 12, "body": "finding"},
                 {"id": 102, "in_reply_to_id": 101, "body": "rebuttal"},
@@ -76,6 +78,9 @@ class ThreadFoldTest(unittest.TestCase):
             self.calls.append(joined)
             if "api" in joined and "/pulls/" in joined and "/comments" in joined:
                 return thread_read
+            if "/pulls/7/reviews" in joined:
+                return True, [{"submitted_at": "2020-01-01T00:00:00Z", "state": "COMMENTED",
+                               "body": "Factory findings:\n" + scan.BOT_MARKER}]
             if "pr list" in joined:
                 return True, (prs if prs is not None else
                               [{"number": 7, "headRefName": BRANCH, "state": "OPEN"}])
@@ -91,14 +96,13 @@ class ThreadFoldTest(unittest.TestCase):
     # --- F4: the fold ---------------------------------------------------------------
     def test_review_tick_reads_the_comments_endpoint_once(self):
         self.stub((True, FINDING_READ))
-        entry = {"phase": "review", "branch": BRANCH, "review_attempt": 1,
-                 "adversary_attempt": 1}
+        entry = dict(REVIEW_RUN)
         action, stage, ids = scan._review_gate(CFG_R, REPO, 1, REVIEW_LABELS, entry, "review")
         self.assertEqual(action, "adversary-delivered->recheck-review")
         self.assertEqual(stage, "review-recheck")
         self.assertEqual(ids, [101, 103])          # replies fold into their parent thread
         self.assertEqual(len(self.comments_reads()), 1, self.calls)
-        # The recheck path costs TWO reads (#23 F4): pr list + the one comments read.
+        # The recheck path costs TWO reads with a ledger PR: comments + reviews.
         # Mergeability is read only on the ready path, so a recheck never pays for it.
         self.assertEqual(len(self.calls), 2, self.calls)
 
@@ -113,10 +117,9 @@ class ThreadFoldTest(unittest.TestCase):
         self.assertEqual(count, 2)
 
     def test_ready_path_costs_three_reads_and_labels_once(self):
-        """pr list, ONE comments read, mergeability (#23 C4 budget of 3, F4 fold)."""
+        """ONE comments read, reviews, mergeability (#23 C4 budget of 3, F4 fold)."""
         self.stub((True, [{"id": 102, "in_reply_to_id": 101, "body": "rebuttal"}]))
-        entry = {"phase": "review", "branch": BRANCH, "review_attempt": 1,
-                 "adversary_attempt": 1}
+        entry = dict(REVIEW_RUN)
         action, stage, ids = scan._review_gate(CFG_R, REPO, 1, REVIEW_LABELS, entry, "review")
         self.assertEqual(action, "none")
         self.assertIsNone(stage)
@@ -165,8 +168,7 @@ class ThreadFoldTest(unittest.TestCase):
         """The synthetic key keeps finding_rounds advancing, so a payload we cannot attribute
         escalates at max_review_turns instead of re-spawning with ids=[] (#23 F4)."""
         self.stub((True, [{}]))               # top-level comment with no id
-        led = {"phase": "review", "branch": BRANCH, "adversary_attempt": 1,
-               "finding_rounds": {}}
+        led = {**REVIEW_RUN, "finding_rounds": {}}
         for _ in range(3):
             action, stage, ids = scan._review_gate(CFG_R, REPO, 1, REVIEW_LABELS, led, "review")
             self.assertEqual(action, "adversary-delivered->recheck-review")

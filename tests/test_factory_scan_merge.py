@@ -16,6 +16,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests.test_worker_lifecycle import CFG, KEY, REPO, _StubSubprocess, issue_item
 
@@ -54,7 +55,7 @@ class MergeFieldTest(unittest.TestCase):
             setattr(scan, name, value)
 
     def stub_gh(self, issues=None, comments=None, events=None, prs=None, state=None,
-                merge=None, thread_read=None, merge_commit=None, checks=None):
+                merge=None, thread_read=None, merge_commit=None, checks=None, reviews=None):
         """Fake gh. The api /pulls/<pr>/comments branch is matched BEFORE the generic
         /comments branch, and NOTHING here fakes reviewThreads or mergeCommitSha."""
         self.thread_read = thread_read if thread_read is not None else (True, [])
@@ -66,6 +67,8 @@ class MergeFieldTest(unittest.TestCase):
             joined = " ".join(args)
             if "api" in joined and "/pulls/" in joined and "/comments" in joined:
                 return self.thread_read
+            if "/pulls/" in joined and "/reviews" in joined:
+                return reviews if reviews is not None else (True, [])
             if "/events" in joined:
                 return True, (events if events is not None else [])
             if "/comments" in joined:
@@ -249,6 +252,34 @@ class MergeFieldTest(unittest.TestCase):
         self.assertNotIn("--remove-label", " ".join(self.calls_text()))
         blocked = [l for l in self.logs if l.get("kind") == "merge"]
         self.assertEqual([l["status"] for l in blocked], ["blocked"])
+
+    def test_merge_stage_fails_closed_on_missing_review_pages(self):
+        labels = BUILD + ["factory:approve-merge"]
+        for reviews in ((False, "timeout"), (True, None), (True, "[]\n{}")):
+            self.stub_gh(events=self.gate_events(), reviews=reviews)
+            self.unpin_gate_verifier()
+            ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), {KEY: {}})
+            self.assertFalse(ok)
+            self.assertIn("review bodies unreadable", msg)
+            self.assertNotIn("pr merge", " ".join(self.calls_text()))
+
+    def test_merge_reuses_spawn_head_to_retire_proved_fix(self):
+        labels = BUILD + ["factory:approve-merge"]
+        old, new = "a" * 40, "b" * 40
+        started = "2020-01-01T00:00:00Z"
+        body = ("Factory findings: F10 file:1\nFactory verdict: F10 fixed\n"
+                f"Factory head: {new}\n{scan.BOT_MARKER}")
+        self.stub_gh(events=self.gate_events(), reviews=(True, [
+            {"state": "COMMENTED", "submitted_at": started, "body": body}]))
+        self.unpin_gate_verifier()
+        entry = {"branch": "factory-software-factory-1", "spawn_head": old,
+                 "run_started_at": started, "spawn_repo": REPO}
+        with patch.object(scan, "_remote_head", return_value=new), \
+                patch.object(scan, "_descendant", return_value=True) as ancestry:
+            ok, msg = scan.merge_stage(CFG_M, self.merge_item(labels), {KEY: entry})
+        self.assertTrue(ok, msg)
+        ancestry.assert_called_once_with(REPO, old, new)
+        self.assertIn("pr merge --squash", " ".join(self.calls_text()))
 
     def test_merge_stage_escalates_on_open_threads(self):
         labels = BUILD + ["factory:approve-merge"]
