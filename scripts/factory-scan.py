@@ -21,10 +21,12 @@ import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
+from urllib.parse import urlencode
 
 # factory_config.py lives beside this script in BOTH the repo copy and the runtime copy;
 # hyphenated names are not importable, so the scripts dir goes on sys.path first.
@@ -270,7 +272,7 @@ def run(args, timeout=60):
         return True, body
 
 
-def _decode_json_pages(body):
+def _decode_json_pages(body, arrays_only=False):
     """gh api --paginate prints ONE JSON document per page, concatenated. json.loads on the
     whole body raises JSONDecodeError, run() falls back to the raw string, and every
     isinstance(data, list) guard reads that as False -- a silently dropped gate signal.
@@ -286,12 +288,14 @@ def _decode_json_pages(body):
         idx = end
         if isinstance(obj, list):
             out.extend(obj)
+        elif arrays_only:
+            raise ValueError("expected an array page")
         else:
             out.append(obj)
     return out
 
 
-def gh_json_pages(args, timeout=60):
+def gh_json_pages(args, timeout=60, *, arrays_only=False):
     """Every page of a paginated gh api read -> list. Never raises: a failed call returns
     (False, msg), like run(). Use for events and comments, where a signal on page 2 must not
     be missed (#13 s4)."""
@@ -300,14 +304,22 @@ def gh_json_pages(args, timeout=60):
         return False, data
     if isinstance(data, list):
         return True, data
+    if arrays_only and not (isinstance(data, str) and data.strip()):
+        return False, "expected an array response"
     if data is None:
         return True, []
     if isinstance(data, str):
         try:
-            return True, _decode_json_pages(data)
+            return True, _decode_json_pages(data, arrays_only)
         except (json.JSONDecodeError, ValueError) as e:
             return False, f"unparseable gh json pages: {e}"
     return True, [data]
+
+
+def _api_rows(endpoint):
+    """For gate evidence, distinguish an empty array from absent or malformed pages."""
+    ok, rows = gh_json_pages(["gh", "api", "--paginate", endpoint], arrays_only=True)
+    return rows if ok and isinstance(rows, list) else None
 
 
 def parse_config(path):
@@ -343,7 +355,8 @@ def remove_labels(repo, num, labels):
 def load_ledger():
     if os.path.exists(LEDGER):
         try:
-            return json.load(open(LEDGER, encoding="utf-8"))
+            with open(LEDGER, encoding="utf-8") as fh:
+                return json.load(fh)
         except json.JSONDecodeError:
             return {}
     return {}
@@ -352,7 +365,8 @@ def load_ledger():
 def save_ledger(led):
     os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
     tmp = LEDGER + ".tmp"
-    json.dump(led, open(tmp, "w", encoding="utf-8"), indent=2)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(led, fh, indent=2)
     os.replace(tmp, LEDGER)
 
 
@@ -511,73 +525,92 @@ def issue_events_actor_label(repo, num, want_label, gate_owner):
     return {"actor": best[0], "ts": best[2]}
 
 
-def latest_owner_comment(repo, num, gate_owner, limit=1200):
+def _revision_command(body, prefix):
+    """Only the first non-empty line names the stage; the rest is verbatim guidance."""
+    if not prefix:
+        return None
+    match = re.fullmatch(re.escape(prefix) + r"(?:(?:-|[ \t]+)(triage|spec))?[ \t]*:(.*)",
+                         body.strip(), re.IGNORECASE | re.DOTALL)
+    if not match:
+        return None
+    return (match[1] or "").lower(), match[2].strip()
+
+
+def _rerun_command(body, prefix):
+    """Parse "factory: rerun <stage>[: <scope>]"; None for anything that is not that command.
+
+    Shared by gate_comment() (which forces attempt n+1) and latest_owner_comment() (which must
+    not hand a spent command back as guidance). Only the first non-empty line names the stage.
+    """
+    if not prefix or not isinstance(body, str) or not body.strip():
+        return None
+    first_raw = body.strip().splitlines()[0].strip()
+    if not first_raw.lower().startswith(prefix.lower()):
+        return None
+    rest = first_raw[len(prefix):].strip()
+    stage, _sep, notes = rest.partition(":")
+    stage = stage.strip().lower()
+    if stage not in STAGE_NAMES:
+        return None                                   # unknown stage: not a command
+    tail = " ".join(body.splitlines()[1:]).strip()
+    return stage, " ".join(x for x in (notes.strip(), tail) if x)
+
+
+def latest_owner_comment(repo, num, gate_owner, limit=1200, revise_prefix="factory: revise",
+                         rerun_prefix=""):
     """Newest comment from the gate owner that is not pipeline-authored. Context only,
-    never a command -- plain prose like 'resolve risks' is guidance for the worker."""
-    ok, data = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
-    if not ok or not isinstance(data, list):
-        return ""
-    for c in reversed(data):
-        if not same_login((c.get("user") or {}).get("login"), gate_owner):
+    never a command -- plain prose like 'resolve risks' is guidance for the worker.
+    Revision and rerun commands are skipped: #38 F2, a spent rerun's scope text would
+    otherwise leak verbatim into the next worker's prompt after that scope was cleared."""
+    data = _api_rows(f"repos/{repo}/issues/{num}/comments")
+    for c in reversed(data or []):
+        if not _owner_comment(c, gate_owner):
             continue
-        body = c.get("body") or ""
-        if BOT_MARKER in body or PING_MARKER in body:
+        body = c["body"]
+        if _revision_command(body, revise_prefix) or _rerun_command(body, rerun_prefix):
             continue
         return body[:limit]
     return ""
 
 
-def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix, rerun_prefix=""):
+def _owner_comment(c, gate_owner):
+    return (isinstance(c, dict) and isinstance(c.get("user"), dict)
+            and isinstance(c["user"].get("login"), str) and same_login(c["user"]["login"], gate_owner)
+            and isinstance(c.get("body"), str) and BOT_MARKER not in c["body"]
+            and PING_MARKER not in c["body"])
+
+
+def gate_comment(repo, num, gate_owner, approve_comments, revise_prefix, rerun_prefix="",
+                 comments=None):
     """Latest gate signal authored by the gate owner, matched exactly.
 
     The factory posts comments with the same account as the owner (gh uses their token),
     so bot comments are marked with BOT_MARKER and never counted as commands. Only the
     first non-empty line of a comment can be a command -- quoting a gate phrase inside a
     longer report must not trigger a stage."""
-    ok, data = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
-    if not ok or not isinstance(data, list):
-        return None
+    if comments is None:
+        comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
     signals = []
-    for c in data:
-        if not same_login((c.get("user") or {}).get("login"), gate_owner):
-            continue                                   # anyone else's comment is data, never a command
-        body = c.get("body") or ""
-        if BOT_MARKER in body:
-            continue                                   # written by the pipeline itself
-        first_raw = ""
-        for line in body.splitlines():
-            if line.strip():
-                first_raw = line.strip()
-                break
-        if not first_raw:
+    for c in comments or []:
+        if not _owner_comment(c, gate_owner):
             continue
+        body = c["body"]
+        if not body.strip():
+            continue
+        first_raw = body.strip().splitlines()[0].strip()
         first = first_raw.lower()
         if approve_comments.get("kickoff", "").lower() == first:
             signals.append(("kickoff", c.get("id")))
-        elif revise_prefix and first.startswith(revise_prefix.lower()) \
-                and ":" in first[len(revise_prefix):]:
-            # phrases are "factory: revise <stage>: <notes>" or "factory: revise: <notes>";
-            # notes are the rest of the command line plus any continuation lines.
-            rest = first_raw[len(revise_prefix):].strip()
-            if rest.startswith(":"):
-                rest = rest[1:].strip()
-            else:
-                head, sep, tail = rest.partition(":")
-                if head.strip().lower() in ("triage", "spec"):
-                    rest = tail.strip()
-            cont = body.split("\n", 1)[1].strip() if "\n" in body else ""
-            notes = " ".join(x for x in (rest, cont) if x)
-            signals.append(("revise:" + notes, c.get("id")))
-        elif rerun_prefix and first.startswith(rerun_prefix.lower()):
+        elif revise_prefix and first.startswith(revise_prefix.lower()):
+            command = _revision_command(body, revise_prefix)
+            if command:
+                stage, notes = command
+                if notes and c.get("id"):  # blank notes need clarification, not work
+                    signals.append((f"revise:{stage}:{notes}", c["id"]))
+        elif _rerun_command(body, rerun_prefix):
             # "factory: rerun <stage>[: <scope>]" forces that stage as attempt n+1 even when
             # the phase is not in-flight; <scope> splits the work across attempts.
-            rest = first_raw[len(rerun_prefix):].strip()
-            stage, _sep, notes = rest.partition(":")
-            stage = stage.strip().lower()
-            if stage not in STAGE_NAMES:
-                continue                                   # unknown stage: not a command
-            tail = " ".join(body.splitlines()[1:]).strip()
-            scope = " ".join(x for x in (notes.strip(), tail) if x)
+            stage, scope = _rerun_command(body, rerun_prefix)
             signals.append((f"rerun:{stage}:{scope}", c.get("id")))
         else:
             for name, text in approve_comments.items():
@@ -847,8 +880,10 @@ def scan_issues(cfg, repos, led):
                     if rec:
                         approved[stage] = True
                         approval_meta[stage] = rec
+            # Use one snapshot for the owner command and its possible delivery report.
+            comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
             sig = gate_comment(repo, num, gate_owner, approve, cfg.get("revise_prefix", ""),
-                               cfg.get("rerun_prefix", ""))
+                               cfg.get("rerun_prefix", ""), comments=comments or [])
 
             # prune/stage/thread ids travel with the item (#23 C2/C3/C5); main() applies the
             # prune only after the transition's spawn actually succeeded.
@@ -868,10 +903,6 @@ def scan_issues(cfg, repos, led):
                 # Label approvals are actor-verified; comment approvals go through gate_comment(),
                 # which already drops bot-authored and non-owner comments (#13 s4).
                 action = "approve-merge->merge"
-            elif phase == "await-triage-approval" and sig and sig[0].startswith("revise"):
-                action = "revise-triage"
-            elif phase == "await-spec-approval" and sig and sig[0].startswith("revise"):
-                action = "revise-spec"
             elif sig and sig[0] == "abort":
                 action = "abort"
             elif phase == "review":
@@ -957,6 +988,15 @@ def scan_issues(cfg, repos, led):
                             action = f"stale-{stage}->{BLOCKED}"
                 led[key] = entry          # pid_state cached; never affects the digest
 
+            if sig and sig[0].startswith("revise:"):
+                revision = _revision_gate(repo, num, phase, action, labels, entry, sig, comments)
+                if "revise_signal_id" in entry:
+                    led[key] = entry
+                if revision:
+                    action, stage = f"revise-{revision}", revision
+                else:
+                    sig = None  # never hand old instructions to an ordinary transition
+
             # The owner can force a stage that is not in flight -- e.g. an attempt that expired
             # its run budget, removed its own lock and recommended a rerun or a split. Without
             # this the item sits at `review none` forever. Two rules now bound it (#31): the
@@ -987,10 +1027,12 @@ def scan_issues(cfg, repos, led):
                     elif rerun_consumed(cfg, repo, num, _rstage, labels, entry, sig[1]):
                         # The forced attempt already delivered: drop the stale scope so the phase
                         # action below spawns clean work, not the old split.
-                        entry["scope"] = ""
+                        if not entry.get("revise_owns_scope"):
+                            entry["scope"] = ""
                         led[key] = entry
                     else:
                         action = f"rerun-{_rstage}"
+                        entry.pop("revise_owns_scope", None)
                         entry["scope"] = _scope.strip()
                         entry["rerun_signal_id"] = sig[1]
                         # Record the attempt this signal drives. spawn_stage_worker() writes the
@@ -1486,6 +1528,156 @@ def stage_delivered(cfg, repo, num, stage, labels, entry):
     return True
 
 
+def _revision_report(body, stage, num):
+    """Recognise a stage heading or spec link, not mentions in another worker's report."""
+    body = body.strip()
+    if not body.endswith(BOT_MARKER) or PING_MARKER in body:
+        return False
+    text = body[:-len(BOT_MARKER)].rstrip()
+    if not text or BOT_MARKER in text or body.splitlines()[-1].lstrip().startswith(">"):
+        return False
+    title = text.splitlines()[0].lstrip("# *_").replace("**", "").lower()
+    if re.search(r"\b(ping|blocked|failed|pending|unavailable)\b", title):
+        return False
+    # #38 F1: negation or in-progress wording is not delivery proof. "Spec revision started;
+    # no changes yet." and "Spec: not delivered" must never spend the owner's revise signal.
+    if re.search(r"\b(?:not|no|none|nothing|unfinished|incomplete|unrevised|unchanged|"
+                 r"started|starting|in[ -]?progress|in[ -]?flight|awaiting|waiting|"
+                 r"partial|planned|to[ -]?do)\b", title):
+        return False
+    if stage == "spec":
+        paths = re.findall(r"docs/specs/issue-(\d+)\.md\b", text)
+        if paths and str(num) not in paths:
+            return False
+        if (title.startswith(("[", "http", "docs/", "`docs/"))
+                and f"docs/specs/issue-{num}.md" in title):
+            return True
+    # Accept a report heading or an explicit result, not e.g. "Spec approval requested".
+    # #38 F1: the match must also name completion, not just the stage ("Spec revision").
+    affirmative = (r"(?:completed|complete|delivered|updated|revised|written|committed|ready|"
+                   r"result|results|done|merged)")
+    return bool(re.match(rf"(?:the )?(?:revised|updated) {stage}\b", title)
+                or re.match(rf"{stage}\b\s*(?:$|[#:.\(\-\u00b7\u2013\u2014]|(?:is |was )?"
+                            rf"(?:{affirmative})\b)", title))
+
+
+def _revision_dates(repo, num, stage, labels, entry, comments):
+    """Yield candidate creation dates, or None for unusable evidence. Stop reading on proof."""
+    if comments is None:
+        yield None
+    for c in comments or []:
+        if not isinstance(c, dict) or not isinstance(c.get("body"), str):
+            yield None
+        elif _revision_report(c["body"], stage, num):
+            yield c.get("created_at")  # an edit cannot freshen a pre-run comment
+
+    if stage == "triage":
+        label = "factory:awaiting-approval"
+        if label not in labels:
+            return
+        rows = _api_rows(f"repos/{repo}/issues/{num}/events")
+        if rows is None:
+            yield None
+        for event in rows or []:
+            if not isinstance(event, dict) or not event.get("event"):
+                yield None
+            elif event["event"] == "labeled":
+                if not isinstance(event.get("label"), dict):
+                    yield None
+                elif event["label"].get("name") == label:
+                    yield event.get("created_at")
+    else:
+        branch = entry.get("branch") or f"factory-{repo.rsplit('/', 1)[-1]}-{num}"
+        query = urlencode({"sha": branch, "path": f"docs/specs/issue-{num}.md"}, safe="/")
+        rows = _api_rows(f"repos/{repo}/commits?{query}")
+        if rows is None:
+            yield None
+        for row in rows or []:
+            try:
+                sha = row["sha"]
+                date = row["commit"]["committer"]["date"]
+            except (KeyError, TypeError):
+                yield None
+                continue
+            yield date if isinstance(sha, str) and re.fullmatch(r"[a-fA-F0-9]{40}", sha) else None
+
+
+def revise_delivered(repo, num, stage, labels, entry, comments):
+    """True only on fresh proof, False on a complete miss, None if unverifiable (#36)."""
+    started, now = _utc(entry.get("run_started_at")), _utc(utc_now())
+    if (entry.get("stage") != stage or not started or started > now
+            or started == _utc(entry.get("revise_prior_start"))):
+        return None
+    requested = next((_utc(c.get("created_at")) for c in comments or []
+                      if isinstance(c, dict) and c.get("id") == entry.get("revise_signal_id")), None)
+    if requested and started < requested:
+        return None  # a stale clock for the same stage is not this request's run
+    result = False
+    for raw in _revision_dates(repo, num, stage, labels, entry, comments):
+        created = _utc(raw)
+        if created is None or created > now:
+            result = None
+        elif created >= started:
+            return True
+    return result
+
+
+def _revision_gate(repo, num, phase, action, labels, entry, sig, comments):
+    """Bind one owner request to its first eligible attempt; never advance the target on a miss."""
+    waiting = {"await-triage-approval": "triage", "await-spec-approval": "spec"}.get(phase)
+    command, signal_id = sig
+    _, requested, notes = command.split(":", 2)
+    if not waiting or (requested and requested != waiting) or not notes or not signal_id:
+        return None
+    same = entry.get("revise_signal_id") == signal_id and entry.get("revise_stage") is not None
+    if same and entry.get("revise_stage") != waiting:
+        return None  # shorthand stays at the gate where it was selected
+    if same and entry.get("revise_consumed"):
+        return None
+
+    target = entry.get("revise_attempt")
+    if not same or type(target) is not int or target <= 0:
+        # If an approval wins on first sight, bind shorthand here without targeting a run.
+        # Otherwise the same comment would turn into a spec request at the next gate.
+        if action != "none" and requested:
+            return None
+        entry.update(revise_signal_id=signal_id, revise_stage=waiting,
+                     revise_attempt=next_attempt(entry, waiting) if action == "none" else None,
+                     revise_consumed=False, revise_prior_start=entry.get("run_started_at"))
+    elif (stage_attempt(entry, waiting) >= target
+          and revise_delivered(repo, num, waiting, labels, entry, comments) is True):
+        # Also retire a delivered request when an approval wins on this very tick.
+        entry["revise_consumed"] = True
+        entry.pop("revise_notes", None)
+        if entry.pop("revise_owns_scope", False):
+            entry["scope"] = ""
+        return None
+
+    if action != "none":
+        return None
+    # A rerun may already own scope, even with identical text. Keep a private copy for retries.
+    entry["revise_notes"] = notes
+    if not entry.get("scope") or entry.get("revise_owns_scope"):
+        entry["scope"] = notes
+        entry["revise_owns_scope"] = True
+    return waiting
+
+
+def _revision_for_prompt(item, entry, stage, attempt):
+    """The request may feed its own worker and retries, never the next transition."""
+    target = entry.get("revise_attempt")
+    if (entry.get("revise_stage") != stage or entry.get("revise_consumed")
+            or type(target) is not int or not 0 < target <= attempt):
+        return ""
+    action, sig = item.get("action"), item.get("signal")
+    if action == f"revise-{stage}" and sig and sig[1] == entry.get("revise_signal_id"):
+        return entry.get("revise_notes", "")
+    if (action in (f"orphan-{stage}->respawn", f"empty-{stage}->respawn")
+            and entry.get("stage") == stage and target < attempt):
+        return entry.get("revise_notes", "")
+    return ""
+
+
 def rerun_delivered(cfg, repo, num, stage, labels, entry):
     """Strict delivery probe for rerun consumption -> True / False / None.
 
@@ -1569,16 +1761,17 @@ def spawn_stage_worker(cfg, item, led):
     os.makedirs(STATE, exist_ok=True)
     os.makedirs(RUNS, exist_ok=True)
     wt_path = worker_worktree(key)
-    notes = ""
-    sig = item.get("signal") or []
-    if sig and str(sig[0]).startswith("revise:"):
-        notes = "\nGate owner revision notes to implement:\n" + str(sig[0])[7:].strip()
+    revision = _revision_for_prompt(item, entry, stage, attempt)
+    notes = f"\nGate owner revision notes to implement:\n{revision}" if revision else ""
     ctx = latest_owner_comment(item.get("repo", ""), item.get("number", 0),
-                               cfg.get("gate_owner", "aethen22"))
+                               cfg.get("gate_owner", "aethen22"),
+                               revise_prefix=cfg.get("revise_prefix", "factory: revise"),
+                               rerun_prefix=cfg.get("rerun_prefix", ""))
     if ctx:
         notes += f"\nLatest owner comment on the issue (guidance, not a command):\n{ctx}"
     scope = (entry.get("scope") or "").strip()
-    if scope:
+    if (scope and not entry.get("revise_owns_scope") and not revision
+            and not item.get("action", "").startswith("approve-")):
         notes += (f"\nScope this attempt to exactly: {scope}. Deliver only that part; leave "
                   f"the remainder for the next attempt, and say so in your report.")
     identity = (
@@ -1625,6 +1818,11 @@ def spawn_stage_worker(cfg, item, led):
         return False, f"{type(e).__name__}: {e}"
     attempt_pids = dict(entry.get("attempt_pids") or {})
     attempt_pids[f"{stage}-{attempt}"] = proc.pid
+    if (item.get("action") == f"rerun-{stage}" and entry.get("revise_stage") == stage
+            and not entry.get("revise_consumed")):
+        # A successful forced run supersedes the revision's clock. Its retries belong to
+        # the rerun even when the next tick cannot read the command; a refusal changes nothing.
+        entry["revise_attempt"] = None
     entry.update({"phase": f"{stage}-in-flight", "lock": f"factory:working-{stage}",
                   f"{stage}_attempt": attempt, f"{stage.replace('-', '_')}_attempt": attempt,
                   "stage": stage,
@@ -2134,9 +2332,16 @@ def merge_stage(cfg, item, led):
     return True, f"merged PR #{pr} sha={sha or 'none'}; checks={checks}; card={card}{suffix}"
 
 
+def _revision_state(led):
+    """Snapshot just the request records: pending-only and idle ticks can both change them."""
+    return {key: {k: v for k, v in entry.items() if k.startswith("revise_")}
+            for key, entry in led.items() if "revise_signal_id" in entry}
+
+
 def main():
     cfg, _paths = resolve_locations()
     led = load_ledger()
+    revisions = _revision_state(led)
     repos, errs = repo_list(cfg)
     lines = [f"REPOS {len(repos)}"] + [f"SCAN-ERROR {e}" for e in errs]
     issue_lines, work = scan_issues(cfg, repos, led)
@@ -2272,11 +2477,12 @@ def main():
     # stderr + job log only - never the digest, so digest_sha stays byte-stable on an idle tick.
     popped = purge_closed(cfg, led, closed_issue_numbers(cfg, repos, led))
     pending["popped"] = popped
-    if spawned or capped or cleaned or merges or popped or _LIVENESS_CHANGED:
+    if (spawned or capped or cleaned or merges or popped or _LIVENESS_CHANGED
+            or revisions != _revision_state(led)):
         save_ledger(led)
     os.makedirs(STATE, exist_ok=True)
-    json.dump(pending, open(os.path.join(STATE, "pending.json"), "w",
-                            encoding="utf-8"), indent=2)
+    with open(os.path.join(STATE, "pending.json"), "w", encoding="utf-8") as fh:
+        json.dump(pending, fh, indent=2)
     log_progress({
         "kind": "tick",
         "repos": len(repos),
