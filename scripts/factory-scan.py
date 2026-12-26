@@ -1532,7 +1532,10 @@ def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=Non
         for comment in review_comments:
             created = _utc(comment.get("created_at")) if isinstance(comment, dict) else None
             if created is None or created >= started:
-                return True  # unreadable evidence is not proof of an empty attempt
+                # Freshness alone is no longer delivery (#43 C1): judge the verdicts this attempt
+                # posted. Unreadable verdict evidence still fails open to collect.
+                return verdict_delivery(cfg, repo, num, stage, entry, review_comments,
+                                        _inline_ids(review_comments))
         return False
     if stage == "triage":
         return "factory:awaiting-approval" in labels
@@ -1596,6 +1599,173 @@ def _revision_report(body, stage, num):
     return bool(re.match(rf"(?:the )?(?:revised|updated) {stage}\b", title)
                 or re.match(rf"{stage}\b\s*(?:$|[#:.\(\-\u00b7\u2013\u2014]|(?:is |was )?"
                             rf"(?:{affirmative})\b)", title))
+
+
+# --- #43 C1: machine-readable verdict contract -------------------------------------------
+# A rebuttal used to satisfy delivery on prose alone, so "ACCEPTED, NOT FIXED" collected as
+# status=ok (#40 attempts 2/3). Verdicts are the only evidence delivery is judged on now, and
+# they are NEVER a gate signal (#7 forge guard stays untouched).
+VERDICT_TERMINAL = {"fixed", "withdrawn"}
+_VERDICT_LINE = re.compile(r"^Factory verdict:\s*([A-Za-z0-9_-]+)\s+(\S+)$")
+_FINDINGS_LINE = re.compile(r"^Factory findings:\s*(.+)$")
+_HEAD_LINE = re.compile(r"^Factory head:\s*([0-9a-fA-F]{7,40})$")
+
+
+def _parsable_report(body):
+    """Report discipline copied from _revision_report(): bot-marked, not a ping, last line not a
+    quote block. Only these bodies can carry a verdict, so an owner comment or a quoted reply
+    cannot forge one (#43 C1)."""
+    body = (body or "").strip()
+    if not body.endswith(BOT_MARKER) or PING_MARKER in body:
+        return False
+    text = body[:-len(BOT_MARKER)].rstrip()
+    if not text or BOT_MARKER in text or body.splitlines()[-1].lstrip().startswith(">"):
+        return False
+    return True
+
+
+def verdict_report(items):
+    """Fold `Factory verdict:` / `Factory findings:` / `Factory head:` lines out of bot-marked
+    stage reports -> {"verdicts", "findings", "head"}. Ordered by created_at so a later report
+    supersedes an earlier verdict for the same id (last wins, never a partial re-list).
+    Bodies that are not parsable reports contribute nothing; this never raises."""
+    rows = []
+    for c in items or []:
+        if isinstance(c, dict):
+            rows.append((str(c.get("created_at") or ""), str(c.get("body") or "")))
+    rows.sort(key=lambda r: r[0])
+    verdicts, findings, head = {}, {}, None
+    for _ts, body in rows:
+        if not _parsable_report(body):
+            continue
+        for line in body.splitlines():
+            line = line.strip()
+            m = _VERDICT_LINE.match(line)
+            if m:
+                word = m.group(2).lower()
+                if word in ("fixed", "withdrawn", "deferred"):
+                    verdicts[m.group(1)] = word
+                continue
+            m = _FINDINGS_LINE.match(line)
+            if m:
+                toks = m.group(1).split()
+                for i, tok in enumerate(toks):
+                    if re.match(r"^[A-Za-z0-9_-]+$", tok):
+                        findings.setdefault(tok, toks[i + 1] if i + 1 < len(toks) else "")
+                continue
+            m = _HEAD_LINE.match(line)
+            if m:
+                head = m.group(1)
+    return {"verdicts": verdicts, "findings": findings, "head": head}
+
+
+def _remote_head(repo, branch):
+    """Remote head of refs/heads/<branch> -> sha, None when unreadable (#43 C1 push proof).
+    Read once at spawn and once on the delivery path only - never in the in-flight tick loop."""
+    if not REPO_ROOT or not branch:
+        return None
+    try:
+        p = subprocess.run(["git", "-C", REPO_ROOT, "ls-remote", "origin",
+                            f"refs/heads/{branch}"], capture_output=True, text=True, timeout=30)
+    except Exception:                                   # noqa: BLE001
+        return None
+    if p.returncode != 0:
+        return None
+    out = (p.stdout or "").strip()
+    return out.split()[0] if out else None
+
+
+def _descendant(old, new):
+    """True if `old` is an ancestor of `new` (a descendant push, not a rewrite).
+    git merge-base --is-ancestor: 0 yes, 1 no, anything else is an error -> None (fail open)."""
+    if not REPO_ROOT or not old or not new or old == new:
+        return True if old and old == new else None
+    try:
+        p = subprocess.run(["git", "-C", REPO_ROOT, "merge-base", "--is-ancestor", old, new],
+                           capture_output=True, text=True, timeout=30)
+    except Exception:                                   # noqa: BLE001
+        return None
+    if p.returncode == 0:
+        return True
+    if p.returncode == 1:
+        return False
+    return None
+
+
+def _sha_matches(a, b):
+    """Compare shas tolerating an abbreviation in the report."""
+    if not a or not b:
+        return False
+    return a.startswith(b) or b.startswith(a)
+
+
+def push_proof(entry, report):
+    """-> True | False | None for the `fixed` verdicts in `report` (#43 C1 item 3).
+    None means the evidence is unreadable (no spawn_head recorded, branch unknown, ls-remote
+    failed), which fails OPEN to collect; False is positively observed evidence that nothing
+    was pushed, or a rewrite of the worker branch."""
+    branch = (entry or {}).get("branch") or ""
+    spawn_head = str((entry or {}).get("spawn_head") or "")
+    head = report.get("head")
+    if not any(v == "fixed" for v in (report.get("verdicts") or {})):
+        return None
+    if not head:
+        return False                       # a fixed verdict naming no head is not delivery
+    if not branch or not spawn_head:
+        return None                        # unreadable ledger/spawn evidence: never respawn
+    current = _remote_head(branch_repo(entry), branch)
+    if current is None:
+        return None                        # remote unreadable: fail open (#39 discipline)
+    if current == spawn_head:
+        return False                       # nothing pushed since spawn
+    if not _sha_matches(current, head):
+        return False                       # reported head is not the remote head
+    if _descendant(spawn_head, current) is False:
+        _flag_head_rewrite(entry, branch, spawn_head, current)
+        return False                       # a rewrite: never collect, never merge
+    return True
+
+
+def branch_repo(entry):
+    """Repo slug for a git ls-remote of the item branch (the ledger stores `branch` only)."""
+    return (entry or {}).get("spawn_repo") or (entry or {}).get("repo") or ""
+
+
+def _flag_head_rewrite(entry, branch, spawn_head, current):
+    """A worker rewriting its branch mid-stage is a policy violation (#43 C1 item 6): job log and
+    stderr only, never the digest, so byte-stability holds."""
+    key = (entry or {}).get("key") or f"{branch}"
+    log_progress({"kind": "head-rewrite", "item": key,
+                  "stage": (entry or {}).get("stage") or "adversary", "status": "fail",
+                  "worker": "none",
+                  "error": f"branch {branch}: {spawn_head} is not an ancestor of {current}"})
+    print(f"HEAD-REWRITE {key} {branch} {spawn_head} -> {current}: not a descendant",
+          file=sys.stderr)
+
+
+def verdict_delivery(cfg, repo, num, stage, entry, comments, open_ids=None):
+    """#43 C1 delivery decision for adversary/review-recheck, from the reports in `comments`.
+    True only with zero deferred verdicts, every declared finding id covered, and push proof for
+    every fixed verdict. Positively parsed deferral/omission -> False; absent or unreadable
+    verdict evidence -> True (collect), exactly like the fail-open discipline it replaced."""
+    report = verdict_report(comments)
+    verdicts = report.get("verdicts") or {}
+    declared = set(report.get("findings") or {}) | set(verdicts)
+    if not verdicts and not declared:
+        return True                        # no verdict evidence at all: unreadable, fail open
+    if "deferred" in verdicts.values():
+        return False
+    uncovered = sorted(declared - set(verdicts))
+    if uncovered:
+        return False                       # a report that omits ids is not delivery
+    if push_proof(entry, report) is False:
+        return False
+    # Findings still open on the PR that no verdict covers must block delivery (#43 C1 item 4).
+    # Numeric inline thread ids belong to the thread count, not the verdict namespace, so they are
+    # excluded here; unattributable keys likewise.
+    named = {str(i) for i in (open_ids or [])
+             if not str(i).isdigit() and not str(i).startswith("unattributed-")}
+    return not (named - set(verdicts))
 
 
 def _revision_dates(repo, num, stage, labels, entry, comments):
@@ -1829,6 +1999,11 @@ def spawn_stage_worker(cfg, item, led):
         return False, f"worktree unavailable: {wt_msg}"
     work_dir = posix_path(wt_path)   # #33: ledger, spawn command and prompt share one spelling
     prompt_dir = work_dir             # git-bash mangles backslashes in prompt text
+    # #43 C1: push proof needs the remote head this attempt started from, read ONCE here with
+    # git ls-remote (never inside the tick loop). Absent when unreadable -> delivery fails open.
+    spawn_repo = item.get("repo") or key.rsplit("#", 1)[0]
+    spawn_branch = entry.get("branch") or f"factory-{spawn_repo.rsplit('/', 1)[-1]}-{item.get('number', 0)}"
+    spawn_head = _remote_head(spawn_repo, spawn_branch)
     label_policy = (
         "\nLabel policy: never add, remove or re-add any factory:approve-* or factory:abort "
         "label. Approvals belong to the gate owner alone. If you apply one, the next tick strips "
@@ -1836,14 +2011,29 @@ def spawn_stage_worker(cfg, item, led):
     # #23 C4: ready-to-merge is a gate the tick computes from mergeability + open threads.
     ready_policy = ("\nNever add factory:ready-to-merge. The tick adds it only after the "
                     "adversary delivered, gh reports mergeable=MERGEABLE with "
-                    "mergeStateStatus=CLEAN, and there are zero open review threads.")
+                    "mergeStateStatus=CLEAN, and there is zero open finding and every finding has "
+                    "a terminal verdict.")
+    # #43 C1/C3: delivery is judged on machine-readable verdicts, never on prose.
+    verdict_policy = ""
+    if stage in ("adversary", "review-recheck"):
+        verdict_policy = ("\nVerdict contract (#43 C1): your bot-marked report must carry one "
+                          "machine-readable line per finding id - `Factory verdict: <id> fixed`, "
+                          "`Factory verdict: <id> withdrawn`, or `Factory verdict: <id> deferred` "
+                          "- plus `Factory head: <sha>` naming the pushed head whenever anything "
+                          "is fixed. A deferred verdict, a finding id with no verdict, or a fixed "
+                          "verdict with no pushed descendant head is a FAILED delivery: the tick "
+                          "respawns this stage instead of collecting it, and no stage logs ok.")
+    elif stage == "review":
+        verdict_policy = ("\nFindings block (#43 C3): your bot-marked review body must carry "
+                          "`Factory findings: <id> <path>:<line>` for every finding, one id per "
+                          "finding, so the finding has identity and a recheck can retire it.")
     base = (
         f"Software Factory stage: {stage} for {key}.\n"
         f"Read the issue with gh (labels and comments are the state), produce the stage output, "
         f"post comments ending with <!-- factory-bot -->, update labels, then log the stage:\n"
         f"python scripts/factory-log.py --item {key} --stage {stage} --status ok --duration <s> --worker strata --attempt {attempt}\n"
         f"Work only inside {prompt_dir}. Never push to a default branch. execute_code is blocked "
-        f"in unattended runs - use terminal and file tools.{label_policy}{ready_policy}{notes}")
+        f"in unattended runs - use terminal and file tools.{label_policy}{ready_policy}{verdict_policy}{notes}")
     body = identity + (item.get("prompt") or base)
     with open(prompt_path, "w", encoding="utf-8") as fh:
         fh.write(body)
@@ -1868,6 +2058,8 @@ def spawn_stage_worker(cfg, item, led):
                   "pid": proc.pid, "run_out": out_path,
                   "attempt_pids": attempt_pids,
                   "worktree": wt_path,
+                  "spawn_repo": spawn_repo, "branch": spawn_branch,
+                  "spawn_head": spawn_head or "",
                   "run_started_at": utc_now()})
     led[key] = entry
     log_progress({"kind": "spawn", "item": key, "stage": stage, "status": "ok",
@@ -2017,6 +2209,22 @@ def pr_checks(cfg, repo, pr):
     return True, "pass"
 
 
+def _inline_ids(items):
+    """Top-level inline review comment ids from a comments payload - the same fold
+    _thread_snapshot() uses (replies fold into their parent, an unattributable entry becomes a
+    synthetic key). Pure: never a second read (#23 F4)."""
+    ids = []
+    for c in items or []:
+        if not isinstance(c, dict):
+            ids.append(f"unattributed-{len(ids)}")
+            continue
+        if c.get("in_reply_to_id"):
+            continue
+        cid = c.get("id")
+        ids.append(cid if cid is not None else f"unattributed-{len(ids)}")
+    return ids
+
+
 def _thread_snapshot(repo, pr):
     """ONE read of repos/<repo>/pulls/<pr>/comments -> (ok, thread ids, comments). A
     top-level inline review comment starts a thread and replies carry in_reply_to_id, so the ids
@@ -2048,25 +2256,59 @@ def _thread_snapshot(repo, pr):
     return True, ids, items
 
 
+def _retired_ids(report, entry):
+    """Ids a terminal verdict retires (#43 C3): withdrawn always; fixed only when push proof
+    holds. A `fixed` with no proof keeps the finding open - under-count is never allowed."""
+    proof = push_proof(entry, report) if entry else None
+    out = set()
+    for i, v in (report or {}).get("verdicts") or {}:
+        if v == "withdrawn" or (v == "fixed" and proof is True):
+            out.add(str(i))
+    return out
+
+
+def _finding_ids(cfg, repo, pr, comments=None, entry=None, read_reviews=True):
+    """#43 C3 fold -> (ok, ids, report). Finding identity = top-level inline ids PLUS ids
+    declared in bot-marked `Factory findings:` blocks of /pulls/<pr>/reviews, MINUS ids with a
+    terminal verdict. `read_reviews=False` keeps a readiness tick inside the #23 F4 budget
+    (verdicts then come from the comments snapshot the gate already holds); inline threads
+    already block, so a tick that cannot be ready pays for no extra read. An unreadable reviews
+    read never drops inline ids: over-count only, never under-count."""
+    if comments is None:
+        ok, _ids, comments = _thread_snapshot(repo, pr)
+        if not ok:
+            return False, _ids, {}
+    ids = _inline_ids(comments)
+    report = verdict_report(comments)
+    if not ids and read_reviews:
+        reviews = _api_rows(f"repos/{repo}/pulls/{pr}/reviews")
+        if reviews is not None:
+            report = verdict_report(list(comments) + list(reviews))
+        ids = sorted(report.get("findings") or {})
+    retired = _retired_ids(report, entry)
+    return True, [i for i in ids if str(i) not in retired], report
+
+
 def thread_report(cfg, repo, pr):
     """Public (ok, thread ids) view for callers that don't need delivery evidence."""
     ok, ids, _comments = _thread_snapshot(repo, pr)
     return ok, ids
 
 
-def open_threads(cfg, repo, pr):
-    """Unresolved inline review threads -> (ok, count), folded from thread_report()'s single
-    read (#23 F4). Count == len(ids): one per top-level inline comment, replies never open a
-    thread of their own. Fail-closed reason strings are unchanged (#20/#22 transport)."""
-    ok, ids = thread_report(cfg, repo, pr)
+def open_threads(cfg, repo, pr, entry=None):
+    """Unresolved finding ids -> (ok, count), folded from ONE comments read plus, only when the
+    inline fold is empty, ONE reviews read (#23 F4 + #43 C3). Count == len(ids): one per
+    top-level inline comment, replies never open a thread of their own. Fail-closed reason
+    strings are unchanged (#20/#22 transport)."""
+    ok, ids, _report = _finding_ids(cfg, repo, pr, entry=entry)
     return (True, len(ids)) if ok else (False, ids)
 
 
-def thread_ids(cfg, repo, pr):
-    """Thread ids = thread identity, from thread_report()'s one read (#23 C5). Callers that need
-    count AND ids must call thread_report() directly - never both wrappers, that was the
-    duplicate read (#23 F4). No new transport, and never reviewThreads."""
-    return thread_report(cfg, repo, pr)
+def thread_ids(cfg, repo, pr, entry=None):
+    """Thread ids = thread identity (#23 C5), now including bot-marked `Factory findings:` ids
+    (#43 C3). Callers that need count AND ids must call _finding_ids() directly - never both
+    wrappers, that was the duplicate read (#23 F4). No new transport, and never reviewThreads."""
+    return _finding_ids(cfg, repo, pr, entry=entry)[:2]
 
 
 def pr_mergeability(cfg, repo, pr):
@@ -2108,17 +2350,31 @@ def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None, *, revi
         if not tok:
             return fail(ids)
         threads = max(threads or 0, len(ids))
-    mok, mergeable, merge_state = pr_mergeability(cfg, repo, pr)
-    if not mok:
-        return fail(f"pr={pr} mergeability unreadable")
     if int((entry or {}).get("adversary_attempt") or 0) <= 0:
         return True, False, f"pr={pr} adversary not delivered"
     if not _review_run_delivered(cfg, repo, num, labels, entry, review_comments):
         return True, False, f"pr={pr} adversary run not delivered"
-    if mergeable != "MERGEABLE" or merge_state != "CLEAN":
-        return True, False, f"pr={pr} mergeable={mergeable} mergeStateStatus={merge_state}"
+    # #43 C2: readiness additionally needs a terminal verdict for every finding. Verdicts come
+    # from the snapshot this gate already holds (no extra endpoint read), and reason strings carry
+    # ids only, so the monitor digest stays byte-stable. Unreadable evidence never adds a label.
+    tok, finding_ids, report = _finding_ids(cfg, repo, pr, review_comments, entry,
+                                            read_reviews=False)
+    if not tok:
+        return fail(finding_ids)
+    deferred = sorted(i for i, v in (report or {}).get("verdicts") or {} if v == "deferred")
+    pending = sorted(str(i) for i in finding_ids
+                     if not str(i).isdigit() and not str(i).startswith("unattributed-"))
+    if deferred or pending:
+        return True, False, f"pr={pr} findings unfixed: {','.join(sorted(set(deferred + pending)))}"
     if threads:
         return True, False, f"pr={pr} open threads={threads}"
+    # Mergeability is read only on the ready path (#43 C2/#23 F4 budget): a tick that cannot be
+    # ready costs no pr view.
+    mok, mergeable, merge_state = pr_mergeability(cfg, repo, pr)
+    if not mok:
+        return fail(f"pr={pr} mergeability unreadable")
+    if mergeable != "MERGEABLE" or merge_state != "CLEAN":
+        return True, False, f"pr={pr} mergeable={mergeable} mergeStateStatus={merge_state}"
     return True, True, f"pr={pr} MERGEABLE/CLEAN open threads=0"
 
 
