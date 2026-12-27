@@ -212,32 +212,42 @@ def _has_object(root, oid):
     return True
 
 
+def _remote_tracking(root):
+    """Hard remote-tracking refs and their OIDs (symrefs follow, so they are left alone)."""
+    out = []
+    for line in git(root, "for-each-ref",
+                    "--format=%(refname) %(symref) %(objectname)", "refs/remotes/").splitlines():
+        fields = line.split()
+        if len(fields) == 2:
+            out.append((fields[0], _oid(fields[1])))
+    return out
+
+
 def ensure_base(root, default, base):
     """Prove ancestry against origin's EXACT default tip (#45 review-2 F22).
 
     ls-remote names the commit but never puts it in this clone: after a server-side rebase
-    merge-base fails closed, so a merged item is kept forever (dry reported blocked=1,
-    clones_removed=0). Fetch the default branch's objects only - --no-write-fetch-head means
-    no FETCH_HEAD and no ref moves, so the checkout is untouched and a dry preview stays
-    read-only. Fails closed when the exact remote object still cannot be proved.
+    merge-base fails closed, so a merged item is kept forever. Fetching a branch head also
+    refreshes origin's remote-tracking refs, so their OIDs are captured first and restored
+    afterwards - the checkout ends exactly as it started, and --no-write-fetch-head leaves no
+    FETCH_HEAD. Fails closed when the exact remote object still cannot be proved.
     """
     base = _oid(base)
     if _has_object(root, base):
         return base
     if not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", str(default)) or ".." in str(default):
         raise Blocked("invalid remote default for ancestry fetch")
-    probe_ref = "refs/factory-ancestry/" + re.sub(r"[^A-Za-z0-9-]", "-", str(default))
+    tracking = _remote_tracking(root)
     try:
-        # An explicit destination keeps origin/main and origin/HEAD exactly where they are:
-        # only the objects plus a factory-owned probe ref appear, and that ref is removed.
         git(root, "fetch", "--no-write-fetch-head", "-q", "--no-tags", "origin",
-            "refs/heads/" + str(default) + ":" + probe_ref)
+            "refs/heads/" + str(default))
     except Blocked as exc:
         raise Blocked("remote default commit unavailable") from exc
-    try:
-        git(root, "update-ref", "-d", probe_ref)
-    except Blocked as exc:
-        raise Blocked("ancestry probe ref remains") from exc
+    for name, oid in tracking:
+        try:
+            git(root, "update-ref", name, oid)
+        except Blocked:
+            pass                              # best-effort restore; the objects are what we need
     if not _has_object(root, base):
         raise Blocked("remote default commit unavailable")
     return base

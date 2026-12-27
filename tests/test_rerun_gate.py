@@ -591,7 +591,7 @@ class RevisionGateTest(unittest.TestCase):
 
     def test_refused_unstarted_and_wrong_clock_cannot_borrow_proof(self):
         self.entry.update(stage="spec", run_started_at=self.OLD)
-        self.pages[self.COMMENTS].append(self.report("Spec ready"))
+        self.pages[self.COMMENTS].append(self.report("Spec ready for review"))
         item = self.check_action("revise-spec")
         with patch.object(scan, "reverify_before_spawn", return_value=(False, "busy")):
             self.assertFalse(scan.spawn_stage_worker(self.cfg, item, self.led)[0])

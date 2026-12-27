@@ -309,19 +309,26 @@ class CleanupGateTest(unittest.TestCase):
     def test_remote_only_default_tip_is_proved_without_mutating_the_checkout(self):
         """F22: ls-remote names origin's tip but never puts that commit in the item clone, so
         ancestry used to fail closed and a merged item was kept forever. The preview fetches
-        objects only - no ref moves, no FETCH_HEAD - and still counts the clone."""
+        objects and restores every remote-tracking ref, so the checkout ends as it started."""
         tip = self.advance_origin()
         probe = subprocess.run(["git", "-C", self.clone, "cat-file", "-e", tip + "^{commit}"],
                                capture_output=True)
         self.assertNotEqual(probe.returncode, 0)      # the exact remote object is unreadable
         refs_before = git(self.clone, "for-each-ref", "--format=%(refname) %(objectname)")
-        result = run_plan(self.l, False)
-        self.assertEqual(result["counts"]["clones_removed"], 1, result["lines"])
-        self.assertEqual(result["counts"]["blocked"], 0, result["lines"])
+        dry = run_plan(self.l, False)
+        self.assertEqual(dry["counts"]["clones_removed"], 1, dry["lines"])   # ancestry proved
+        self.assertEqual(dry["counts"]["blocked"], 0, dry["lines"])
         self.assertEqual(git(self.clone, "for-each-ref", "--format=%(refname) %(objectname)"),
                          refs_before)
         self.assertFalse(Path(self.clone, "FETCH_HEAD").exists())
         self.assertEqual(git(self.clone, "rev-parse", "HEAD"), git(self.clone, "rev-parse", "main"))
+        self.assertTrue(os.path.isdir(self.clone))    # dry never removes
+        result = run_plan(self.l, True)
+        self.assertEqual(result["counts"]["clones_removed"], 1, result["lines"])
+        self.assertEqual(result["counts"]["blocked"], 0, result["lines"])
+        self.assertFalse(os.path.isdir(self.clone))
+        self.assertFalse(Path(self.clone, "FETCH_HEAD").exists())
+        self.assertTrue(os.path.isdir(self.control))
 
     def test_interleaved_local_edit_during_the_slow_lookup_keeps_the_clone(self):
         """F19: the paginated open-item lookup is slow and unheld. Anything written while it

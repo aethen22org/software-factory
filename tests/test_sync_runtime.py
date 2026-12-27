@@ -700,6 +700,7 @@ class UntrackMigrationTest(unittest.TestCase):
         other = self.second_checkout()
         self.run_step(other, "--preserve-untracked")
         git(other, "checkout", "-q", self.head)
+        os.makedirs(os.path.join(other, "logs"), exist_ok=True)
         Path(other, "logs", "progress.jsonl").write_text("written after the update\n",
                                                          encoding="utf-8")
         out = self.run_step(other, "--restore-untracked")

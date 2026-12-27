@@ -408,17 +408,20 @@ class LifecycleTest(unittest.TestCase):
         pointer = ("Spec #1 delivered\nRead the full specification at "
                    "https://github.com/aethen22org/software-factory/issues/1\n<!-- factory-bot -->")
         self.stub_gh([issue_item(1, ["factory:working-spec"])],
-                     comments=[{"body": pointer, "created_at": "2026-12-23T13:00:00Z"}])
+                     comments=[{"body": pointer, "created_at": "2026-12-23T13:00:00Z",
+                                "user": {"login": "Aethen22"}}])
         lines, _ = scan.scan_issues(CFG, [REPO], led)
         self.assertEqual(lines, [f"{KEY} spec-in-flight empty-spec->respawn"])
         self.stub_gh([issue_item(1, ["factory:working-spec"])],
                      comments=[{"body": f"Spec #1 delivered\n{self.SPEC_BODY}\n<!-- factory-bot -->",
-                                "created_at": "2026-12-23T11:00:00Z"}])
+                                "created_at": "2026-12-23T11:00:00Z",
+                                "user": {"login": "Aethen22"}}])
         lines, _ = scan.scan_issues(CFG, [REPO], led)
         self.assertEqual(lines, [f"{KEY} spec-in-flight empty-spec->respawn"])
         self.stub_gh([issue_item(1, ["factory:working-spec"])],
                      comments=[{"body": f"Spec #1 delivered\n{self.SPEC_BODY}\n<!-- factory-bot -->",
-                                "created_at": "2026-12-23T13:00:00Z"}])
+                                "created_at": "2026-12-23T13:00:00Z",
+                                "user": {"login": "Aethen22"}}])
         lines, _ = scan.scan_issues(CFG, [REPO], led)
         self.assertEqual(lines, [f"{KEY} spec-in-flight collect-spec"])
 
@@ -545,9 +548,10 @@ class LifecycleTest(unittest.TestCase):
         """F3: an unknown primary pid plus a live child must not collect, respawn or delete."""
         wt = os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1")
         self.assertTrue(scan.ensure_worker_worktree(CFG, wt)[0])
+        self.stub_gh([issue_item(1, ["factory:working-spec"])], comments=[])
         led = {KEY: self.entry(phase="spec-in-flight", lock="factory:working-spec", stage="spec",
                                run_out=self.footer_file("live-spec.out"), worktree=wt,
-                               windows_pids=[4242])}
+                               windows_pids=[4242], attempt_pids={"spec-1": 999999})}
         with patch.object(scan, "probe_pid",
                           lambda pid: (scan.PROBE_UNKNOWN, "winerr 5") if pid == 999999
                           else (scan.PROBE_ALIVE, "live child")):
