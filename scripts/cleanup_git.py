@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlencode
 
 
@@ -29,14 +30,14 @@ class Quarantined(Blocked):
 
 def run(args):
     try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=60,
-                           encoding="utf-8", errors="strict")
+        p = subprocess.run(args, capture_output=True, timeout=60)
+        output = p.stdout.decode("utf-8") if isinstance(p.stdout, bytes) else p.stdout
     except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
         raise Blocked(f"{args[0]} unavailable") from exc
-    if p.returncode:
+    if p.returncode or not isinstance(output, str):
         # Never echo subprocess output (possibly remote URLs or headers) in reports.
         raise Blocked(f"{args[0]} read/write refused")
-    return p.stdout.rstrip("\r\n")
+    return output.rstrip("\r\n")
 
 
 def gh(args, *, pages=False):
@@ -166,7 +167,7 @@ def _oid(value):
     return value
 
 
-def pr_evidence(repo, branch, pr, default, scan):
+def pr_evidence(repo, branch, pr, default, scan, gate_owner="aethen22"):
     query = urlencode({"state": "all", "head": repo.split("/")[0] + ":" + branch, "per_page": 100})
     matches = rows(f"repos/{repo}/pulls?{query}")
     for row in matches:
@@ -196,13 +197,30 @@ def pr_evidence(repo, branch, pr, default, scan):
     if not scan or any(not isinstance(r.get("body"), str) or not scan._report_time(r)
                        for r in inline + reviews):
         raise Blocked("unreadable review")
-    report = scan.verdict_report(inline + reviews)
-    ids = set(map(str, scan._inline_ids(inline))) | set(report["findings"])
-    for finding in ids:
-        vote = report["verdicts"].get(finding)
-        if finding.startswith("unattributed-") or not (vote == "withdrawn" or
-                (vote == "fixed" and report.get("head") == tip)):
-            raise Keep("unresolved review")
+    inventory = scan.verdict_report(inline + reviews)
+    roots = scan._inline_ids(inline)
+    if (any(type(cid) is not int or cid <= 0 for cid in roots)
+            or any(row.get("in_reply_to_id") is not None and row["in_reply_to_id"] not in roots for row in inline)):
+        raise Keep("unattributed inline discussion")
+    ids = set(map(str, roots)) | set(inventory["findings"])
+    if not ids:
+        return tip
+    # A reply, an earlier vote or an owner-looking marker on a foreign review
+    # cannot retire a thread. Require a single later report on the merged head.
+    at = inventory.get("at")
+    candidates = [r for r in reviews if scan._report_time(r) == at]
+    if not at or len(candidates) != 1 or any(k.startswith("unattributed-") for k in ids):
+        raise Keep("unresolved review")
+    row = candidates[0]
+    report = scan.worker_report(row, gate_owner, pr, tip)
+    if (not report or report["stage"] not in ("adversary", "review-recheck")
+            or report["head"] != tip or report["verdicts"] != inventory["verdicts"]
+            or any(report["verdicts"].get(k) not in ("fixed", "withdrawn") for k in ids)):
+        raise Keep("unresolved review")
+    for comment in inline:
+        updated = scan._utc(comment.get("updated_at", comment.get("created_at")))
+        if not updated or max(updated, scan._report_time(comment)) >= at:
+            raise Keep("inline discussion after verdict")
     return tip
 
 
@@ -269,15 +287,15 @@ def _worktrees(root):
         yield canonical(values["worktree"]), values.get("branch")
 
 
-def branch_plan(root, repo, branch, entry, wt, scan):
+def branch_plan(root, repo, branch, entry, wt, scan, *, gate_owner="aethen22", worktree_head=None):
     ref = "refs/heads/" + branch
     git(root, "check-ref-format", ref)
     default, base, remote = _remote(root, ref)
     if branch == default:
         raise Keep("default branch")
     local = _local(root, ref)
-    merged = pr_evidence(repo, branch, entry.get("pr"), default, scan)
-    tips = {remote, local} - {None, merged}
+    merged = pr_evidence(repo, branch, entry.get("pr"), default, scan, gate_owner)
+    tips = {remote, local, worktree_head} - {None, merged}
     if tips:
         with ancestry_repo(root, default, base) as evidence:
             for oid in tips:
@@ -327,6 +345,51 @@ def _identity(path):
     return [info.st_dev, info.st_ino]
 
 
+def _clean(root, spec=None):
+    """Porcelain alone hides skip-worktree and assume-unchanged edits. Require
+    normal index entries and no nested submodule checkout we cannot inspect."""
+    index = git(root, "ls-files", "-v", "--stage", "-z")
+    if any(not row.startswith("H ") or row.startswith("H 160000 ") for row in index.split("\0") if row):
+        raise Keep("checkout index hides local work")
+    status = git(root, "status", "--porcelain=v1", "-z", "--ignored", "--untracked-files=all",
+                 "--ignore-submodules=none")
+    if spec:
+        relative = spec.relative_to(root).as_posix()
+        return status in (f"?? {relative}\0", f"!! {relative}\0")
+    return not status
+
+
+class Checkout(NamedTuple):
+    head: str
+    branch: str
+    directory: list
+    spec: object
+
+
+def checkout_state(owner, wt, num, expected_ref):
+    """Bind branch/HEAD and the one owned file to the registered directory."""
+    if not wt:
+        return None
+    identity = _identity(wt)
+    if canonical(git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")) != canonical(owner / ".git"):
+        raise Keep("worktree registration changed")
+    head = _oid(git(wt, "rev-parse", "HEAD"))
+    branch = git(wt, "rev-parse", "--symbolic-full-name", "HEAD")
+    if branch not in ("HEAD", expected_ref):
+        raise Keep("different worktree branch")
+    spec = local_spec(wt, num)
+    if not _clean(wt, spec):
+        raise Keep("uncommitted worktree files")
+    return Checkout(head, branch, identity, file_identity(spec) if spec else None)
+
+
+def file_identity(path):
+    info = direct(path).stat()
+    if not info.st_ino or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise Blocked("ambiguous file identity")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _clone_state(root, repo, evidence, base, skipped, removed_refs):
     """All checks are local, including after the last remote read and after rename."""
     verify_origin(root, repo)
@@ -344,7 +407,7 @@ def _clone_state(root, repo, evidence, base, skipped, removed_refs):
         tips.add(_oid(oid))
     for tip in tips:
         git(evidence, "merge-base", "--is-ancestor", tip, base)
-    if git(root, "status", "--porcelain", "--ignored", "--untracked-files=all"):
+    if not _clean(root):
         raise Keep("clone changed during cleanup")
     return _identity(root), _identity(root / ".git"), head, refs
 
@@ -370,7 +433,7 @@ def recover_clone(loc, repo):
     journal.unlink()
 
 
-def remove_clone(loc, repo, root, base, removed, apply, default=""):
+def remove_clone(loc, repo, root, base, removed, apply, default="", *, check_workers=None):
     control = direct(loc["repo_root"])
     if root == control or root in control.parents or control in root.parents:
         return 0
@@ -381,7 +444,10 @@ def remove_clone(loc, repo, root, base, removed, apply, default=""):
     with ancestry_repo(root, default, base) as evidence:
         def check(path):
             source = path if evidence == root else evidence
-            return _clone_state(path, repo, source, base, skipped, removed_refs)
+            state = _clone_state(path, repo, source, base, skipped, removed_refs)
+            if check_workers:
+                check_workers()
+            return state
 
         initial = check(root)
         for _ in range(2):

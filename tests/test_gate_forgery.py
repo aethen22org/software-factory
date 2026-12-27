@@ -200,9 +200,13 @@ class ForgeryTest(LifecycleTest):
     def test_owner_approval_mid_run_preserved(self):
         started = NOW - timedelta(hours=1)
         out = self.footer_file("mid-run.out")
+        specs = os.path.join(self.tmp, "docs", "specs")
+        os.makedirs(specs, exist_ok=True)
+        with open(os.path.join(specs, "issue-1.md"), "w", encoding="utf-8") as draft:
+            draft.write(self.SPEC_BODY)
         led = {KEY: self.entry(stage="spec", lock="factory:working-spec",
                                phase="spec-in-flight", run_started_at=iso(started), run_out=out,
-                               spec_local=True)}
+                               spec_local=True, worktree=self.tmp)}
         report = bot_comment(started + timedelta(minutes=20),
                              f"Spec #1 delivered\n{self.SPEC_BODY}")
         self.stub_gh([issue_item(1, ["factory:working-spec", SPEC])],

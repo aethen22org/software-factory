@@ -191,7 +191,9 @@ def load(progress):
         if not line:
             continue
         try:
-            events.append(json.loads(line))
+            event = json.loads(line)
+            if isinstance(event, dict):
+                events.append(event)
         except json.JSONDecodeError:
             continue
     return events
@@ -295,11 +297,8 @@ def main():
     events = load(progress)
     recent = []
     for e in events:
-        try:
-            ts = datetime.fromisoformat(e.get("ts", ""))
-        except ValueError:
-            continue
-        if ts >= cutoff:
+        ts = factory_config.progress_time(e)
+        if ts is not None and ts >= cutoff:
             recent.append(e)
 
     ticks = [e for e in recent if e.get("kind") == "tick"]

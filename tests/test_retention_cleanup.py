@@ -144,7 +144,7 @@ class LedgerAndPendingTest(unittest.TestCase):
         # Isolate state transactions; the Git and gh gates run in test_cleanup_gates.
         def state_only(loc, cfg, key, led, pending):
             hygiene.eligible(key, led[key], led, pending)
-            return "", None, None, None, None, [], None
+            return "", None, None, None, None, {}, None
 
         with mock.patch.object(hygiene, "authorized", return_value=True), \
              mock.patch.object(hygiene, "pid_state", lambda pid: pid_state), \

@@ -249,32 +249,36 @@ def graphql(query, timeout=90):
     tok = _projects_token()
     if not tok:
         return False, "no projects token in .env (GH_PROJECTS_TOKEN)"
+    ok, body = _github_text(["curl", "-s", "-X", "POST", "https://api.github.com/graphql",
+                             "-H", f"Authorization: bearer {tok}", "-H", "Content-Type: application/json",
+                             "--data", json.dumps({"query": query})], timeout)
+    if not ok:
+        return False, body
     try:
-        p = subprocess.run(
-            ["curl", "-s", "-X", "POST", "https://api.github.com/graphql",
-             "-H", f"Authorization: bearer {tok}",
-             "-H", "Content-Type: application/json",
-             "--data", json.dumps({"query": query})],
-            capture_output=True, text=True, timeout=timeout)
-    except Exception as e:                                   # noqa: BLE001
-        return False, f"{type(e).__name__}: {e}"
-    if p.returncode != 0:
-        return False, (p.stderr or p.stdout).strip()[:400]
-    try:
-        return True, json.loads(p.stdout)
+        return True, json.loads(body)
     except json.JSONDecodeError:
-        return False, p.stdout[:400]
+        return False, body[:400]
+
+
+def _github_text(args, timeout):
+    # Windows text-mode pipes decode in a reader thread: a locale error there
+    # can leave stdout=None. Decode strictly here, before any proof is parsed.
+    try:
+        p = subprocess.run(args, capture_output=True, timeout=timeout)
+        if p.returncode:
+            return False, (p.stderr or p.stdout or b"").decode("utf-8", "replace").strip()[:400]
+        if p.stdout is None:
+            return False, "missing GitHub output"
+        return True, p.stdout.decode("utf-8").strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+        return False, f"GitHub read failed: {type(exc).__name__}"  # never echo argv or headers
 
 
 def run(args, timeout=60):
     """gh CLI call -> (ok, parsed json or text)."""
-    try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
-    except Exception as e:                                   # noqa: BLE001
-        return False, f"{type(e).__name__}: {e}"
-    if p.returncode != 0:
-        return False, (p.stderr or p.stdout).strip()[:400]
-    body = p.stdout.strip()
+    ok, body = _github_text(args, timeout)
+    if not ok:
+        return False, body
     if not body:
         return True, None
     try:
@@ -1612,11 +1616,13 @@ def _future_start(repo, num, stage, raw, started):
 def _draft_matches(worktree, num, body):
     """Compare all pasted text (excluding the envelope), not a URL or word count."""
     try:
+        if not worktree or not Path(worktree).is_absolute():
+            return False
         draft = Path(worktree, "docs", "specs", f"issue-{num}.md")
         if draft.resolve() != draft.absolute() or not draft.is_file():
             return False
         text = draft.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeError, RuntimeError):
+    except (OSError, TypeError, ValueError, RuntimeError):
         return False
     payload = body.strip()[:-len(BOT_MARKER)].partition("\n")[2].strip()
     return bool(text) and payload.replace("\r\n", "\n") == text
@@ -1653,8 +1659,7 @@ def _bind_spec(repo, num, entry, comments, gate_owner, *, before=None):
             best = created, cid, row["body"]
     if not best:
         return False
-    if entry.get("spec_local") and entry.get("worktree") and not _draft_matches(
-            entry["worktree"], num, best[2]):
+    if entry.get("spec_local") and not _draft_matches(entry.get("worktree"), num, best[2]):
         return False
     entry["spec_comment"] = f"{repo}#{num}#issuecomment-{best[1]}"
     return True
@@ -1737,8 +1742,12 @@ def _revision_report(body, stage, num, *, local=False):
         # pasted spec itself. Stripped of links, markup and path mentions, a pointer or
         # status sentence is not evidence - for numbered headings and path headings alike.
         payload = text.partition("\n")[2].strip()
-        payload = re.sub(r"<!--.*?-->|https?://\S+|docs/specs/issue-\d+\.md", "", payload,
-                         flags=re.I | re.S)
+        # Strip the entire link before removing bare URLs. A long label, image
+        # alt text or reference title is not prose in either required section.
+        payload = re.sub(r"<!--.*?(?:-->|\Z)|<a\b[^>]*>.*?(?:</a\s*>|\Z)|"
+                         r"^[ \t]*\[[^\]\n]+\]:[^\n]*|"
+                         r"!?\[(?:[^\[\]]|\[[^\]]*\])*\](?:\([^)]*\)|\[[^\]]*\])?|"
+                         r"https?://\S+|docs/specs/issue-\d+\.md", " ", payload, flags=re.I | re.S | re.M)
         if len(re.findall(r"\w+", payload)) < 25:
             return False
         if local:
@@ -1750,7 +1759,7 @@ def _revision_report(body, stage, num, *, local=False):
             sections = re.split(r"(?im)^##[ \t]+(scope|acceptance criteria)[ \t]*\r?$", payload)
             return (len(sections) == 5 and sections[1].lower() == "scope"
                     and sections[3].lower() == "acceptance criteria"
-                    and all(len(re.findall(r"\w+", part.split("\n## ")[0])) >= 5
+                    and all(len(re.findall(r"\w+", re.split(r"(?m)^#{1,2}[ \t]+", part, maxsplit=1)[0])) >= 5
                             for part in (sections[2], sections[4])))
         paths = re.findall(r"docs/specs/issue-(\d+)\.md\b", title)
         if paths and str(num) not in paths:
@@ -1841,6 +1850,65 @@ def verdict_report(items, *, started=None):
             for key in declared:
                 report["verdicts"].pop(key, None)
     return report
+
+
+def worker_report(row, owner, pr, tip):
+    """Authenticate one actual PR write for logging and cleanup, not a quoted body.
+
+    Accept the REST and gh pr list shapes already read by the scan. This is not
+    gate authority: the tick still requires its own receipts and push proof.
+    """
+    if not isinstance(row, dict) or row.get("state") != "COMMENTED" or not _oid(tip):
+        return None
+    user = row.get("user", row.get("author"))
+    commit = row.get("commit")
+    oid = row.get("commit_id", commit.get("oid") if isinstance(commit, dict) else None)
+    at = _utc(row.get("submitted_at", row.get("submittedAt")))
+    body = row.get("body")
+    if (not isinstance(user, dict) or not isinstance(user.get("login"), str) or not owner
+            or not same_login(user["login"], owner) or oid != tip or not at or at > _utc(utc_now())
+            or not isinstance(body, str) or not _parsable_report(body)):
+        return None
+    lines = body.strip().splitlines()
+    stage = re.fullmatch(rf"Factory (review|adversary|review-recheck): N={tip}", lines[0])
+    attempt = re.fullmatch(rf"Attempt ([1-9]\d{{0,8}}): PR #{pr}", lines[1]) if len(lines) >= 4 else None
+    declarations = [line for line in lines if line.startswith("Factory findings:")]
+    if (not stage or not attempt or not declarations
+            or any(not re.fullmatch(r"Factory findings:(?: [A-Za-z0-9_-]+ \S+:[1-9]\d*)?", line)
+                   for line in declarations)):
+        return None
+    report = verdict_report([{"body": body, "submitted_at": at}])
+    if report["verdicts"] and report["head"] != tip:
+        return None
+    if "withdrawn" in report["verdicts"].values() and not any(
+            line.strip() and not line.startswith("Factory ") for line in lines[2:-1]):
+        return None  # a withdrawal needs evidence beyond the machine fields
+    return dict(report, stage=stage[1], attempt=int(attempt[1]), at=at)
+
+
+def _record_review_actions(cfg, entry, snapshot):
+    """Use the scan's snapshot, never a second read or transcript prose."""
+    stage = entry.get("stage")
+    started = _utc(entry.get("run_started_at"))
+    if (stage not in ("review", "adversary", "review-recheck") or not started
+            or not entry.get("run_out") or entry.get("collected_out") == entry["run_out"]):
+        return
+    pr, tip = snapshot.get("number"), snapshot.get("headRefOid") or snapshot.get("remote_head")
+    if type(pr) is not int or entry.get("pr") not in (None, pr) or not isinstance(snapshot.get("reviews"), list):
+        return
+    for row in snapshot["reviews"]:
+        report = worker_report(row, cfg.get("gate_owner", "aethen22"), pr, tip)
+        if (not report or report["stage"] != stage or report["at"] < started
+                or report["attempt"] != stage_attempt(entry, stage)):
+            continue
+        actions = [f"pr:{pr}"]
+        # verdict_report includes votes in its inventory. Only declarations
+        # actually made by this worker have a path, not inherited IDs.
+        ids = [key for key, path in report["findings"].items() if path]
+        if ids:
+            actions.append("findings:" + ",".join(ids))
+        actions.extend(f"verdict:{key} {vote}" for key, vote in report["verdicts"].items())
+        entry["run_actions"] = list(dict.fromkeys([*entry.get("run_actions", []), *actions]))
 
 
 def _item_git(repo, *args):
@@ -2775,9 +2843,11 @@ def _finding_ids(cfg, repo, pr, comments=None, entry=None, *, snapshot=None):
     if not isinstance(reviews, list) or not all(
             isinstance(r, dict) and isinstance(r.get("body"), str) for r in reviews):
         return False, "review bodies unreadable", None
-    if snapshot is not None:
-        snapshot.update(number=pr, reviews=reviews)
+    if snapshot is None:
+        snapshot = {}
+    snapshot.update(number=pr, reviews=reviews)
     pending, evidence = verdict_delivery(repo, entry or {}, comments, reviews, ids, snapshot)
+    _record_review_actions(cfg, entry or {}, snapshot)
     return True, pending, evidence
 
 
@@ -2902,6 +2972,7 @@ def _review_gate(cfg, repo, num, labels, entry, phase, snapshot=None, comments=N
         return "none", None, None
     if entry.get("ready_head") != snapshot["headRefOid"]:
         entry.pop("ready_head", None)
+    _record_review_actions(cfg, entry, snapshot)
     if _conflicting(snapshot):
         _require_repair(key, entry, snapshot, phase)
         return "repair-required", None, None
@@ -3330,12 +3401,13 @@ def main():
     cfg, _paths = resolve_locations()
     led = load_ledger()
     revisions = _revision_state(led)
-    for key, entry in led.items():
-        collect_summary(key, entry)
     repos, errs = repo_list(cfg)
     lines = [f"REPOS {len(repos)}"] + [f"SCAN-ERROR {e}" for e in errs]
     issue_lines, work = scan_issues(cfg, repos, led)
     proj_lines, proj_work = scan_projects(cfg, led)
+    # Include authenticated PR actions before the next spawn replaces run_out.
+    for key, entry in led.items():
+        collect_summary(key, entry)
     digest = sorted(lines + issue_lines + proj_lines)
     print("\n".join(digest))
     # machine-readable side file for the orchestrator (not part of the monitor digest)

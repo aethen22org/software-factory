@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import cleanup_git as resources                        # noqa: E402
 import factory_config                                  # noqa: E402
-from cleanup_git import Blocked, Keep, canonical, direct  # noqa: E402
+from cleanup_git import Blocked, Keep, direct  # noqa: E402
 
 
 @lru_cache(maxsize=1)
@@ -65,13 +65,10 @@ def filter_lines(progress, cutoff):
     with open(progress, encoding="utf-8") as fh:
         for line in fh:
             try:
-                ts = datetime.fromisoformat(str(json.loads(line).get("ts", "")))
-            except (AttributeError, ValueError, TypeError):
-                kept.append(line)
-                continue
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            if ts >= cutoff:
+                ts = factory_config.progress_time(json.loads(line))
+            except ValueError:
+                ts = None
+            if ts is None or ts >= cutoff:
                 kept.append(line)
             else:
                 dropped += 1
@@ -126,16 +123,17 @@ def in_flight(entry, *, require_pid=True):
 
 
 def item_terminal(repo, num, entry):
+    """Return fresh Done evidence separately from ledger-only eligibility."""
     data = resources.gh(["issue", "view", num, "--repo", repo, "--json", "number,state,labels"])
-    labels = resources.labels(data)
+    labels = {label.casefold() for label in resources.labels(data)}
     if (data.get("number") != int(num) or data.get("state") != "CLOSED"
-            or any(label.startswith("factory:working-") for label in labels)
-            or labels.intersection({"factory:blocked", "factory:escalated", "factory:review",
-                                    "factory:ready-to-merge"})):
+            or any(label.startswith("factory:") and label != "factory:done" for label in labels)):
         raise Keep("issue active or locked")
-    if "factory:done" not in labels and not (entry.get("phase") == "terminal" and
-                                             re.fullmatch("[0-9a-f]{40}", entry.get("merge_sha") or "")):
+    if "factory:done" in labels:
+        return True
+    if entry.get("phase") != "terminal" or not re.fullmatch("[0-9a-f]{40}", entry.get("merge_sha") or ""):
         raise Keep("terminal proof missing")
+    return False
 
 
 def card_terminal(key, cfg):
@@ -177,11 +175,24 @@ def scratch_files(loc, safe):
         for path in folder.iterdir():
             if not re.fullmatch(re.escape(safe) + "-" + shape, path.name) or not direct(path).is_file():
                 continue
-            if path.suffix == ".pid":
-                raw = path.read_text(encoding="utf-8").strip()
-                if not raw.isdecimal() or pid_state(int(raw)) != "dead":
-                    raise Keep("scratch pid live or unknown")
             yield path
+
+
+def _scratch_stamp(path):
+    identity = resources.file_identity(path)
+    pid = None
+    if path.suffix == ".pid":
+        raw = path.read_text(encoding="utf-8").strip()
+        if not re.fullmatch(r"[1-9]\d{0,9}", raw):
+            raise Keep("scratch pid unreadable")
+        pid = int(raw)
+        if pid_state(pid) != "dead" or resources.file_identity(path) != identity:
+            raise Keep("scratch pid live, unknown or changed")
+    return identity, pid
+
+
+def _scratch(loc, key):
+    return {path: _scratch_stamp(path) for path in sorted(scratch_files(loc, _safe(key)))}
 
 
 def _read(path):
@@ -203,19 +214,24 @@ def _pending_key(row):
     return row["key"]
 
 
-def _pending(pending, key):
+def _pending_rows(pending):
     for field in ("work", "spawned", "capped", "worktree_cleaned", "merges", "popped"):
         rows = pending.get(field, [])
         if not isinstance(rows, list):
             raise Blocked("pending records unreadable")
         for row in rows:
-            if _pending_key(row) != key:
-                continue
-            if isinstance(row, dict) and ("handoff" in row or row.get("lock") or row.get("landing")
-                                          or row.get("thread_ids") or row.get("unresolved")
-                                          or in_flight(row, require_pid=False)):
-                raise Keep("outstanding handoff or pending pid")
-            yield field, row
+            yield field, _pending_key(row), row
+
+
+def _pending(pending, key):
+    for field, other, row in _pending_rows(pending):
+        if other != key:
+            continue
+        if isinstance(row, dict) and ("handoff" in row or row.get("lock") or row.get("landing")
+                                      or row.get("thread_ids") or row.get("unresolved")
+                                      or in_flight(row, require_pid=False)):
+            raise Keep("outstanding handoff or pending pid")
+        yield field, row
 
 
 def prune_pending(pending, finished):
@@ -251,50 +267,106 @@ def _prepare(loc, cfg, key, led, pending):
     eligible(key, entry, led, pending)
     repo, num = split_key(key)
     root = None
+    branch = None
+    done = True
     if repo:
         owners = (cfg.get("owners") or {}).values()
         if repo.split("/")[0].casefold() not in {str(o).casefold() for o in owners}:
             raise Keep("unwatched owner")
-        item_terminal(repo, num, entry)
+        done = item_terminal(repo, num, entry)
         root = resources.clone_root(loc, repo)
+        branch = f"factory-{repo.split('/')[1]}-{num}"
+        if (entry.get("branch") or branch) != branch:
+            raise Keep("branch ownership ambiguous")
     else:
         card_terminal(key, cfg)
     owner, wt = resources.worktree(loc, entry, _safe(key), root, _scan())
-    spec = resources.local_spec(wt, num)
-    files = sorted(scratch_files(loc, _safe(key)))
-    protected = {canonical(e[f]) for k, e in led.items() if k != key
-                 for f in ("run_out", "worktree") if e.get(f)}
-    if any(canonical(path) in protected for path in [*files, wt] if path):
-        raise Keep("resource referenced by another item")
+    files = _scratch(loc, key)
+    if not done and (wt or files or root != direct(loc["repo_root"])):
+        raise Keep("Done required for disposal")
+    peers = [(k, e) for k, e in led.items() if k != key]
+    for field, other, row in _pending_rows(pending):
+        if other == key:
+            continue
+        if isinstance(row, str):
+            row = {"key": other}
+        # A pending-only handoff does not appear in the ledger's shared-clone
+        # check. Preserve inventory until the two sources agree.
+        if (repo and other not in led and (field in ("work", "spawned") or "handoff" in row or pids(row))
+                and (other.casefold().startswith(repo.casefold() + "#")
+                     or str(row.get("repo")).casefold() == repo.casefold())):
+            raise Keep("pending item still needs clone")
+        peers.append((other, row))
+    for other, peer in peers:
+        if _safe(other).casefold() == _safe(key).casefold():
+            raise Keep("ambiguous scratch key")
+        if branch and peer.get("branch") == branch and other.casefold().startswith(repo.casefold() + "#"):
+            raise Keep("branch ownership ambiguous")
+        for field in ("run_out", "collected_out", "worktree"):
+            if not peer.get(field):
+                continue
+            path = direct(peer[field])
+            if (path in files or (wt and (path == wt or wt in path.parents)) or
+                    (root and root != direct(loc["repo_root"]) and (path == root or root in path.parents))):
+                raise Keep("resource referenced by another item")
+    ref = "refs/heads/" + branch if branch and owner == root else None
+    checkout = resources.checkout_state(owner, wt, num, ref)
+    if checkout and owner != root:
+        # Launcher worktrees registered in the control plane are detached from
+        # its default, not the item's PR. Never use the item tip to prove them.
+        resources.git(owner, "merge-base", "--is-ancestor", checkout.head, "refs/remotes/origin/HEAD")
     refs = None
     if repo:
-        expected = f"factory-{repo.split('/')[1]}-{num}"
-        branch = entry.get("branch") or expected
-        if branch != expected or any(k != key and e.get("branch") == branch and
-                                     k.casefold().startswith(repo.casefold() + "#") for k, e in led.items()):
-            raise Keep("branch ownership ambiguous")
-        refs = resources.branch_plan(root, repo, branch, entry, wt, _scan())
-    return repo, root, owner, wt, spec, files, refs
+        refs = resources.branch_plan(root, repo, branch, entry, wt, _scan(),
+                                     gate_owner=cfg.get("gate_owner", "aethen22"),
+                                     worktree_head=checkout.head if checkout and owner == root else None)
+        if not done and (refs[1] or refs[2]):
+            raise Keep("Done required for branch disposal")
+    return repo, root, owner, wt, checkout, files, refs
 
 
-def _execute(candidate, counts, apply):
-    repo, root, owner, wt, spec, files, refs = candidate
+def _check_activity(loc, key, entry, pending, files):
+    list(_pending(pending, key))
+    if in_flight(entry) or _scratch(loc, key) != files:
+        raise Keep("pid or scratch changed during cleanup")
+
+
+def _execute(candidate, counts, apply, loc, key, entry, pending):
+    repo, root, owner, wt, checkout, files, refs = candidate
+
+    def check_local(*, inspect_tree=False):
+        # scan.lock coordinates factory writers, not editors or external workers.
+        if inspect_tree and wt:
+            expected = refs[0] if refs and owner == root else None
+            if resources.checkout_state(owner, wt, split_key(key)[1], expected) != checkout:
+                raise Keep("worktree changed during cleanup")
+        _check_activity(loc, key, entry, pending, files)
+
+    if apply and refs:
+        resources.verify_origin(root, repo)
+    check_local(inspect_tree=True)
     if refs:
         ref, local, remote, base, _default = refs
-        if apply:
-            resources.verify_origin(root, repo)
         counts["branches_remote"] += resources.delete_remote(root, ref, remote, apply)
     if wt:
         if apply:
-            resources.git(owner, "worktree", "remove", "--force", str(wt))
+            check_local(inspect_tree=True)
+            flags = ["--force"] if checkout.spec else []
+            resources.git(owner, "worktree", "remove", *flags, str(wt))
             if wt.exists():
                 raise Blocked("worktree remains")
         counts["worktrees_removed"] += 1
-        counts["files_removed"] += int(spec is not None)
+        counts["files_removed"] += int(checkout.spec is not None)
     if refs:
-        counts["branches_local"] += resources.delete_local(root, ref, local, apply)
-    for path in files:
         if apply:
+            check_local()
+        counts["branches_local"] += resources.delete_local(root, ref, local, apply)
+    if apply:
+        check_local()
+    for path in sorted(files, key=lambda p: p.suffix == ".pid"):
+        if apply:
+            if _scratch_stamp(path) != files[path]:
+                raise Keep("scratch changed before unlink")
             direct(path).unlink()
         counts["files_removed"] += 1
 
@@ -356,7 +428,7 @@ def plan(loc, cfg, apply=False):
                         # never execute a stale preview after waiting for the lock.
                         if candidate != _prepare(loc, cfg, key, led, pending):
                             raise Blocked("item evidence changed")
-                    _execute(candidate, counts, apply)
+                    _execute(candidate, counts, apply, loc, key, led[key], pending)
                     finished.add(key)
                 except (Keep, OSError, TypeError, ValueError) as exc:
                     failed(key, exc)
@@ -367,9 +439,19 @@ def plan(loc, cfg, apply=False):
                     continue
                 _, root, _, _, _, _, refs = prepared[min(keys)]
                 removed = [(prepared[k][3], prepared[k][6][0]) for k in keys]
+
+                def check_workers():
+                    # The final remote reads and quarantine can take minutes.
+                    # No scratch may reappear, even for an already cleaned key.
+                    for key in keys:
+                        files = prepared[key][5]
+                        _check_activity(loc, key, led[key], pending, {} if apply else files)
+                        if apply and any(pid and pid_state(pid) != "dead" for _, pid in files.values()):
+                            raise Keep("scratch pid reused")
+
                 try:
                     counts["clones_removed"] += resources.remove_clone(
-                        loc, repo, root, refs[3], removed, apply, refs[4])
+                        loc, repo, root, refs[3], removed, apply, refs[4], check_workers=check_workers)
                 except (Keep, OSError, TypeError, ValueError) as exc:
                     finished.difference_update(keys)
                     failed(repo, exc)

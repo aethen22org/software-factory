@@ -35,7 +35,13 @@ FIELD_KEYS = ("thought", "commands", "tools", "answers", "actions", "tool_calls"
 # Redact whole values before tokenising lists, cutting blocks or capping fields. An
 # unterminated PEM consumes the remainder; leaking a fragment is worse than omission.
 _PEM = re.compile(r"-----BEGIN [^-\r\n]+-----.*?(?:-----END [^-\r\n]+-----|\Z)", re.S | re.I)
-_AUTH_HDR = re.compile(r'''(?i)\b(?:authorization\b["']?\s*[:=]|bearer\s+)[^\r\n]*''')
+_QUOTED = r'''(?:"(?:[^"\\]|\\.)*(?:"|\\?\Z)|'(?:[^'\\]|\\.)*(?:'|\\?\Z))'''
+# Match the value before the single-line redactor can orphan a continuation.
+# Header folding (indented lines) and shell continuations may occur together.
+_AUTH_HDR = re.compile(
+    r'''\b(?:authorization\b["']?[ \t]*[:=]|bearer\s+)\s*'''
+    r'''(?:(?:basic|bearer)[ \t]+)?''' + _QUOTED + r'''?'''
+    r'''(?:[^\r\n]*(?:\\[ \t]*(?:\r?\n)+|(?:\r?\n)+[ \t]+))*[^\r\n]*''', re.I | re.S)
 # Assignment operators shared by the line, quoted and block-scalar forms (#45 review-2 F13).
 _ASSIGN_OP = (r'''(?:^[ \t]*(?:(?:export|set)\s+)?[\w]+[ \t]*=|'''
               r'''\b[A-Z_][A-Z_0-9]*\s*=|(?i:\b[\w-]*(?:gh_token|gh_projects_token|'''
@@ -44,9 +50,7 @@ _ASSIGN_OP = (r'''(?:^[ \t]*(?:(?:export|set)\s+)?[\w]+[ \t]*=|'''
 # A quoted value is ONE value even across newlines. A terminated quote pair consumes only
 # the value; an unterminated quote consumes the remainder - a leaked second line is worse
 # than omission.
-_ASSIGN_QUOTED = re.compile(
-    _ASSIGN_OP + r'''[ \t]*(?:"(?:[^"\\]|\\.)*(?:"|\\?\Z)|'(?:[^'\\]|\\.)*(?:'|\\?\Z))''',
-    re.S | re.M)
+_ASSIGN_QUOTED = re.compile(_ASSIGN_OP + r"[ \t]*" + _QUOTED, re.S | re.M)
 # YAML-style block scalars (token: | / token: >) continue on every indented line below.
 _ASSIGN_BLOCK = re.compile(_ASSIGN_OP + r'''[ \t]*[|>][^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*''', re.M)
 # Line form, plus backslash continuations (GH_TOKEN=abc\<newline>def is one value).
@@ -157,7 +161,7 @@ def fields(thought=None, commands=None, tools=None, answers=None, actions=None, 
 # shell lines as "💻 $ cmd  1.3s" (a blocked one as "✗ $ ... [BLOCKED: ...]"), a "∴ Thought
 # for Ns" marker, and a footer with Duration / Messages (N tool calls). run_finished() in
 # factory-scan.py reads the same tail window for the footer test.
-_SEPARATOR = re.compile(r"^\s*[─═\-]{8,}\s*$")
+_SEPARATOR = re.compile(r"^\s*[─═]{8,}\s*$")  # ASCII dashes also occur inside unittest output
 _COMMAND = re.compile(r"^\s*[^\w\s]*\s*\$\s*(.+?)(?:\s+\d+(?:\.\d+)?s)?\s*$")
 _THINK = re.compile(r"^\s*∴\s*Thought for\s+(\d+)s")
 _DURATION = re.compile(r"^\s*Duration:\s*(.+?)\s*$")
@@ -165,11 +169,6 @@ _MESSAGES = re.compile(r"^\s*Messages:\s*(\d+)\s*\((\d+)\s*user[^)]*?(\d+)\s*too
 _TOOLNAME = re.compile(r"\b(read_file|write_file|patch|search_files|terminal|execute_code|"
                        r"browser_exec|browser_vault|vision_analyze|delegate_task|skill_view|"
                        r"skill_manage|memory|web_search|web_extract|process_manage|todo_list)\s*\(")
-_REPORT = re.compile(r"^\s*(?:#{1,3}\s*)?\**\s*Factory\s+([\w-]+):\s*N=([0-9a-f]{7,40})")
-_VERDICT = re.compile(r"^\s*Factory verdict:\s*([A-Za-z0-9_-]+)\s+(\S+)")
-_FINDINGS = re.compile(r"^\s*Factory findings:\s*(.+)$")
-_HEAD = re.compile(r"^\s*Factory head:\s*([0-9a-f]{40})")
-_PR_URL = re.compile(r"(?:/pull/|PR\s*#)(\d+)")
 
 
 def _duration_seconds(raw):
@@ -210,7 +209,7 @@ def footer(text):
         return None
     last = matches[-1].start()
     rows = [line.strip() for line in tail[last:].splitlines() if line.strip()
-            and not _SEPARATOR.fullmatch(line)]
+            and not _SEPARATOR.fullmatch(line) and not re.fullmatch(r"\s*-{8,}\s*", line)]
     if len(rows) < 4 or not re.fullmatch(r"Session:\s*[-.\w]+", rows[-3]):
         return None
     messages = _MESSAGES.fullmatch(rows[-1])
@@ -240,7 +239,11 @@ def _result_actions(block):
             output.append(line.strip())
             continue
         result = "\n".join(output)
-        if not re.search(r"(?im)\[rejected\]|\[remote rejected\]|\[blocked:|^(?:fatal:|error:|FAILED\b)", result):
+        preview = (re.search(r"(?:^|\s)--dry-run\b", command) or
+                   (re.match(r"git (?:-C \S+ )?push\b", command) and
+                    re.search(r"\s-[a-zA-Z]*n[a-zA-Z]*(?:\s|$)", command)))
+        if not preview and not re.search(
+                r"(?im)\[rejected\]|\[remote rejected\]|\[blocked:|^(?:fatal:|error:|FAILED\b)", result):
             if re.match(r"git (?:-C \S+ )?commit\b", command):
                 commit = re.search(r"(?m)^\[[^\]\n]+ ([0-9a-f]{7,40})\]", result)
                 if commit:
@@ -294,21 +297,9 @@ def extract_transcript(path):
         for name in _TOOLNAME.findall(line):
             if name not in tools:
                 tools.append(name)
-        verdict = _VERDICT.match(line)
-        if verdict:
-            actions.append(f"verdict:{verdict.group(1)} {verdict.group(2)}")
-        findings = _FINDINGS.match(line)
-        if findings and findings.group(1).strip():
-            actions.append(f"findings:{findings.group(1).strip()}")
-        head = _HEAD.match(line)
-        if head:
-            actions.append(f"head:{head.group(1)}")
-        report = _REPORT.match(line)
-        if report:
-            actions.append(f"{report.group(1)}:{report.group(2)}")
-        pr = _PR_URL.search(line)
-        if pr:
-            actions.append(f"pr:{pr.group(1)}")
+
+    # A transcript can quote any number of older reports. Only the scanner's
+    # authenticated, attempt-bound PR snapshot attributes findings and votes.
 
     summary = _narrative(blocks[0]) if len(blocks) > 1 else ""
     answer = _narrative(blocks[-1]) if blocks else ""

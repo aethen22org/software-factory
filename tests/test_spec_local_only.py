@@ -34,6 +34,15 @@ def iso(hours_ago=0.0):
     return (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).isoformat()
 
 
+def local_draft(test, text=PAYLOAD):
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    draft = Path(tmp.name, "docs/specs/issue-45.md")
+    draft.parent.mkdir(parents=True)
+    draft.write_text(text, encoding="utf-8")
+    return tmp.name
+
+
 class ReportContractTest(unittest.TestCase):
     def test_heading_naming_the_item_proves_delivery(self):
         body = f"Spec #{NUM} delivered (local-only, full text below)\n\n# Spec body and tests\n{PAYLOAD}\n{BOT}"
@@ -71,7 +80,7 @@ class ReportContractTest(unittest.TestCase):
 class ReviseProofTest(unittest.TestCase):
     def test_comment_proof_after_the_run(self):
         entry = {"stage": "spec", "run_started_at": iso(1), "branch": "factory-software-factory-45",
-                 "spec_local": True, "revise_signal_id": "c1"}
+                 "spec_local": True, "revise_signal_id": "c1", "worktree": local_draft(self)}
         comments = [{"id": "c2", "created_at": iso(0.5), "user": OWNER,
                      "body": f"Spec #{NUM} revised\n{PAYLOAD}\n{BOT}"}]
         self.assertTrue(scan.revise_delivered(REPO, NUM, "spec", [], entry, comments))
@@ -109,8 +118,49 @@ class ReviseProofTest(unittest.TestCase):
 
 
 class DeliveryRecordsTheArtifactTest(unittest.TestCase):
-    def test_collection_revision_and_rerun_require_the_same_fresh_report(self):
+    def test_missing_draft_or_link_labels_cannot_prove_a_local_delivery(self):
+        words = "A long and descriptive label naming every proposed change and expected outcome " * 3
+        for link in (f"[{words}](https://example.org/spec)", f"[{words}][details]",
+                     f"[[Scope] {words}](https://example.org/spec)",
+                     f'<a href="https://example.org/spec">{words}</a>'):
+            for scope, criteria in ((link, words), (words, link), (link, link)):
+                payload = f"## Scope\n{scope}\n## Acceptance criteria\n{criteria}"
+                tree = local_draft(self, payload)
+                body = f"Spec #45 delivered\n{payload}\n{BOT}"
+                self.assertFalse(scan._revision_report(body, "spec", NUM, local=True))
+                check = subprocess.run([sys.executable, scan.__file__, "--verify-spec", "45"], cwd=tree,
+                                       input=body.encode(), capture_output=True)
+                self.assertEqual(check.returncode, 1, check.stderr)
+        row = {"id": 71, "created_at": iso(.5), "user": OWNER, "body": f"Spec #45 revised\n{PAYLOAD}\n{BOT}"}
         entry = {"stage": "spec", "run_started_at": iso(1), "spec_local": True}
+        with mock.patch.object(scan, "_api_rows", return_value=[row]):
+            self.assertFalse(scan.stage_delivered({}, REPO, NUM, "spec", [], entry))
+            self.assertFalse(scan.revise_delivered(REPO, NUM, "spec", [], entry, [row]))
+            self.assertFalse(scan.rerun_delivered({}, REPO, NUM, "spec", [], entry))
+            self.assertNotIn("spec_comment", entry)
+
+    def test_github_stdout_is_utf8_regardless_of_console_and_invalid_bytes_fail_closed(self):
+        payload = PAYLOAD + "\ncafé — “verified”"
+        tree = local_draft(self, payload)
+        entry = {"stage": "spec", "run_started_at": iso(1), "spec_local": True, "worktree": tree}
+        row = {"id": 72, "created_at": iso(.5), "user": OWNER, "body": f"Spec #45 delivered\n{payload}\n{BOT}"}
+        output = Path(tree, "response.json")
+        # Exercise the real child stdout pipe. Only substitute the gh executable.
+        child = Path(tree, "emit.py")
+        child.write_text("import sys\nsys.stdout.buffer.write(open(sys.argv[1], 'rb').read())\n", encoding="utf-8")
+        run = scan.run
+        with mock.patch.object(scan, "run", lambda *a, **kw: run([sys.executable, str(child), str(output)])):
+            for data, expected in ((json.dumps([row], ensure_ascii=False).encode(), True),
+                                   (json.dumps([row], ensure_ascii=False).encode().replace(b'caf', b'\xff'), False)):
+                output.write_bytes(data)
+                entry.pop("spec_comment", None)
+                self.assertIs(scan.stage_delivered({}, REPO, NUM, "spec", [], entry), expected)
+                self.assertEqual("spec_comment" in entry, expected)
+                if not expected:
+                    self.assertIsNone(scan._api_rows("test"))
+
+    def test_collection_revision_and_rerun_require_the_same_fresh_report(self):
+        entry = {"stage": "spec", "run_started_at": iso(1), "spec_local": True, "worktree": local_draft(self)}
         for heading in ("Spec #45 question", "Spec #45 failed", "Spec #4 delivered",
                         "Spec #45 discussion", "Spec delivered", "Spec #45 revised later",
                         "[Read the spec](docs/specs/issue-45.md)",
@@ -152,7 +202,8 @@ class DeliveryRecordsTheArtifactTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0 if expected else 1, result.stderr)
 
     def test_spec_comment_id_is_stored_for_the_next_stage(self):
-        entry = {"run_started_at": iso(1), "spec_local": True}
+        entry = {"run_started_at": iso(1), "spec_local": True,
+                 "worktree": local_draft(self, "Test the new scope against docs/specs/issue-12.md.\n" + PAYLOAD)}
         comments = [{"id": "IC_122", "created_at": iso(0.8), "user": OWNER,
                      "body": f"Spec #{NUM} delivered\n{PAYLOAD}\n{BOT}"},
                     {"id": "IC_123", "created_at": iso(0.5), "user": OWNER,

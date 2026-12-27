@@ -22,6 +22,7 @@ import json
 import os
 import tempfile
 from contextlib import contextmanager
+from datetime import datetime, timezone
 
 MARKER_NAME = "factory-config.yaml"
 
@@ -42,6 +43,18 @@ def file_lock(path, *, wait=False):
             import fcntl
             fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         yield
+
+
+def progress_time(event):
+    """One clock for daily reporting and retention. Unknown dates are not expired."""
+    raw = event.get("ts") if isinstance(event, dict) else None
+    if not isinstance(raw, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+        return stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
 def append_progress(path, text):

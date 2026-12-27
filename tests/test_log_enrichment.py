@@ -86,8 +86,7 @@ class ExtractTest(unittest.TestCase):
         self.assertIn("terminal", detail["tools"])
         self.assertIn("read_file", detail["tools"])
         self.assertTrue(any("gh issue view" in c for c in detail["commands"]))
-        self.assertIn("verdict:F1 fixed", detail["actions"])
-        self.assertIn("findings:F1 F2", detail["actions"])
+        self.assertNotIn("actions", detail)  # prose is not proof of a report write
         self.assertIn("Ready for review", detail["answers"])
         self.assertNotIn("Resume this session", detail["answers"])
         self.assertIn("spec comment", detail["thought"])
@@ -175,7 +174,35 @@ class ExtractTest(unittest.TestCase):
         Path(self.out).write_text(text, encoding="utf-8")
         detail = enrich.extract_transcript(self.out)
         for wrong in ("label-add:factory:draft", f"commit:{SHA[:10]}", f"push:topic@{SHA[:10]}"):
-            self.assertNotIn(wrong, detail["actions"], detail["actions"])
+            self.assertNotIn(wrong, detail.get("actions", []))
+
+    def test_only_this_attempts_published_report_supplies_review_actions(self):
+        scan = _load("factory-scan.py")
+        entry = {"stage": "adversary", "adversary_attempt": 3, "pr": 46, "run_out": self.out,
+                 "run_started_at": "2026-01-02T00:00:00Z"}
+        body = (f"Factory adversary: N={SHA}\nAttempt 3: PR #46\nFactory findings:\n"
+                f"Factory head: {SHA}\nFactory verdict: F7 fixed\n<!-- factory-bot -->")
+        row = {"state": "COMMENTED", "user": {"login": "Owner"}, "commit_id": SHA,
+               "submitted_at": "2026-01-03T00:00:00Z", "body": body}
+        other = dict(row, body=body.replace("F7", "F9"))
+        rows = [dict(other, submitted_at="2026-01-01T00:00:00Z"), dict(other, commit_id="c" * 40),
+                dict(other, user={"login": "foreign"}), dict(other, body=other["body"].replace("Attempt 3", "Attempt 2")), row]
+        with mock.patch.object(scan, "_api_rows", return_value=rows), \
+             mock.patch.object(scan.factory_config, "append_progress") as append:
+            scan._finding_ids({"gate_owner": "owner"}, "test/repo", 46, [], entry, snapshot={"headRefOid": SHA})
+            scan.collect_summary("test/repo#1", entry)
+        event = json.loads(append.call_args.args[1])
+        self.assertEqual(event["actions"], ["pr:46", "verdict:F7 fixed"])
+        entry.update(stage="review", review_attempt=3)
+        entry.pop("collected_out")
+        entry.pop("run_actions")
+        review = {"author": row["user"], "state": "COMMENTED", "commit": {"oid": SHA},
+                  "submittedAt": row["submitted_at"], "body": f"Factory review: N={SHA}\nAttempt 3: PR #46\n"
+                  "Factory findings: F8 path:1\n<!-- factory-bot -->"}
+        for _ in range(2):  # a second snapshot before the footer is collected
+            scan._record_review_actions({"gate_owner": "owner"}, entry,
+                                        {"headRefOid": SHA, "number": 46, "reviews": [review]})
+        self.assertEqual(entry["run_actions"], ["pr:46", "findings:F8"])
 
     def test_real_push_keeps_a_factory_length_branch_unredacted(self):
         """F15: push:<branch> names verified Git identity, so a long factory branch must not
@@ -201,6 +228,20 @@ class ExtractTest(unittest.TestCase):
         self.assertIn("git push origin topic", data["commands"])
         self.assertIn("tests:13/13", data["actions"])
         self.assertFalse(any(a.startswith(("label-", "push:", "commit:")) for a in data["actions"]))
+
+    def test_preview_push_unittest_rules_and_old_review_output(self):
+        # A Git preview prints the same update as a push. unittest's ASCII rule
+        # is tool output, not the box-drawing delimiter between tools.
+        block = ("$ git push --dry-run origin HEAD:topic\n   abc1234..3456789  HEAD -> topic\n"
+                 "$ git push -n origin HEAD:topic\n   abc1234..3456789  HEAD -> topic\n"
+                 "$ python -m unittest\n.....\n" + "-" * 70 + "\nRan 5 tests in 0.015s\n\nOK\n"
+                 "$ gh api repos/test/x/pulls/7/reviews\nFactory findings: F7 p:1\n"
+                 "Factory verdict: F7 fixed\nFactory head: " + SHA + "\nAttempt 2: PR #7\n")
+        Path(self.out).write_text(block + "─" * 40 + "\nFinished.\nResume this session with:" +
+                                  TRANSCRIPT.split("Resume this session with:")[1], encoding="utf-8")
+        detail = enrich.extract_transcript(self.out)
+        self.assertIn("git push -n origin HEAD:topic", detail["commands"])
+        self.assertEqual(detail.get("actions"), ["tests:5/5"])
 
     def test_quoted_and_block_assignments_are_redacted_whole(self):
         """F13: a quoted or block-scalar assignment is ONE value across newlines, so the
@@ -300,6 +341,21 @@ class LogEventTest(unittest.TestCase):
             blob = json.dumps(log_line(self.env, args))
             self.assertIn("<redacted>", blob)
             self.assertNotIn("tail-", blob)
+
+    def test_multiline_authorization_is_removed_before_parsing_both_inputs(self):
+        sample = ('Authorization: sample\r\n  Basic tail-folded\r\n\tmore-tail\n'
+                  'Authorization: "sample\ntail-quoted"\n'
+                  "Authorization: 'sample\ntail-single'\n"
+                  'authorization: sample\\\ntail-slash\\\ntail-last\n'
+                  'Authorization:\n  Basic tail-empty\n'
+                  'Authorization: "sample\ntail-open')
+        transcript = Path(self.tmp, "headers.out")
+        transcript.write_text(TRANSCRIPT.replace("Ready for review.", "\n" + sample), encoding="utf-8")
+        for args in (["--answer", sample, "--actions", sample, "--commands", sample],
+                     ["--transcript", str(transcript)]):
+            blob = json.dumps(log_line(self.env, args))
+            self.assertIn("<redacted>", blob)
+            self.assertNotIn("tail", blob)
 
     def test_self_report_adds_the_new_fields(self):
         event = log_line(self.env, ["--item", "Aethen22/x#1", "--stage", "coding",

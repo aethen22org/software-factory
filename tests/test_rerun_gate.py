@@ -426,9 +426,16 @@ class RevisionGateTest(unittest.TestCase):
         with open(cmd[cmd.index("--query-file") + 1], encoding="utf-8") as fh:
             return fh.read()
 
+    def local_spec(self):
+        self.entry.update(spec_local=True, worktree=scan.worker_worktree(self.KEY))
+        draft = Path(self.entry["worktree"], "docs/specs/issue-35.md")
+        draft.parent.mkdir(parents=True, exist_ok=True)
+        draft.write_text(SPEC_PAYLOAD, encoding="utf-8")
+
     def test_approval_and_binding_share_a_single_snapshot_and_configured_author(self):
         self.cfg["gate_owner"] = "FactoryOwner"
-        self.entry.update(stage="spec", run_started_at=self.START, spec_local=True)
+        self.entry.update(stage="spec", run_started_at=self.START)
+        self.local_spec()
         self.labels.append(scan.APPROVE_SPEC)
         self.pages[self.EVENTS] = [{"event": "labeled", "label": {"name": scan.APPROVE_SPEC},
                                     "actor": {"login": "factoryowner"}, "created_at": "2026-12-25T23:05:00Z"}]
@@ -439,6 +446,10 @@ class RevisionGateTest(unittest.TestCase):
         approved = dict(report, id=77, user={"login": "FactoryOWNER"})
         later = dict(approved, id=78, created_at="2026-12-25T23:06:00Z")
         self.pages[self.COMMENTS] = [approved]
+        tree = self.entry.pop("worktree")
+        self.check_action("none")
+        self.assertNotIn("spec_comment", self.entry)
+        self.entry["worktree"] = tree
         self.calls.clear()
 
         def changing(args, timeout=60):
@@ -459,7 +470,7 @@ class RevisionGateTest(unittest.TestCase):
         self.cfg["gate_owner"] = "FactoryOwner"
         self.command["user"] = {"login": "factoryowner"}
         self.launch()
-        self.entry["spec_local"] = True
+        self.local_spec()
         report = self.report("Spec #35 revised")
         self.pages[self.COMMENTS].append(report)
         pending = self.check_action("revise-spec")  # default account is not proof
@@ -479,7 +490,8 @@ class RevisionGateTest(unittest.TestCase):
     def test_released_rerun_persists_on_idle_tick_and_survives_coding_spawn(self):
         self.command["body"] = "factory: rerun spec"
         self.pages[self.COMMENTS].append(dict(self.report("Spec #35 revised"), id=77))
-        self.entry.update(stage="spec", spec_attempt=2, spec_local=True, lock=None,
+        self.local_spec()
+        self.entry.update(stage="spec", spec_attempt=2, lock=None,
                           run_started_at=self.START, rerun_signal_id=self.command["id"],
                           rerun_stage="spec", rerun_attempt=2, spec_comment=self.KEY + "#issuecomment-77")
         scan.save_ledger(self.led)
