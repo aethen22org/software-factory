@@ -203,6 +203,46 @@ def _remote(root, ref):
     return refs["default"], _oid(refs.get("HEAD")), _oid(refs[ref]) if ref in refs else None
 
 
+def _has_object(root, oid):
+    """Is this exact commit readable in THIS clone? A nonzero exit is not absence-proof."""
+    try:
+        git(root, "cat-file", "-e", _oid(oid) + "^{commit}")
+    except Blocked:
+        return False
+    return True
+
+
+def ensure_base(root, default, base):
+    """Prove ancestry against origin's EXACT default tip (#45 review-2 F22).
+
+    ls-remote names the commit but never puts it in this clone: after a server-side rebase
+    merge-base fails closed, so a merged item is kept forever (dry reported blocked=1,
+    clones_removed=0). Fetch the default branch's objects only - --no-write-fetch-head means
+    no FETCH_HEAD and no ref moves, so the checkout is untouched and a dry preview stays
+    read-only. Fails closed when the exact remote object still cannot be proved.
+    """
+    base = _oid(base)
+    if _has_object(root, base):
+        return base
+    if not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", str(default)) or ".." in str(default):
+        raise Blocked("invalid remote default for ancestry fetch")
+    probe_ref = "refs/factory-ancestry/" + re.sub(r"[^A-Za-z0-9-]", "-", str(default))
+    try:
+        # An explicit destination keeps origin/main and origin/HEAD exactly where they are:
+        # only the objects plus a factory-owned probe ref appear, and that ref is removed.
+        git(root, "fetch", "--no-write-fetch-head", "-q", "--no-tags", "origin",
+            "refs/heads/" + str(default) + ":" + probe_ref)
+    except Blocked as exc:
+        raise Blocked("remote default commit unavailable") from exc
+    try:
+        git(root, "update-ref", "-d", probe_ref)
+    except Blocked as exc:
+        raise Blocked("ancestry probe ref remains") from exc
+    if not _has_object(root, base):
+        raise Blocked("remote default commit unavailable")
+    return base
+
+
 def _local(root, ref):
     data = git(root, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", ref)
     if not data:
@@ -228,6 +268,8 @@ def branch_plan(root, repo, branch, entry, wt, scan):
     default, base, remote = _remote(root, ref)
     if branch == default:
         raise Keep("default branch")
+    # F22: ancestry must be proved against the exact remote tip, not a name we cannot resolve.
+    base = ensure_base(root, default, base)
     local = _local(root, ref)
     merged = pr_evidence(repo, branch, entry.get("pr"), default, scan)
     for oid in {remote, local} - {None, merged}:
@@ -235,7 +277,7 @@ def branch_plan(root, repo, branch, entry, wt, scan):
     for path, checked in _worktrees(root):
         if checked == ref and (not wt or path != canonical(wt)):
             raise Keep("branch checked out elsewhere")
-    return ref, local, remote, base
+    return ref, local, remote, base, default
 
 
 def delete_remote(root, ref, oid, apply):
@@ -270,8 +312,15 @@ def _retry_readonly(func, path, exc):
     func(path)
 
 
-def remove_clone(loc, repo, root, base, removed, apply):
-    """A clean checkout can still contain unpushed refs, stashes or linked worktrees."""
+def remove_clone(loc, repo, root, base, removed, apply, default=""):
+    """A clean checkout can still contain unpushed refs, stashes or linked worktrees.
+
+    #45 review-2 F19: the paginated GitHub lookup is slow and unheld, so a local edit made
+    while it runs must never be disposed of. Every decision is re-read after the slow reads,
+    immediately before disposal, and disposal is a reversible quarantine rename: the clone is
+    moved aside, revalidated there, and only then deleted. Anything that changed keeps the
+    clone (or puts it back) and reports a retryable outcome.
+    """
     control = direct(loc["repo_root"])
     if root == control or root in control.parents or control in root.parents:
         return 0
@@ -283,6 +332,15 @@ def remove_clone(loc, repo, root, base, removed, apply):
         raise Keep("dirty clone")
     if repo_open_items(repo):
         raise Keep("open factory items")
+    base = ensure_base(root, default, base) if default else _oid(base)
+    # Re-read after the slow lookups: identity, worktrees, clean status, refs, ancestry.
+    verify_origin(root, repo)
+    # The item's own worktree is already this plan's disposal (dry keeps it on disk), so only
+    # a worktree that appeared for someone else blocks the clone.
+    if any(path != canonical(root) and path not in skipped for path, _ in _worktrees(root)):
+        raise Keep("worktrees appeared during cleanup")
+    if git(root, "status", "--porcelain", "--ignored", "--untracked-files=all"):
+        raise Keep("clone changed during cleanup")
     git(root, "merge-base", "--is-ancestor", "HEAD", base)
     removed_refs = {ref for _, ref in removed} if not apply else set()
     for line in git(root, "for-each-ref", "--format=%(refname) %(objectname)").splitlines():
@@ -292,8 +350,27 @@ def remove_clone(loc, repo, root, base, removed, apply):
         if not ref.startswith("refs/heads/"):
             raise Keep("other local refs")
         git(root, "merge-base", "--is-ancestor", _oid(oid), base)
+    if repo_open_items(repo):
+        raise Keep("open factory items appeared during cleanup")
     if apply:
-        shutil.rmtree(root, onerror=_retry_readonly)
-        if root.exists():
+        quarantine = direct(root.with_name(root.name + ".quarantine"))
+        if quarantine.exists():
+            # A previous disposal died mid-delete; finish it before touching the clone.
+            shutil.rmtree(quarantine, onerror=_retry_readonly)
+            if quarantine.exists():
+                raise Blocked("quarantine remains")
+        os.replace(root, quarantine)
+        try:
+            verify_origin(quarantine, repo)
+            if git(quarantine, "status", "--porcelain", "--ignored", "--untracked-files=all"):
+                raise Keep("clone changed during quarantine")
+            shutil.rmtree(quarantine, onerror=_retry_readonly)
+        except (Keep, Blocked, OSError):
+            if not root.exists() and quarantine.exists():
+                os.replace(quarantine, root)   # reversible: restore the clone untouched
+            raise
+        if quarantine.exists():
             raise Blocked("clone remains")
+        if root.exists():
+            raise Blocked("clone moved back unexpectedly")
     return 1

@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -35,6 +36,10 @@ BUILD = ["bugfix", "factory:review", "factory:ready-to-merge"]
 BRANCH = "factory-software-factory-1"
 MERGE_EVENT = [{"event": "labeled", "label": {"name": "factory:approve-merge"},
                 "actor": {"login": "Aethen22"}, "created_at": "2026-12-24T09:00:00Z"}]
+# #45 review-2 F16: the comment IS the spec artifact, so a delivered report pastes it.
+SPEC_PAYLOAD = ("Scope: daily cleanup stays in dry mode, every stage logs once with measured "
+                "seconds, the job log and specs stay local-only, and each report binds the "
+                "pasted specification to its own comment id and attempt.")
 
 
 class RerunGateTest(unittest.TestCase):
@@ -204,11 +209,12 @@ class RerunGateTest(unittest.TestCase):
     def test_spec_consumption_needs_a_bot_comment_after_the_run(self):
         led = {"rerun_signal_id": "C1", "rerun_attempt": 2, "spec_attempt": 2,
                "run_started_at": "2026-12-24T12:00:00+00:00"}
-        self.stub_gh(comments=[{"body": "spec\n<!-- factory-bot -->",
-                                "created_at": "2026-12-24T11:00:00Z"}])
+        # F16/F20: the report pastes the artifact and is authored by the pipeline account.
+        report = {"user": {"login": "Aethen22"},
+                  "body": f"Spec #1 delivered\n{SPEC_PAYLOAD}\n<!-- factory-bot -->"}
+        self.stub_gh(comments=[dict(report, created_at="2026-12-24T11:00:00Z")])
         self.assertFalse(scan.rerun_consumed(CFG_R, REPO, 1, "spec", [], led, "C1"))
-        self.stub_gh(comments=[{"body": "spec\n<!-- factory-bot -->",
-                                "created_at": "2026-12-24T13:00:00Z"}])
+        self.stub_gh(comments=[dict(report, created_at="2026-12-24T13:00:00Z")])
         self.assertTrue(scan.rerun_consumed(CFG_R, REPO, 1, "spec", [], led, "C1"))
         led["run_started_at"] = "not-a-date"      # unverifiable ordering: never consumed
         self.assertFalse(scan.rerun_consumed(CFG_R, REPO, 1, "spec", [], led, "C1"))
@@ -222,6 +228,24 @@ class RerunGateTest(unittest.TestCase):
                                              ["factory:awaiting-approval"], led))
         self.assertFalse(scan.rerun_delivered(CFG_R, REPO, 1, "triage", ["bugfix"], led))
         self.assertTrue(scan.rerun_delivered(CFG_R, REPO, 1, "review-recheck", [], led))
+
+    def test_spec_rerun_stays_consumed_when_a_later_stage_moves_the_clock(self):
+        """#45 review-2 F23: consumption binds to the delivered artifact, not to a timestamp a
+        downstream stage overwrites. Without the proof the same owner command re-spends."""
+        led = {"rerun_signal_id": "C1", "rerun_attempt": 2, "spec_attempt": 2,
+               "spec_comment": f"{REPO}#1#issuecomment-77",
+               "run_started_at": "2026-12-24T12:00:00+00:00"}
+        scan._capture_rerun_proof(led, "spec", REPO, 1, [])
+        self.assertEqual(led["rerun_proof"], {"kind": "comment", "attempt": 2, "comment_id": "77"})
+        self.stub_gh(comments=[{"user": {"login": "Aethen22"}, "created_at": "2026-12-24T11:00:00Z",
+                                 "body": f"Spec #1 delivered\n{SPEC_PAYLOAD}\n<!-- factory-bot -->"}])
+        # A coding run moves the clock past the spec report: the clock path alone would say False.
+        led.update(stage="coding", coding_attempt=1, run_started_at="2026-12-26T09:00:00+00:00")
+        self.assertTrue(scan.rerun_delivered(CFG_R, REPO, 1, "spec", [], led))
+        self.assertTrue(scan.rerun_consumed(CFG_R, REPO, 1, "spec", [], led, "C1"))
+        # A proof for another attempt is not consumption.
+        led["rerun_attempt"] = 3
+        self.assertFalse(scan.rerun_delivered(CFG_R, REPO, 1, "spec", [], led))
 
     # --- spec §2.3 C3: the merge gate outranks a standing rerun --------------------------
     def test_merge_gate_survives_a_standing_rerun(self):
@@ -287,6 +311,10 @@ class RevisionGateTest(unittest.TestCase):
     START = "2026-12-25T22:50:00Z"
     FRESH = "2026-12-25T23:01:40Z"
     NOTES = "Keep A: B\nSecond line: Still Mixed Case"
+    # #45 F16: the comment IS the artifact, so a delivered spec report pastes the spec.
+    SPEC_PAYLOAD = ("Scope: daily cleanup stays in dry mode, every stage logs once with measured "
+                    "seconds, the job log and specs stay local-only, and each report binds the "
+                    "pasted specification to its own comment id and attempt.")
     WAIT = {"spec": "factory:spec-approval", "triage": "factory:awaiting-approval"}
 
     def setUp(self):
@@ -332,8 +360,15 @@ class RevisionGateTest(unittest.TestCase):
         self.assertIn(endpoint, self.pages)  # exact issue, branch and path filters
         return True, self.pages[endpoint]
 
-    def report(self, text, when=FRESH):
-        return {"id": 8078539687, "body": f"{text}\n{scan.BOT_MARKER}  \n", "created_at": when}
+    def report(self, text, when=FRESH, payload=None):
+        """F16/F20: a spec report must carry the pasted artifact and a pipeline author. A
+        caller proving rejection passes payload='' for a pointer or status-only body."""
+        if payload is None:
+            body = f"{text}\n{self.SPEC_PAYLOAD}" if re.match(r"(?i)\s*#*\s*.*\bspec\b", text) else text
+        else:
+            body = f"{text}\n{payload}"
+        return {"id": 8078539687, "user": {"login": "Aethen22"},
+                "body": f"{body}\n{scan.BOT_MARKER}  \n", "created_at": when}
 
     def tick(self):
         output = io.StringIO()

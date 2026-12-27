@@ -204,7 +204,7 @@ class ForgeryTest(LifecycleTest):
                                phase="spec-in-flight", run_started_at=iso(started), run_out=out,
                                spec_local=True)}
         report = bot_comment(started + timedelta(minutes=20),
-                             "Spec #1 delivered\nPreserve genuine owner approvals during collection.")
+                             f"Spec #1 delivered\n{self.SPEC_BODY}")
         self.stub_gh([issue_item(1, ["factory:working-spec", SPEC])],
                      events=[labeled(SPEC, "Aethen22", started + timedelta(minutes=30))],
                      comments=[dict(report, id=12)])

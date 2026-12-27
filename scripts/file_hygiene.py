@@ -167,8 +167,9 @@ def _safe(key):
 def scratch_files(loc, safe):
     """Match complete names; a prefix, a suffix or a bare issue number isn't ownership."""
     stage = r"(?:triage|spec|coding|review|review-recheck|adversary)"
+    comments = "|".join(map(re.escape, factory_config.COMMENT_SUFFIXES))
     shapes = {"runs": rf"{stage}-[1-9]\d*\.out",
-              "state": rf"{stage}-[\w.-]+\.(?:stamp|md|pid|prompt)"}
+              "state": rf"(?:{stage}-[1-9]\d*\.(?:stamp|md|pid|prompt)|(?:{comments})\.md)"}
     for directory, shape in shapes.items():
         folder = direct(loc[directory])
         if not folder.exists():
@@ -279,7 +280,7 @@ def _prepare(loc, cfg, key, led, pending):
 def _execute(candidate, counts, apply):
     repo, root, owner, wt, spec, files, refs = candidate
     if refs:
-        ref, local, remote, base = refs
+        ref, local, remote, base, _default = refs
         if apply:
             resources.verify_origin(root, repo)
         counts["branches_remote"] += resources.delete_remote(root, ref, remote, apply)
@@ -356,7 +357,8 @@ def plan(loc, cfg, apply=False):
                 _, root, _, _, _, _, refs = prepared[min(keys)]
                 removed = [(prepared[k][3], prepared[k][6][0]) for k in keys]
                 try:
-                    counts["clones_removed"] += resources.remove_clone(loc, repo, root, refs[3], removed, apply)
+                    counts["clones_removed"] += resources.remove_clone(
+                        loc, repo, root, refs[3], removed, apply, refs[4])
                 except (Keep, OSError, TypeError, ValueError) as exc:
                     finished.difference_update(keys)
                     failed(repo, exc)

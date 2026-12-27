@@ -18,7 +18,12 @@ _spec.loader.exec_module(scan)
 
 REPO = "aethen22org/software-factory"
 KEY = f"{REPO}#16"
-BOT = "Spec written. <!-- factory-bot -->"
+OWNER = {"login": "Aethen22"}          # #45 F20: comment proof needs the pipeline author
+# #45 F16: for a spec stage the comment IS the artifact, so it pastes the spec text.
+BOT = ("Spec written.\nScope: the pipeline stamps every run start in UTC, treats a naive stamp\n"
+       "as UTC, and never respawns a stage whose deliverable is already on GitHub. Retries are\n"
+       "counted per stage, and an unusable stamp never forces a respawn.\n"
+       "<!-- factory-bot -->")
 
 
 def _pages(comments):
@@ -57,7 +62,8 @@ class StampTests(unittest.TestCase):
         orig_pages, orig_log = scan.gh_json_pages, scan.log_progress
         logged = []
         try:
-            scan.gh_json_pages = _pages([{"body": BOT, "created_at": "2026-12-24T00:00:00Z"}])
+            scan.gh_json_pages = _pages([{"body": BOT, "created_at": "2026-12-24T00:00:00Z",
+                                          "user": OWNER}])
             scan.log_progress = lambda ev: logged.append(ev)
             future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
             entry = {"run_started_at": future}
@@ -96,8 +102,13 @@ class StampTests(unittest.TestCase):
             scan.gh_json_pages = _pages([{"body": BOT, "created_at": "2020-01-01T00:00:00Z"}])
             entry = {"run_started_at": datetime.now(timezone.utc).isoformat()}
             self.assertFalse(scan.stage_delivered({}, REPO, 16, "spec", [], entry))
-            scan.gh_json_pages = _pages([{"body": BOT, "created_at": datetime.now(timezone.utc).isoformat()}])
+            scan.gh_json_pages = _pages([{"body": BOT, "created_at": datetime.now(timezone.utc).isoformat(),
+                                          "user": OWNER}])
             self.assertTrue(scan.stage_delivered({}, REPO, 16, "spec", [], entry))
+            # #45 F20: the same report from another account is not proof of delivery.
+            scan.gh_json_pages = _pages([{"body": BOT, "created_at": datetime.now(timezone.utc).isoformat(),
+                                          "user": {"login": "Someoneelse"}}])
+            self.assertFalse(scan.stage_delivered({}, REPO, 16, "spec", [], entry))
         finally:
             scan.gh_json_pages = orig_pages
 

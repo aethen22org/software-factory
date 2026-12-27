@@ -139,8 +139,11 @@ def main():
         event["approved_by"] = a.approved_by
     if a.approved_at:
         event["approved_at"] = a.approved_at
-    detail = log_enrich.fields(thought=a.thought, commands=a.commands, tools=a.tools,
-                               answers=a.answer, actions=a.actions, tool_calls=a.tool_calls)
+    # #45 review-2 F26: appended CLI values split on commas/newlines; a literal comma is
+    # written as \,. Repeated flags stay one-entry-per-value, so both forms work.
+    detail = log_enrich.fields(thought=a.thought, commands=log_enrich.cli_values(a.commands),
+                               tools=a.tools, answers=a.answer,
+                               actions=log_enrich.cli_values(a.actions), tool_calls=a.tool_calls)
     if a.transcript:
         tx = log_enrich.extract_transcript(a.transcript)
         for key in log_enrich.FIELD_KEYS:

@@ -13,6 +13,9 @@ Two rules hold everywhere:
 
 Extraction is tolerant by contract: an unreadable, truncated or footer-less transcript yields
 an empty dict, never an exception. Only whole values are capped, never sliced mid-token.
+
+List convention (#45 review-2 F26): a CLI flag value splits on commas and newlines; a
+literal comma is written as ``\\,``. A Python list is one entry per element, never split.
 """
 import os
 import re
@@ -33,10 +36,19 @@ FIELD_KEYS = ("thought", "commands", "tools", "answers", "actions", "tool_calls"
 # unterminated PEM consumes the remainder; leaking a fragment is worse than omission.
 _PEM = re.compile(r"-----BEGIN [^-\r\n]+-----.*?(?:-----END [^-\r\n]+-----|\Z)", re.S | re.I)
 _AUTH_HDR = re.compile(r'''(?i)\b(?:authorization\b["']?\s*[:=]|bearer\s+)[^\r\n]*''')
-_ASSIGN = re.compile(r'''(?m)(?:^[ \t]*(?:(?:export|set)\s+)?[\w]+[ \t]*=|'''
-                     r'''\b[A-Z_][A-Z_0-9]*\s*=|(?i:\b[\w-]*(?:gh_token|gh_projects_token|'''
-                     r'''anthropic\w*|openai\w*|api[_-]?key|token|secret|password|passwd|auth)'''
-                     r'''\b["']?\s*[:=]))[^\r\n]*''')
+# Assignment operators shared by the line, quoted and block-scalar forms (#45 review-2 F13).
+_ASSIGN_OP = (r'''(?:^[ \t]*(?:(?:export|set)\s+)?[\w]+[ \t]*=|'''
+              r'''\b[A-Z_][A-Z_0-9]*\s*=|(?i:\b[\w-]*(?:gh_token|gh_projects_token|'''
+              r'''anthropic\w*|openai\w*|api[_-]?key|token|secret|password|passwd|auth)'''
+              r'''\b["']?\s*[:=]))''')
+# A quoted value is ONE value even across newlines. A terminated quote pair consumes only
+# the value; an unterminated quote consumes the remainder - a leaked second line is worse
+# than omission.
+_ASSIGN_QUOTED = re.compile(_ASSIGN_OP + r'''(?:"[^"]*"|'[^']*'|["'].*)''', re.S | re.M)
+# YAML-style block scalars (token: | / token: >) continue on every indented line below.
+_ASSIGN_BLOCK = re.compile(_ASSIGN_OP + r'''[ \t]*[|>][^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*''', re.M)
+# Line form, plus backslash continuations (GH_TOKEN=abc\<newline>def is one value).
+_ASSIGN = re.compile(_ASSIGN_OP + r'''[^\r\n]*(?:\\\r?\n[^\r\n]*)*''', re.M)
 _PREFIXED = re.compile(r"\b(gh[pousr]_|github_pat_|oauth_|xox[baprs]-|sk-[a-z]*-?|AKIA|glpat-|AIza)"
                        r"[A-Za-z0-9_\-]{6,}")
 _LONG = re.compile(r"[A-Za-z0-9_+/-]{20,}")
@@ -44,7 +56,7 @@ _LONG = re.compile(r"[A-Za-z0-9_+/-]{20,}")
 
 def _strip_credentials(value):
     out = str(value or "")
-    for rx in (_PEM, _AUTH_HDR, _ASSIGN, _PREFIXED):
+    for rx in (_PEM, _AUTH_HDR, _ASSIGN_QUOTED, _ASSIGN_BLOCK, _ASSIGN, _PREFIXED):
         out = rx.sub("<redacted>", out)
     return out
 
@@ -53,8 +65,13 @@ def _redact(value):
     out = _strip_credentials(value)
 
     def replace(match):
-        if (re.fullmatch(r"[0-9a-f]{40}", match[0]) and
-                re.search(r"(?:head:|commit:|@)\s*$", match.string[:match.start()], re.I)):
+        before = match.string[:match.start()]
+        if re.fullmatch(r"[0-9a-f]{40}", match[0]):
+            if re.search(r"(?:head:|commit:|@)\s*$", before, re.I):
+                return match[0]
+        elif (re.match(r"^push:", before) or re.search(r"@$", before)) and \
+                re.fullmatch(r"[A-Za-z][A-Za-z0-9._/-]*", match[0]):
+            # push:<branch>(@<sha>): the branch name is verified Git identity, not a secret.
             return match[0]
         return "<redacted>"
 
@@ -68,11 +85,31 @@ def sanitize(text, limit):
     return out[:limit]
 
 
+def cli_values(rows):
+    """CLI list semantics (#45 review-2 F26): split each appended value on commas and
+    newlines; ``\\,`` is a literal comma. Programmatic callers pass a list of whole
+    entries, which is never split.
+
+    F13 and F26 meet here: a credential assignment can span the newlines that splitting
+    walks over, so each appended value is redacted WHOLE before it is split. Splitting
+    first would hand a later line of a quoted secret to a fresh entry with no assignment
+    prefix, and the fragment would survive."""
+    out = []
+    for row in rows if isinstance(rows, (list, tuple)) else [rows]:
+        whole = _redact(str(row or ""))
+        for piece in re.split(r"(?<!\\)[,\n]", whole):
+            if piece.strip():
+                out.append(piece.replace("\\,", ","))
+    return out
+
+
 def _items(value):
     if value is None:
         return []
     if isinstance(value, (list, tuple)):
-        raw = _redact("\n".join(str(v) for v in value)).splitlines()
+        # One entry per element, redacted on its own: an identity marker such as
+        # ``push:<branch>`` only reads as a prefix of ITS own entry, never of a joined blob.
+        raw = [_redact(str(v)) for v in value]
     else:
         raw = re.split(r"[,\n]", _redact(value))
     return [r for r in raw if r and str(r).strip()]
@@ -192,6 +229,8 @@ def _narrative(block):
 
 
 def _actions(line):
+    """Observed side effects. Only ever called on tool lines (#45 review-2 F15): prose,
+    even a sentence shaped like a command, is not evidence that anything ran."""
     for op, label in re.findall(r'''--(add|remove)-label(?:=|\s+)["']?([\w:.-]+)''', line):
         yield f"label-{op}:{label}"
     for action in re.findall(r"\b(?:label-(?:add|remove):[\w:.-]+|gate:[\w-]+|"
@@ -206,6 +245,11 @@ def _actions(line):
     push = re.search(r"\b[0-9a-f]+\.\.([0-9a-f]{7,40})\s+\S+ -> ([\w./-]+)", line)
     if push:
         yield f"push:{push[2]}@{push[1]}"
+    if not push:
+        cmd = re.search(r"\bgit\s+push\b\s+\S+\s+(?:refs/heads/)?([\w][\w./-]*)", line)
+        if cmd:
+            # A real push command names the branch; a branch is verified Git identity.
+            yield f"push:{cmd[1]}"
 
 
 def extract_transcript(path):
@@ -238,11 +282,11 @@ def extract_transcript(path):
             cmd = _COMMAND.match(line)
             if cmd and cmd.group(1).strip():
                 commands.append(cmd.group(1).strip())
+            if "[BLOCKED:" not in line:
+                actions.extend(_actions(line))
         for name in _TOOLNAME.findall(line):
             if name not in tools:
                 tools.append(name)
-        if "[BLOCKED:" not in line:
-            actions.extend(_actions(line))
         verdict = _VERDICT.match(line)
         if verdict:
             actions.append(f"verdict:{verdict.group(1)} {verdict.group(2)}")

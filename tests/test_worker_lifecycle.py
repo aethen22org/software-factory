@@ -396,15 +396,29 @@ class LifecycleTest(unittest.TestCase):
         lines, _ = scan.scan_issues(CFG, [REPO], led)
         self.assertEqual(lines, [f"{KEY} coding-in-flight collect-coding"])
 
+    # S4 makes the comment the artifact, so the body must carry the pasted spec itself
+    # (#45 review-2 F16): a link or a status sentence is not delivery evidence.
+    SPEC_BODY = ("The item untracks logs and specs, enriches the job log with sanitized "
+                 "commands and actions, moves retention and disposal into the daily review "
+                 "only, and proves every spec from the comment rather than a remote path.")
+
     def test_spec_deliverable_is_a_bot_comment_after_the_run(self):
         led = {KEY: self.entry(stage="spec", lock="factory:working-spec", phase="spec-in-flight",
                                run_out=self.footer_file("s.out"))}
+        pointer = ("Spec #1 delivered\nRead the full specification at "
+                   "https://github.com/aethen22org/software-factory/issues/1\n<!-- factory-bot -->")
         self.stub_gh([issue_item(1, ["factory:working-spec"])],
-                     comments=[{"body": "spec\n<!-- factory-bot -->", "created_at": "2026-12-23T11:00:00Z"}])
+                     comments=[{"body": pointer, "created_at": "2026-12-23T13:00:00Z"}])
         lines, _ = scan.scan_issues(CFG, [REPO], led)
         self.assertEqual(lines, [f"{KEY} spec-in-flight empty-spec->respawn"])
         self.stub_gh([issue_item(1, ["factory:working-spec"])],
-                     comments=[{"body": "spec\n<!-- factory-bot -->", "created_at": "2026-12-23T13:00:00Z"}])
+                     comments=[{"body": f"Spec #1 delivered\n{self.SPEC_BODY}\n<!-- factory-bot -->",
+                                "created_at": "2026-12-23T11:00:00Z"}])
+        lines, _ = scan.scan_issues(CFG, [REPO], led)
+        self.assertEqual(lines, [f"{KEY} spec-in-flight empty-spec->respawn"])
+        self.stub_gh([issue_item(1, ["factory:working-spec"])],
+                     comments=[{"body": f"Spec #1 delivered\n{self.SPEC_BODY}\n<!-- factory-bot -->",
+                                "created_at": "2026-12-23T13:00:00Z"}])
         lines, _ = scan.scan_issues(CFG, [REPO], led)
         self.assertEqual(lines, [f"{KEY} spec-in-flight collect-spec"])
 
@@ -495,28 +509,52 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(len(fails), 1)
         self.assertEqual(fails[0]["status"], "fail")
 
-    # 9. every cleanup decision is auditable, successes included (issue #6 F5)
-    def test_worktree_cleanup_logs_ok(self):
+    # 9. F3 (#45 review-2): collection is evidence, never disposal authority. The tick keeps
+    #    the checkout - and its local-only spec - for the daily terminal-state cleanup.
+    def test_collect_tick_never_disposes_the_worker_worktree(self):
         wt = os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1")
         self.assertTrue(scan.ensure_worker_worktree(CFG, wt)[0])
         out = self.footer_file("aethen22org-software-factory-1-coding-1.out")
         scan.resolve_locations = lambda: (CFG, [])
         scan.repo_list = lambda cfg: ([REPO], [])
         scan.load_ledger = lambda: {KEY: self.entry(worktree=wt, run_out=out)}
-        saved = {}
-        scan.save_ledger = lambda value: saved.update(value)
+        scan.save_ledger = lambda value: None
         scan.scan_issues = lambda cfg, repos, state: (
             [f"{KEY} coding-in-flight collect-coding"],
             [{"key": KEY, "repo": REPO, "number": 1, "phase": "coding-in-flight",
               "action": "collect-coding", "approved": {}, "signal": None}])
         scan.scan_projects = lambda cfg, state: ([], [])
-        scan.main()
-        oks = [l for l in self.logs if l.get("kind") == "worktree"]
-        self.assertEqual(len(oks), 1)
-        self.assertEqual(oks[0]["status"], "ok")
-        self.assertTrue(oks[0]["note"].startswith("removed "))
-        self.assertFalse(os.path.exists(wt))
-        self.assertIsNone(saved[KEY].get("worktree"))
+        calls = []
+        real = subprocess.run
+
+        def spy(args, **kw):
+            calls.append(list(args))
+            return real(args, **kw)
+
+        scan.subprocess.run = spy
+        try:
+            scan.main()
+        finally:
+            scan.subprocess.run = real
+        self.assertTrue(os.path.isdir(wt))                     # still there, edits intact
+        self.assertFalse([c for c in calls if c and c[0] == "git" and "remove" in c],
+                         f"tick issued a worktree removal: {calls}")
+        self.assertEqual([l for l in self.logs if l.get("kind") == "worktree"], [])
+
+    def test_live_child_with_a_footer_is_neither_collected_nor_disposed(self):
+        """F3: an unknown primary pid plus a live child must not collect, respawn or delete."""
+        wt = os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1")
+        self.assertTrue(scan.ensure_worker_worktree(CFG, wt)[0])
+        led = {KEY: self.entry(phase="spec-in-flight", lock="factory:working-spec", stage="spec",
+                               run_out=self.footer_file("live-spec.out"), worktree=wt,
+                               windows_pids=[4242])}
+        with patch.object(scan, "probe_pid",
+                          lambda pid: (scan.PROBE_UNKNOWN, "winerr 5") if pid == 999999
+                          else (scan.PROBE_ALIVE, "live child")):
+            lines, work = scan.scan_issues(CFG, [REPO], led)
+        self.assertEqual(lines, [f"{KEY} spec-in-flight none"])
+        self.assertEqual(work, [])
+        self.assertTrue(os.path.isdir(wt))
 
     # 10. spawned-run paths are normalised once at ledger write (issue #33): spawn
     # command, ledger entry and collect must read the same spelling, or a live worker
@@ -553,9 +591,9 @@ class LifecycleTest(unittest.TestCase):
         with open(run_out, "a", encoding="utf-8") as fh:
             fh.write("\nResume this session\nSession: proc_test\n")
         self.assertTrue(scan.run_finished(led[KEY]))        # footer -> collect, not respawn
-        wok, wmsg = scan.remove_worker_worktree(CFG, KEY, led[KEY])
-        self.assertTrue(wok, wmsg)                          # git accepts the recorded path
-        self.assertFalse(os.path.exists(wt))
+        # F3 (#45 review-2): the tick never deletes the recorded checkout, so the path the
+        # worker wrote stays valid for the daily cleanup and for a follow-up attempt.
+        self.assertTrue(os.path.isdir(wt))
         # The job log line carries the same path; digest stays byte-stable (#23 C6).
         spawn = [l for l in self.logs if l.get("kind") == "spawn"]
         self.assertEqual(spawn[0]["worktree"], wt)

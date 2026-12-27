@@ -9,6 +9,10 @@ request that changed the factory, and before trusting any behaviour claim.
 
   sync-runtime.py            # copy the declared sync surface, read from the default branch
   sync-runtime.py --check    # report drift against those blobs without writing
+  sync-runtime.py --preserve-untracked / --restore-untracked
+                             # one-time #45 rollout around a control-plane update: snapshot the
+                             # local-only log and specs that an older checkout still tracks, then
+                             # put them back afterwards. Orchestrator-only; installs nothing.
   sync-runtime.py --ping <repo#issue> [--dry-run]   # ask about owner files and live drift;
                                                 # --dry-run previews only: no comment, no rows
 
@@ -274,6 +278,120 @@ def default_files(repo_root, default, surface=None):
     # Same prune as _walk_paths(): junk committed on the default branch must never be
     # installed into the runtime, nor counted as a real changed blob (#9 review F1).
     return [n for n in names if not any(part in JUNK_DIRS for part in n.split("/"))]
+
+
+# #45 review-2 F21: logs/ and docs/specs/ became local-only. A checkout that still TRACKS
+# them loses its live job log when it moves to the merged head: git deletes a clean tracked
+# file that the new commit does not have, and an appended local file makes the update refuse
+# instead ("local changes would be overwritten"). The orchestrator snapshots before the
+# update and restores after it - reversible, byte-verified, and never a silent loss.
+UNTRACKED_MIGRATION = ("logs", "docs/specs")
+
+
+def _tracked_names(repo_root, ref, prefixes):
+    """Blob paths git TRACKS in commit <ref> under <prefixes>; forward slashes, junk pruned."""
+    ok, out = _git(repo_root, ["--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only",
+                               ref, "--"] + list(prefixes))
+    if not ok:
+        raise GitError(f"cannot list {ref}: git ls-tree failed ({out})")
+    names = out.decode("utf-8", "replace").strip("\0").split("\0") if out else []
+    return [n for n in names if n and not any(part in JUNK_DIRS for part in n.split("/"))]
+
+
+def _migration_dir(repo_root):
+    """The snapshot lives in gitignored state/, next to the ledger, and is never installed."""
+    home = os.path.join(repo_root, "state", "untrack-migration")
+    if runtime_surface.redirected(home) or not _inside(repo_root, home):
+        raise SyncRefusedError("redirected migration directory")
+    return home
+
+
+def _read_stable(path):
+    """A job log can be appended while it is copied; two identical reads prove whole bytes."""
+    with open(path, "rb") as fh:
+        first = fh.read()
+    with open(path, "rb") as fh:
+        second = fh.read()
+    if first != second:
+        raise GitError(f"{os.path.basename(path)} changed while snapshotting")
+    return first
+
+
+def incoming_sha(repo_root, default):
+    """origin's commit for <default>, present locally. The orchestrator fetches first (#35 F4);
+    a remote tip this clone cannot read is a refusal, never a guess."""
+    sha = remote_commit(repo_root, default)
+    if not sha:
+        raise SyncRefusedError(f"{default} has no remote counterpart: nothing to migrate to")
+    if not commit_present(repo_root, sha):
+        raise SyncRefusedError(f"{sha} of {default} is not present locally: git fetch origin first")
+    return sha
+
+
+def preserve_untracked(repo_root, default):
+    """Before a control-plane update: save local-only files this checkout still tracks, then
+    clear them from the working tree so the update cannot delete or refuse them. Report lines
+    only; nothing is installed, and a path the incoming commit still tracks is left alone."""
+    incoming = incoming_sha(repo_root, default)
+    tracked_now = set(_tracked_names(repo_root, "HEAD", UNTRACKED_MIGRATION))
+    tracked_next = set(_tracked_names(repo_root, incoming, UNTRACKED_MIGRATION))
+    home = _migration_dir(repo_root)
+    os.makedirs(home, exist_ok=True)
+    lines, saved = [], 0
+    for rel in sorted(tracked_now - tracked_next):
+        full = os.path.join(repo_root, *rel.split("/"))
+        if runtime_surface.redirected(full) or not os.path.isfile(full):
+            lines.append(f"untrack-migration skip {rel} absent-or-redirected")
+            continue
+        blob = _read_stable(full)
+        backup = os.path.join(home, *rel.split("/"))
+        os.makedirs(os.path.dirname(backup), exist_ok=True)
+        with open(backup, "wb") as fh:
+            fh.write(blob)
+        with open(backup, "rb") as fh:
+            if fh.read() != blob:
+                raise GitError(f"backup verify failed for {rel}")
+        os.remove(full)
+        saved += 1
+        lines.append(f"untrack-migration saved {rel} bytes={len(blob)}")
+    lines.append(f"untrack-migration preserved={saved} incoming={incoming}")
+    return lines
+
+
+def restore_untracked(repo_root, default):
+    """After a control-plane update: put every snapshot back if the working tree lost it. A
+    file that exists again wins - the newer bytes belong to whoever wrote them - and its
+    snapshot stays on disk for audit instead of being overwritten."""
+    incoming = incoming_sha(repo_root, default)
+    tracked_next = set(_tracked_names(repo_root, incoming, UNTRACKED_MIGRATION))
+    home = _migration_dir(repo_root)
+    if not os.path.isdir(home):
+        return ["untrack-migration restored=0 (no snapshot)"]
+    stored = []
+    for root, dirs, files in os.walk(home, followlinks=False):
+        dirs[:] = [d for d in dirs if not runtime_surface.redirected(os.path.join(root, d))]
+        for name in files:
+            stored.append(os.path.join(root, name))
+    lines, restored = [], 0
+    for snapshot in sorted(stored):
+        rel = os.path.relpath(snapshot, home).replace("\\", "/")
+        if rel in tracked_next:
+            lines.append(f"untrack-migration kept-tracked {rel}")
+            continue
+        target = os.path.join(repo_root, *rel.split("/"))
+        if runtime_surface.redirected(target) or os.path.exists(target):
+            lines.append(f"untrack-migration kept-newer {rel}")
+            continue
+        with open(snapshot, "rb") as fh:
+            blob = fh.read()
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as fh:
+            fh.write(blob)
+        os.remove(snapshot)
+        restored += 1
+        lines.append(f"untrack-migration restored {rel} bytes={len(blob)}")
+    lines.append(f"untrack-migration restored={restored} incoming={incoming}")
+    return lines
 
 
 def head_branch(repo_root):
@@ -807,6 +925,22 @@ def _opt(args, flag):
 
 def main():
     args = sys.argv[1:]
+    if "--preserve-untracked" in args or "--restore-untracked" in args:
+        # One-time #45 rollout step (#21): move the control plane onto the local-only log and
+        # specs without losing or blocking the live files. Orchestrator-only, like --ping: a
+        # stage worker never rearranges the checkout it is not allowed to update.
+        paths = resolve_locations()
+        role = authority(paths)
+        if role != "orchestrator":
+            raise SyncRefusedError(f"untrack migration requires the orchestrator context "
+                                   f"(role={role}); set FACTORY_ORCHESTRATOR=1 from the "
+                                   "control-plane checkout")
+        default = resolve_default_branch(paths["repo_root"], paths.get("default_branch"))
+        lines = (preserve_untracked(paths["repo_root"], default) if "--preserve-untracked" in args
+                 else restore_untracked(paths["repo_root"], default))
+        for line in lines:
+            print(line)
+        return
     check = "--check" in args or "--dry-run" in args
     item = _opt(args, "--ping")
     # --ping reports and asks: it runs the check path so no runtime content is ever written.

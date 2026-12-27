@@ -25,6 +25,9 @@ from contextlib import contextmanager
 
 MARKER_NAME = "factory-config.yaml"
 
+# Only these per-item Markdown files belong to _post_comment and daily cleanup.
+COMMENT_SUFFIXES = ("merge-evidence", "forge-ping", "review-turns-ping")
+
 
 @contextmanager
 def file_lock(path, *, wait=False):

@@ -23,7 +23,6 @@ import importlib.util
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -1013,11 +1012,15 @@ def scan_issues(cfg, repos, led):
                         action = "none"  # never adopt a rewritten baseline, even at the cap
                     elif delivered:
                         action = f"collect-{stage}"
+                        _capture_rerun_proof(entry, stage, repo, num, labels)
                     elif next_attempt(entry, stage) > max_attempts(cfg):
                         action = f"cap-{stage}->{BLOCKED}"
                     else:
                         prefix = "empty" if finished else "orphan"
                         action = f"{prefix}-{stage}->respawn"
+                elif any(st == PROBE_ALIVE for _, (st, _) in probed):
+                    # A live child outranks even an apparently finished parent.
+                    action = "none"
                 elif state == PROBE_UNKNOWN and started and run_finished(entry):
                     # No wait-state verdict on this host: the session footer is the evidence
                     # that the worker finished. Never retry a pid that might still be alive.
@@ -1025,6 +1028,7 @@ def scan_issues(cfg, repos, led):
                         stage == "spec" and entry.get("spec_local"))
                     if not needs_proof or stage_delivered(cfg, repo, num, stage, labels, entry):
                         action = f"collect-{stage}"
+                        _capture_rerun_proof(entry, stage, repo, num, labels)
                     elif entry.get("head_rewrite"):
                         _escalate_rewrite(key, entry)
                 elif not started:
@@ -1211,20 +1215,27 @@ def collect_summary(key, entry):
     stage, out = entry.get("stage"), entry.get("run_out")
     if not out or stage not in STAGE_NAMES or entry.get("collected_out") == out:
         return
-    if not run_finished(entry, complete=True):
+    footer = _run_footer(entry)
+    if not footer:
         return
     actions = list(entry.get("run_actions") or [])
     if entry.get("pr"):
         actions.append(f"pr:{entry['pr']}")
     event = {"kind": "worker-summary", "item": key, "stage": stage, "worker": "strata",
              "attempt": stage_attempt(entry, stage), "actions": actions}
-    if log_progress(event, transcript=out):
-        entry["collected_out"] = out
+    if footer == "legacy":
+        # Older workers have no duration/tool summary. Record only the scanner's
+        # evidence, never parse the partial transcript as commands or answers.
+        event["note"] = "legacy session footer"
+        logged = log_progress(event)
     else:
+        logged = log_progress(event, transcript=out)
+    if logged is False:
         return False  # do not overwrite the only reference after an append failure
+    entry["collected_out"] = out
 
 
-def run_finished(entry, *, complete=False):
+def _run_footer(entry):
     """A worker that exited normally ends with Hermes' session footer. A worker killed
     mid-tool-call has no footer -- that is a real orphan, not a completed stage."""
     out = (entry.get("run_out") or "").replace("\\", "/")
@@ -1237,9 +1248,16 @@ def run_finished(entry, *, complete=False):
             tail = fh.read()
     except OSError:
         return False
-    # Legacy workers emitted only a final resume line and optional session id.
-    return bool(log_enrich.footer(tail) or not complete and re.search(
-        r"(?m)^Resume this session[ \t]*(?:\r?\nSession:\s*[-.\w]+)?\s*\Z", tail))
+    if log_enrich.footer(tail):
+        return "complete"
+    # Older workers emitted only a final resume line and optional session id.
+    if re.search(r"(?m)^Resume this session[ \t]*(?:\r?\n[ \t]*Session:[ \t]*[-.\w]+)?\s*\Z", tail):
+        return "legacy"
+    return None
+
+
+def run_finished(entry):
+    return bool(_run_footer(entry))
 
 
 MAX_STAGE_ATTEMPTS = 5
@@ -1309,8 +1327,8 @@ def _registered_worktree(repo_root, wt_path):
 def ensure_worker_worktree(cfg, wt_path):
     """Create the worker's worktree before Popen. Reuse only a directory git registers as a
     worktree: a stale/orphan lock keeps it, because deleting would throw away the worker's
-    uncommitted edits. A directory git does not register holds no resumable work, so it is
-    replaced rather than reused. Returns (ok, msg); never raises. ok == False means DO NOT
+    uncommitted edits. An unregistered directory may still contain local-only work; refuse
+    to replace it. Returns (ok, msg); never raises. ok == False means DO NOT
     spawn - falling back to the control-plane checkout is exactly the defect #6 fixes."""
     if not wt_path:
         return False, "no RUNS location resolved"
@@ -1319,10 +1337,7 @@ def ensure_worker_worktree(cfg, wt_path):
     if os.path.isdir(wt_path):
         if _registered_worktree(REPO_ROOT, wt_path):
             return True, "reused existing worktree"
-        try:
-            shutil.rmtree(wt_path)
-        except OSError as e:
-            return False, f"stale worktree dir not removable: {e}"
+        return False, "unregistered worktree directory; preserved for inspection"
     ref = default_ref(cfg, REPO_ROOT)
     try:
         p = subprocess.run(["git", "-C", REPO_ROOT, "worktree", "add", "--detach",
@@ -1332,28 +1347,6 @@ def ensure_worker_worktree(cfg, wt_path):
     if p.returncode != 0:
         return False, (p.stderr or p.stdout).strip()[:300] or "git worktree add failed"
     return True, ref
-
-
-def remove_worker_worktree(cfg, key, entry, abort=False):
-    """Remove a worktree only when the worker is finished (run_finished) or the owner aborted.
-    Never while in flight. Failures are reported for the caller to log; nothing raises."""
-    wt = (entry or {}).get("worktree")
-    if not wt:
-        return True, "no worktree recorded"
-    if not os.path.exists(wt):
-        return True, "worktree already gone"
-    if not abort and not run_finished(entry):
-        return True, "worker in flight: worktree kept"
-    if not REPO_ROOT:
-        return False, "no repo root resolved"
-    try:
-        p = subprocess.run(["git", "-C", REPO_ROOT, "worktree", "remove", "--force", wt],
-                           capture_output=True, text=True, timeout=60)
-    except Exception as e:                               # noqa: BLE001
-        return False, f"{type(e).__name__}: {e}"
-    if p.returncode != 0:
-        return False, (p.stderr or p.stdout).strip()[:300] or "git worktree remove failed"
-    return True, "removed"
 
 
 def stage_attempt(entry, stage):
@@ -1609,8 +1602,12 @@ def _future_start(repo, num, stage, raw, started):
     return True
 
 
-def _bind_spec(repo, num, entry, comments):
-    """True/False/None: a fresh, addressable, complete local-spec report/miss/bad read."""
+def _bind_spec(repo, num, entry, comments, gate_owner=None):
+    """True/False/None: a fresh, addressable, complete local-spec report/miss/bad read.
+
+    #45 review-2 F20: the bot marker is not an identity check. Only a comment authored by
+    the configured pipeline author (case-folded), and never edited after posting, can bind
+    the spec pointer; other accounts' matching reports are skipped."""
     started, now = _utc(entry.get("run_started_at")), _utc(utc_now())
     if not isinstance(comments, list) or not started or started > now:
         return None
@@ -1620,8 +1617,14 @@ def _bind_spec(repo, num, entry, comments):
             return None
         if not _revision_report(row["body"], "spec", num, local=True):
             continue
+        user = row.get("user")
+        if not isinstance(user, dict) or not same_login(user.get("login"),
+                                                        gate_owner or "aethen22"):
+            continue                                   # another account, or no author at all
         created = _utc(row.get("created_at"))
         cid = row.get("id")
+        if _utc(row.get("updated_at")) not in (None, created):
+            continue                                   # edited after posting: body no longer proven
         if not created or created > now or not cid:
             return None
         if created >= started and (not best or created >= best[0]):
@@ -1655,7 +1658,7 @@ def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=Non
         started = _utc(raw)
         if entry.get("spec_local"):
             return _bind_spec(repo, num, entry, _api_rows(
-                f"repos/{repo}/issues/{num}/comments")) is True
+                f"repos/{repo}/issues/{num}/comments"), cfg.get("gate_owner", "aethen22")) is True
         if started is None:
             return True                      # unusable stamp never respawns (#16 C3)
         ok, comments = gh_json_pages(
@@ -1667,10 +1670,13 @@ def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=Non
             return True
         if _future_start(repo, num, stage, raw, started):
             return bool(comments)
-        if _bind_spec(repo, num, entry, comments):
+        owner = cfg.get("gate_owner", "aethen22")
+        if _bind_spec(repo, num, entry, comments, owner):
             return True
         for c in comments:
-            created = _utc(c.get("created_at")) if isinstance(c, dict) else None
+            if not isinstance(c, dict) or not same_login((c.get("user") or {}).get("login"), owner):
+                continue                               # F20: comment proof needs the pipeline author
+            created = _utc(c.get("created_at"))
             if created and created >= started and _revision_report(c.get("body") or "", stage, num):
                 return True
         return False
@@ -1702,21 +1708,26 @@ def _revision_report(body, stage, num, *, local=False):
                  r"partial|planned|to[ -]?do)\b", title):
         return False
     if stage == "spec":
-        # A numbered report is never eligible for the looser, pre-#45 rules.
-        # Only the heading binds the issue. The spec may cite other spec paths.
-        if local or re.match(r"spec\s*#", title):
-            payload = text.partition("\n")[2].strip()
-            # A link to a local path, a URL or markup alone is not a pasted spec.
-            payload = re.sub(r"<!--.*?-->|https?://\S+|docs/specs/issue-\d+\.md", "", payload,
-                             flags=re.I | re.S)
-            return bool(re.fullmatch(rf"spec #{num} (?:delivered|revised)(?:[ :(.\-].*)?", title)
-                        and not title.endswith("?") and body.splitlines()[-1].strip() == BOT_MARKER
-                        and len(re.findall(r"\w+", payload)) >= 3)
+        # #45 review-2 F16: the comment IS the artifact (S4), so the body must carry the
+        # pasted spec itself. Stripped of links, markup and path mentions, a pointer or
+        # status sentence is not evidence - for numbered headings and path headings alike.
+        payload = text.partition("\n")[2].strip()
+        payload = re.sub(r"<!--.*?-->|https?://\S+|docs/specs/issue-\d+\.md", "", payload,
+                         flags=re.I | re.S)
+        if len(re.findall(r"\w+", payload)) < 25:
+            return False
         paths = re.findall(r"docs/specs/issue-(\d+)\.md\b", title)
         if paths and str(num) not in paths:
             return False
         named = re.findall(r"#(\d+)", title)
         if named and str(num) not in named:
+            return False
+        # #45 review-2 F16: a heading that only asks, hedges or announces status is not a
+        # delivery report, however long its body is. ("Spec #45 question", "Spec ready".)
+        if title.endswith("?") or re.search(
+                r"\b(?:question|questions|ask|asking|unclear|unknown|confirm|needs)\b", title):
+            return False
+        if re.fullmatch(r"spec\b(?: #?\d+)?\s*(?:ready|status|note|summary|update)", title):
             return False
         if (title.startswith(("[", "http", "docs/", "`docs/"))
                 and f"docs/specs/issue-{num}.md" in title):
@@ -1958,13 +1969,19 @@ def verdict_delivery(repo, entry, comments, reviews, inline_ids, snapshot=None):
     return pending, ReviewEvidence(True, not pending)
 
 
-def _revision_dates(repo, num, stage, labels, entry, comments):
-    """Yield candidate creation dates, or None for unusable evidence. Stop reading on proof."""
+def _revision_dates(repo, num, stage, labels, entry, comments, owner="aethen22"):
+    """Yield candidate creation dates, or None for unusable evidence. Stop reading on proof.
+
+    #45 review-2 F20: the bot marker is not an identity check. Only a comment authored by the
+    configured pipeline author (case-folded) can prove a revision; another account's matching
+    report is skipped, not treated as evidence."""
     if comments is None:
         yield None
     for c in comments or []:
         if not isinstance(c, dict) or not isinstance(c.get("body"), str):
             yield None
+        elif not same_login((c.get("user") or {}).get("login"), owner):
+            continue                               # foreign or missing author: no proof
         elif _revision_report(c["body"], stage, num):
             yield c.get("created_at")  # an edit cannot freshen a pre-run comment
 
@@ -2004,7 +2021,7 @@ def _revision_dates(repo, num, stage, labels, entry, comments):
             yield date if isinstance(sha, str) and re.fullmatch(r"[a-fA-F0-9]{40}", sha) else None
 
 
-def revise_delivered(repo, num, stage, labels, entry, comments):
+def revise_delivered(repo, num, stage, labels, entry, comments, owner="aethen22"):
     """True only on fresh proof, False on a complete miss, None if unverifiable (#36)."""
     started, now = _utc(entry.get("run_started_at")), _utc(utc_now())
     if (entry.get("stage") != stage or not started or started > now
@@ -2017,11 +2034,11 @@ def revise_delivered(repo, num, stage, labels, entry, comments):
     if stage == "spec":
         if comments is None:
             return None
-        proof = _bind_spec(repo, num, entry, comments)
+        proof = _bind_spec(repo, num, entry, comments, owner)
         if entry.get("spec_local") or proof is True:
             return proof
     result = False
-    for raw in _revision_dates(repo, num, stage, labels, entry, comments):
+    for raw in _revision_dates(repo, num, stage, labels, entry, comments, owner):
         created = _utc(raw)
         if created is None or created > now:
             result = None
@@ -2030,7 +2047,7 @@ def revise_delivered(repo, num, stage, labels, entry, comments):
     return result
 
 
-def _revision_gate(repo, num, phase, action, labels, entry, sig, comments):
+def _revision_gate(repo, num, phase, action, labels, entry, sig, comments, owner="aethen22"):
     """Bind one owner request to its first eligible attempt; never advance the target on a miss."""
     waiting = {"await-triage-approval": "triage", "await-spec-approval": "spec"}.get(phase)
     command, signal_id = sig
@@ -2103,6 +2120,15 @@ def rerun_delivered(cfg, repo, num, stage, labels, entry):
     if stage == "triage":
         return "factory:awaiting-approval" in labels   # labels already in hand: no gh read
     if stage == "spec":
+        stored = entry.get("rerun_proof")
+        if (entry.get("rerun_signal_id") and isinstance(stored, dict)
+                and stored.get("kind") == "comment"
+                and stored.get("attempt") == entry.get("rerun_attempt")
+                and str(entry.get("spec_comment", "")).endswith(
+                    "#issuecomment-" + str(stored.get("comment_id")))):
+            # #45 review-2 F23: the signal is bound to its verified artifact, not to a
+            # clock a later stage overwrites.
+            return True
         started = _utc(entry.get("run_started_at"))
         if started is None:
             return None      # no lower bound -> delivery unverifiable, never consumed
@@ -2111,11 +2137,14 @@ def rerun_delivered(cfg, repo, num, stage, labels, entry):
              "--jq", '[.[] | select(.body | contains("<!-- factory-bot -->"))]'])
         if not ok or not isinstance(comments, list):
             return None
-        proof = _bind_spec(repo, num, entry, comments)
+        proof = _bind_spec(repo, num, entry, comments, cfg.get("gate_owner", "aethen22"))
         if entry.get("spec_local") or proof is True:
             return proof
+        owner = cfg.get("gate_owner", "aethen22")
         for c in comments:
-            created = _utc(c.get("created_at")) if isinstance(c, dict) else None
+            if not isinstance(c, dict) or not same_login((c.get("user") or {}).get("login"), owner):
+                continue                               # F20: comment proof needs the pipeline author
+            created = _utc(c.get("created_at"))
             if created and created >= started and _revision_report(c.get("body") or "", stage, num):
                 return True
         return False
@@ -2148,6 +2177,25 @@ def rerun_consumed(cfg, repo, num, stage, labels, entry, signal_id):
     if stage_attempt(entry, stage) < rec:
         return False
     return rerun_delivered(cfg, repo, num, stage, labels, entry) is True
+
+
+def _capture_rerun_proof(entry, stage, repo, num, labels):
+    """#45 review-2 F23: bind a rerun signal to the artifact its attempt delivered, so
+    consumption still holds after a downstream stage overwrites run_started_at."""
+    signal = entry.get("rerun_signal_id")
+    attempt = entry.get("rerun_attempt")
+    if not signal or type(attempt) is not int or attempt <= 0 or stage_attempt(entry, stage) != attempt:
+        return
+    if stage == "spec":
+        comment = str(entry.get("spec_comment") or "")
+        prefix = f"{repo}#{num}#issuecomment-"
+        if comment.startswith(prefix) and comment != prefix:
+            entry["rerun_proof"] = {"kind": "comment", "attempt": attempt,
+                                    "comment_id": comment[len(prefix):]}
+    elif stage == "coding" and entry.get("branch"):
+        entry["rerun_proof"] = {"kind": "branch", "attempt": attempt, "branch": entry["branch"]}
+    elif stage == "triage" and "factory:awaiting-approval" in (labels or []):
+        entry["rerun_proof"] = {"kind": "labels", "attempt": attempt}
 
 
 def _worker_stage(item):
@@ -2390,6 +2438,8 @@ def _post_comment(repo, num, body, suffix="merge-evidence", marker=BOT_MARKER):
     a bot marker so it can never read as an owner command. marker=PING_MARKER is for escalation
     notices: still pipeline-authored, but not counted as stage evidence by _latest_bot_comment,
     so an owner re-approval written after the ping stays trusted (#7 F4)."""
+    if suffix not in factory_config.COMMENT_SUFFIXES:
+        raise ValueError("unowned comment suffix")
     if not body.endswith(marker):
         body = body + f"\n{marker}"
     if STATE:
@@ -3250,7 +3300,6 @@ def main():
             item["handoff"] = next_attempt(led.get(item["key"], {}), _worker_stage(item))
     spawned = []
     capped = []
-    cleaned = []
     merges = []
     for item in work:
         if item["action"].startswith(("orphan-", "empty-", "rerun-")):
@@ -3318,32 +3367,11 @@ def main():
                           "status": "blocked", "worker": "none",
                           "error": "attempt cap reached, needs you"})
             capped.append(item["key"])
-        elif item["action"].startswith("collect-") or item["action"] == "abort":
-            # Cleanup only for a worker that finished (session footer) or an owner abort.
-            # An orphan/empty respawn keeps its worktree: the worker's edits may still be there.
-            stage = (stage_from_action(item["action"]) if item["action"].startswith("collect-")
-                     else stage_from_phase(item.get("phase") or ""))
-            ent = led.get(item["key"], {})
-            wok, wmsg = remove_worker_worktree(cfg, item["key"], ent,
-                                               abort=item["action"] == "abort")
-            if not wok:
-                log_progress({"kind": "worktree", "item": item["key"], "stage": stage,
-                              "status": "fail", "worker": "none", "error": wmsg})
-                print(f"WORKTREE-FAIL {item['key']} {stage} {wmsg}", file=sys.stderr)
-            elif ent.get("worktree"):
-                gone = not os.path.exists(ent["worktree"])
-                # Every cleanup decision is auditable, not just the failures (review F5).
-                event = {"kind": "worktree", "item": item["key"], "stage": stage,
-                         "status": "ok", "worker": "none",
-                         "note": (f"removed {ent['worktree']}" if gone
-                                  else f"kept in flight {ent['worktree']}")}
-                log_progress(event)
-                if gone:
-                    led[item["key"]] = {**ent, "worktree": None}
-                    cleaned.append(item["key"])
+    # Collection (including a legacy footer) is evidence, not disposal authority.
+    # Even on abort, keep the checkout and its spec for terminal daily cleanup.
     pending["spawned"] = spawned
     pending["capped"] = capped
-    pending["worktree_cleaned"] = cleaned
+    pending["worktree_cleaned"] = []  # backwards-compatible pending schema
     pending["merges"] = merges
     # #23 C6: drop ledger entries whose issue is closed and whose run is finished/collected.
     # stderr + job log only - never the digest, so digest_sha stays byte-stable on an idle tick.
@@ -3352,7 +3380,7 @@ def main():
         closed.pop(result["key"], None)  # persist the landing tip for at least one tick
     popped = purge_closed(cfg, led, closed)
     pending["popped"] = popped
-    if (spawned or capped or cleaned or merges or popped or _LIVENESS_CHANGED or _REWRITE_CHANGED
+    if (spawned or capped or merges or popped or _LIVENESS_CHANGED or _REWRITE_CHANGED
             or revisions != _revision_state(led)):
         save_ledger(led)
     os.makedirs(STATE, exist_ok=True)

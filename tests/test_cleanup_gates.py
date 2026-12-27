@@ -294,6 +294,106 @@ class CleanupGateTest(unittest.TestCase):
         self.assertEqual(run_plan(self.l, True)["counts"]["worktrees_removed"], 0)
         self.assertTrue(os.path.isfile(self.spec))
 
+    def advance_origin(self):
+        """A second clone commits on main and pushes: origin's tip exists ONLY on the remote."""
+        adv = os.path.join(self.tmp, "advancer")
+        subprocess.run(["git", "clone", "-q", self.bare, "advancer"], cwd=self.tmp,
+                       capture_output=True)
+        with open(os.path.join(adv, "server.txt"), "wb") as fh:
+            fh.write(b"server side\n")
+        git(adv, "add", "server.txt")
+        git(adv, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "advanced")
+        git(adv, "push", "-q", "origin", "main:main")
+        return git(adv, "rev-parse", "HEAD")
+
+    def test_remote_only_default_tip_is_proved_without_mutating_the_checkout(self):
+        """F22: ls-remote names origin's tip but never puts that commit in the item clone, so
+        ancestry used to fail closed and a merged item was kept forever. The preview fetches
+        objects only - no ref moves, no FETCH_HEAD - and still counts the clone."""
+        tip = self.advance_origin()
+        probe = subprocess.run(["git", "-C", self.clone, "cat-file", "-e", tip + "^{commit}"],
+                               capture_output=True)
+        self.assertNotEqual(probe.returncode, 0)      # the exact remote object is unreadable
+        refs_before = git(self.clone, "for-each-ref", "--format=%(refname) %(objectname)")
+        result = run_plan(self.l, False)
+        self.assertEqual(result["counts"]["clones_removed"], 1, result["lines"])
+        self.assertEqual(result["counts"]["blocked"], 0, result["lines"])
+        self.assertEqual(git(self.clone, "for-each-ref", "--format=%(refname) %(objectname)"),
+                         refs_before)
+        self.assertFalse(Path(self.clone, "FETCH_HEAD").exists())
+        self.assertEqual(git(self.clone, "rev-parse", "HEAD"), git(self.clone, "rev-parse", "main"))
+
+    def test_interleaved_local_edit_during_the_slow_lookup_keeps_the_clone(self):
+        """F19: the paginated open-item lookup is slow and unheld. Anything written while it
+        runs must be re-read before disposal, and the clone must survive with a retry record."""
+        def lookup(*_args):
+            with open(os.path.join(self.clone, "new-note.txt"), "wb") as fh:
+                fh.write(b"someone edited the clone mid-lookup\n")
+            return False
+
+        with offline(), mock.patch.object(hygiene.resources, "repo_open_items", lookup):
+            result = hygiene.plan(self.l, CFG, apply=True)
+        self.assertTrue(os.path.isdir(self.clone), result["lines"])
+        self.assertTrue(os.path.isfile(os.path.join(self.clone, "new-note.txt")))
+        self.assertEqual(result["counts"]["clones_removed"], 0)
+        self.assertIn(f"cleanup keep {ITEM} clone changed during cleanup", result["lines"])
+        self.assertFalse(Path(self.clone + ".quarantine").exists())
+        # The blocked item stays in the ledger so the next daily run can retry.
+        self.assertIn(KEY, hygiene._read(self.l["ledger"]))
+        self.assertEqual(result["counts"]["ledger_purged"], 0)
+
+    def test_worktree_appearing_for_someone_else_keeps_the_clone(self):
+        """F19: only the worktrees THIS plan is disposing may be ignored during the recheck."""
+        def add_worktree(*_args):
+            git(self.clone, "worktree", "add", "--detach",
+                os.path.join(self.tmp, "someone-else"), "HEAD")
+            return False
+
+        with offline(), mock.patch.object(hygiene.resources, "repo_open_items", add_worktree):
+            result = hygiene.plan(self.l, CFG, apply=True)
+        self.assertTrue(os.path.isdir(self.clone), result["lines"])
+        self.assertIn(f"cleanup keep {ITEM} worktrees appeared during cleanup", result["lines"])
+        self.assertEqual(result["counts"]["clones_removed"], 0)
+
+    def test_quarantine_is_reversible_when_the_delete_fails(self):
+        """F19: disposal renames the clone aside, revalidates it there, and puts it back if the
+        delete cannot finish. A failed delete must never lose the checkout."""
+        def locked(*_args, **_kwargs):
+            raise OSError("locked")
+
+        blob = open(Path(self.clone, "file.txt"), "rb").read()
+        with offline(), mock.patch.object(hygiene.resources.shutil, "rmtree", locked):
+            result = hygiene.plan(self.l, CFG, apply=True)
+        self.assertTrue(os.path.isdir(self.clone), result["lines"])
+        self.assertEqual(open(Path(self.clone, "file.txt"), "rb").read(), blob)
+        self.assertFalse(Path(self.clone + ".quarantine").exists())
+        self.assertIn(KEY, hygiene._read(self.l["ledger"]))
+
+    def test_pipeline_comment_files_are_owned_scratch(self):
+        """F25: every state file _post_comment writes is owned scratch, so a purged ledger key
+        cannot leave its evidence behind. Sibling and unrelated names stay untouched."""
+        scan = hygiene._scan()
+        stray = Path(self.l["state"], SAFE + "-notes.md")
+        stray.write_text("not pipeline-owned\n")
+        other = Path(self.l["state"], "merge-evidence.md")          # no item prefix
+        other.write_text("not this item\n")
+        with mock.patch.object(scan, "STATE", self.l["state"]), \
+             mock.patch.object(scan, "run", lambda args, timeout=60: (True, "")):
+            produced = []
+            for suffix in hygiene.factory_config.COMMENT_SUFFIXES:
+                scan._post_comment(ITEM, 9, "evidence body", suffix=suffix)
+                produced.append(Path(self.l["state"], f"{SAFE}-{suffix}.md"))
+            self.assertTrue(all(p.is_file() for p in produced), produced)
+            with self.assertRaises(ValueError):
+                scan._post_comment(ITEM, 9, "body", suffix="not-owned")
+        matched = {Path(p).name for p in hygiene.scratch_files(self.l, SAFE)}
+        self.assertEqual({p.name for p in produced} - matched, set(), matched)
+        self.assertNotIn(stray.name, matched)
+        self.assertNotIn(other.name, matched)
+        result = run_plan(self.l, True)
+        self.assertTrue(all(not p.exists() for p in produced), result["lines"])
+        self.assertTrue(stray.is_file() and other.is_file())
+
     def test_refused_remote_delete_blocks_and_keeps_both_refs(self):
         daily = _load("daily45", os.path.join(ROOT, "scripts", "daily-review.py"))
         with offline(refuse="push") as calls, mock.patch.multiple(daily, file_hygiene=hygiene,

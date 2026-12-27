@@ -19,6 +19,12 @@ scan = _load("factory_scan", os.path.join(ROOT, "scripts", "factory-scan.py"))
 REPO = "aethen22org/software-factory"
 NUM = 45
 BOT = "<!-- factory-bot -->"
+OWNER = {"login": "Aethen22"}          # F20: proof needs the configured pipeline author
+FOREIGN = {"login": "Someoneelse"}
+# F16: the comment carries the pasted spec, so a report body must be substantive (>25 words).
+PAYLOAD = ("Scope: the pipeline logs every stage, keeps the job log and the specs local-only, "
+           "and purges retained runs after the configured days. Tests cover dry and apply, "
+           "refusal, retention, the enriched worker line and the daily cleanup gates.")
 
 
 def iso(hours_ago=0.0):
@@ -27,11 +33,11 @@ def iso(hours_ago=0.0):
 
 class ReportContractTest(unittest.TestCase):
     def test_heading_naming_the_item_proves_delivery(self):
-        body = f"Spec #{NUM} delivered (local-only, full text below)\n\n# Spec body and tests\n{BOT}"
+        body = f"Spec #{NUM} delivered (local-only, full text below)\n\n# Spec body and tests\n{PAYLOAD}\n{BOT}"
         self.assertTrue(scan._revision_report(body, "spec", NUM))
 
     def test_heading_naming_a_different_item_is_not_proof(self):
-        self.assertFalse(scan._revision_report(f"Spec #40 delivered\n{BOT}", "spec", NUM))
+        self.assertFalse(scan._revision_report(f"Spec #40 delivered\n{PAYLOAD}\n{BOT}", "spec", NUM))
 
     def test_links_and_hidden_text_are_not_the_pasted_artifact(self):
         for stub in ("See docs/specs/issue-45.md", "https://github.com/x/y/issues/45",
@@ -39,29 +45,52 @@ class ReportContractTest(unittest.TestCase):
             self.assertFalse(scan._revision_report(f"Spec #45 delivered\n{stub}\n{BOT}", "spec", NUM))
 
     def test_negation_and_in_progress_wording_stay_rejected(self):
-        self.assertFalse(scan._revision_report(f"Spec revision started; no changes yet.\n{BOT}",
+        self.assertFalse(scan._revision_report(f"Spec revision started; no changes yet.\n{PAYLOAD}\n{BOT}",
                                               "spec", NUM))
-        self.assertFalse(scan._revision_report(f"Spec #{NUM}: not delivered\n{BOT}", "spec", NUM))
-        self.assertFalse(scan._revision_report(f"Spec #{NUM} blocked\n{BOT}", "spec", NUM))
+        self.assertFalse(scan._revision_report(f"Spec #{NUM}: not delivered\n{PAYLOAD}\n{BOT}",
+                                              "spec", NUM))
+        self.assertFalse(scan._revision_report(f"Spec #{NUM} blocked\n{PAYLOAD}\n{BOT}", "spec", NUM))
 
-    def test_legacy_path_mention_still_counts(self):
-        body = f"[docs/specs/issue-{NUM}.md](https://github.com/x/y/commit/abc)\n{BOT}"
-        self.assertTrue(scan._revision_report(body, "spec", NUM))
+    def test_pointer_and_status_alone_is_not_the_artifact(self):
+        """F16: a path or link mention with no pasted spec is never delivery, even with
+        descriptive prose around it."""
+        pointer = f"[docs/specs/issue-{NUM}.md](https://github.com/x/y/commit/abc)\n{BOT}"
+        self.assertFalse(scan._revision_report(pointer, "spec", NUM))
+        link_only = (f"Spec #{NUM} delivered\nRead the full specification at "
+                     f"[docs/specs/issue-{NUM}.md](https://github.com/x/y/blob/main).\n{BOT}")
+        self.assertFalse(scan._revision_report(link_only, "spec", NUM))
+        three_words = f"Spec #{NUM} delivered\nsee the file here\n{BOT}"
+        self.assertFalse(scan._revision_report(three_words, "spec", NUM))
+        pasted = f"Spec #{NUM} delivered\ndocs/specs/issue-{NUM}.md\n{PAYLOAD}\n{BOT}"
+        self.assertTrue(scan._revision_report(pasted, "spec", NUM))
 
 
 class ReviseProofTest(unittest.TestCase):
     def test_comment_proof_after_the_run(self):
         entry = {"stage": "spec", "run_started_at": iso(1), "branch": "factory-software-factory-45",
                  "spec_local": True, "revise_signal_id": "c1"}
-        comments = [{"id": "c2", "created_at": iso(0.5),
-                     "body": f"Spec #{NUM} revised per owner notes\nfull specification text\n{BOT}"}]
+        comments = [{"id": "c2", "created_at": iso(0.5), "user": OWNER,
+                     "body": f"Spec #{NUM} revised per owner notes\n{PAYLOAD}\n{BOT}"}]
         self.assertTrue(scan.revise_delivered(REPO, NUM, "spec", [], entry, comments))
+
+    def test_a_foreign_authors_matching_report_is_not_proof(self):
+        """F20: the marker is not an identity check. Another account cannot prove delivery."""
+        entry = {"stage": "spec", "run_started_at": iso(1), "branch": "b", "spec_local": True,
+                 "revise_signal_id": "c1"}
+        comments = [{"id": "c2", "created_at": iso(0.5), "user": FOREIGN,
+                     "body": f"Spec #{NUM} revised per owner notes\n{PAYLOAD}\n{BOT}"}]
+        self.assertFalse(scan.revise_delivered(REPO, NUM, "spec", [], entry, comments))
+        coding = {"stage": "coding", "run_started_at": iso(1), "branch": "b"}
+        self.assertFalse(scan.revise_delivered(REPO, NUM, "coding", [], coding, comments))
+        no_author = [{"id": "c3", "created_at": iso(0.5),
+                      "body": f"Coding delivered\n{PAYLOAD}\n{BOT}"}]      # no author at all
+        self.assertFalse(scan.revise_delivered(REPO, NUM, "coding", [], coding, no_author))
 
     def test_negation_comment_is_a_complete_miss(self):
         entry = {"stage": "spec", "run_started_at": iso(1), "branch": "b", "spec_local": True,
                  "revise_signal_id": "c1"}
-        comments = [{"id": "c2", "created_at": iso(0.5),
-                     "body": f"Spec revision started; no changes yet.\n{BOT}"}]
+        comments = [{"id": "c2", "created_at": iso(0.5), "user": OWNER,
+                     "body": f"Spec revision started; no changes yet.\n{PAYLOAD}\n{BOT}"}]
         self.assertFalse(scan.revise_delivered(REPO, NUM, "spec", [], entry, comments))
 
     def test_legacy_commit_proof_still_works_for_an_older_item(self):
@@ -81,9 +110,12 @@ class DeliveryRecordsTheArtifactTest(unittest.TestCase):
         entry = {"stage": "spec", "run_started_at": iso(1), "spec_local": True}
         for heading in ("Spec #45 question", "Spec #45 failed", "Spec #4 delivered",
                         "Factory coding: unrelated", "Spec ready", "Spec #45 delivered?"):
-            rows = [{"id": 1, "created_at": iso(.5), "body": f"{heading}\nA long enough body\n{BOT}"},
-                    {"id": 2, "created_at": iso(.4), "body": f"Spec #45 delivered\n{BOT}"},
-                    {"id": 3, "created_at": iso(2), "body": f"Spec #45 revised\nOld full spec\n{BOT}"}]
+            rows = [{"id": 1, "created_at": iso(.5), "user": OWNER,
+                     "body": f"{heading}\n{PAYLOAD}\n{BOT}"},
+                    {"id": 2, "created_at": iso(.4), "user": OWNER,
+                     "body": f"Spec #45 delivered\n{BOT}"},                     # pointer only
+                    {"id": 3, "created_at": iso(2), "user": OWNER,
+                     "body": f"Spec #45 revised\nOld full spec\n{BOT}"}]        # too short
             with self.subTest(heading=heading), mock.patch.object(scan, "gh_json_pages", return_value=(True, rows)):
                 self.assertFalse(scan.stage_delivered({}, REPO, NUM, "spec", [], entry))
                 self.assertFalse(scan.revise_delivered(REPO, NUM, "spec", [], entry, rows))
@@ -95,12 +127,15 @@ class DeliveryRecordsTheArtifactTest(unittest.TestCase):
 
     def test_spec_comment_id_is_stored_for_the_next_stage(self):
         entry = {"run_started_at": iso(1), "spec_local": True}
-        comments = [{"id": "IC_122", "created_at": iso(0.8),
-                     "body": f"Spec #{NUM} delivered\nOriginal scope and tests\n{BOT}"},
-                    {"id": "IC_123", "created_at": iso(0.5),
-                     "body": f"Spec #{NUM} revised\nTest the new scope against docs/specs/issue-12.md\n{BOT}"},
-                    {"id": "IC_124", "created_at": iso(0.1),
-                     "body": f"Spec #{NUM} question\nA later unrelated comment\n{BOT}"}]
+        comments = [{"id": "IC_122", "created_at": iso(0.8), "user": OWNER,
+                     "body": f"Spec #{NUM} delivered\n{PAYLOAD}\n{BOT}"},
+                    {"id": "IC_123", "created_at": iso(0.5), "user": OWNER,
+                     "body": f"Spec #{NUM} revised\nTest the new scope against "
+                             f"docs/specs/issue-12.md. {PAYLOAD}\n{BOT}"},
+                    {"id": "IC_124", "created_at": iso(0.1), "user": OWNER,
+                     "body": f"Spec #{NUM} question\nA later unrelated comment\n{BOT}"},
+                    {"id": "IC_125", "created_at": iso(0.05), "user": FOREIGN,   # F20: skipped
+                     "body": f"Spec #{NUM} delivered\n{PAYLOAD}\n{BOT}"}]
         with mock.patch.object(scan, "gh_json_pages", lambda args, **kw: (True, comments)):
             self.assertTrue(scan.stage_delivered({}, REPO, NUM, "spec", [], entry))
         self.assertEqual(entry["spec_comment"], f"{REPO}#{NUM}#issuecomment-IC_123")
