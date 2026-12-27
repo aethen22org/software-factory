@@ -1,0 +1,116 @@
+"""Tests for #45 S4: the spec comment is the delivery/revision proof, specs are local-only,
+and prompt run data names the comment instead of a remote repo path.
+
+Run from the repo root: python -m unittest discover -s tests
+"""
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest import mock
+
+try:
+    from test_sync_runtime import ROOT, _load
+except ImportError:                                  # imported as tests.test_spec_local_only
+    from tests.test_sync_runtime import ROOT, _load
+
+scan = _load("factory_scan", os.path.join(ROOT, "scripts", "factory-scan.py"))
+REPO = "aethen22org/software-factory"
+NUM = 45
+BOT = "<!-- factory-bot -->"
+
+
+def iso(hours_ago=0.0):
+    return (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).isoformat()
+
+
+class ReportContractTest(unittest.TestCase):
+    def test_heading_naming_the_item_proves_delivery(self):
+        body = f"Spec #{NUM} delivered (local-only, full text below)\n\n# Spec body\n{BOT}"
+        self.assertTrue(scan._revision_report(body, "spec", NUM))
+
+    def test_heading_naming_a_different_item_is_not_proof(self):
+        self.assertFalse(scan._revision_report(f"Spec #40 delivered\n{BOT}", "spec", NUM))
+
+    def test_negation_and_in_progress_wording_stay_rejected(self):
+        self.assertFalse(scan._revision_report(f"Spec revision started; no changes yet.\n{BOT}",
+                                              "spec", NUM))
+        self.assertFalse(scan._revision_report(f"Spec #{NUM}: not delivered\n{BOT}", "spec", NUM))
+        self.assertFalse(scan._revision_report(f"Spec #{NUM} blocked\n{BOT}", "spec", NUM))
+
+    def test_legacy_path_mention_still_counts(self):
+        body = f"[docs/specs/issue-{NUM}.md](https://github.com/x/y/commit/abc)\n{BOT}"
+        self.assertTrue(scan._revision_report(body, "spec", NUM))
+
+
+class ReviseProofTest(unittest.TestCase):
+    def test_comment_proof_after_the_run(self):
+        entry = {"stage": "spec", "run_started_at": iso(1), "branch": "factory-software-factory-45",
+                 "spec_local": True, "revise_signal_id": "c1"}
+        comments = [{"id": "c2", "created_at": iso(0.5),
+                     "body": f"Spec #{NUM} revised per owner notes\nfull text\n{BOT}"}]
+        self.assertTrue(scan.revise_delivered(REPO, NUM, "spec", [], entry, comments))
+
+    def test_negation_comment_is_a_complete_miss(self):
+        entry = {"stage": "spec", "run_started_at": iso(1), "branch": "b", "spec_local": True,
+                 "revise_signal_id": "c1"}
+        comments = [{"id": "c2", "created_at": iso(0.5),
+                     "body": f"Spec revision started; no changes yet.\n{BOT}"}]
+        self.assertFalse(scan.revise_delivered(REPO, NUM, "spec", [], entry, comments))
+
+    def test_legacy_commit_proof_still_works_for_an_older_item(self):
+        entry = {"stage": "spec", "run_started_at": iso(1), "branch": "b", "revise_signal_id": "c1"}
+        rows = [{"sha": "a" * 40, "commit": {"committer": {"date": iso(0.5)}}}]
+        with mock.patch.object(scan, "_api_rows", lambda path: rows):
+            self.assertTrue(scan.revise_delivered(REPO, NUM, "spec", [], entry, []))
+
+    def test_unreadable_evidence_is_never_proof(self):
+        entry = {"stage": "spec", "run_started_at": iso(1), "branch": "b"}
+        with mock.patch.object(scan, "_api_rows", lambda path: None):
+            self.assertIsNone(scan.revise_delivered(REPO, NUM, "spec", [], entry, []))
+
+
+class DeliveryRecordsTheArtifactTest(unittest.TestCase):
+    def test_spec_comment_id_is_stored_for_the_next_stage(self):
+        entry = {"run_started_at": iso(1)}
+        comments = [{"id": "IC_123", "created_at": iso(0.5), "body": f"Spec text\n{BOT}"}]
+        with mock.patch.object(scan, "gh_json_pages", lambda args: (True, comments)):
+            self.assertTrue(scan.stage_delivered({}, REPO, NUM, "spec", [], entry))
+        self.assertEqual(entry["spec_comment"], f"{REPO}#{NUM}#issuecomment-IC_123")
+
+
+class PromptDataTest(unittest.TestCase):
+    TEMPLATE = "Run data: {context}"
+
+    def _context(self, worktree, entry, stage="coding"):
+        item = {"key": f"{REPO}#{NUM}", "repo": REPO, "number": NUM,
+                "action": f"spawn-{stage}"}
+        with mock.patch.object(scan, "latest_owner_comment", lambda *a, **k: ""):
+            prompt = scan.worker_prompt(self.TEMPLATE, {"gate_owner": "aethen22"},
+                                        item, entry, stage, 1, worktree)
+        return json.loads(prompt.split("Run data: ", 1)[1])
+
+    def test_no_remote_spec_path_when_the_local_file_is_absent(self):
+        tmp = tempfile.mkdtemp(prefix="fsf-spec45-")
+        context = self._context(tmp, {"spec_comment": f"{REPO}#{NUM}#issuecomment-IC_1"})
+        self.assertNotIn("spec", context)
+        self.assertEqual(context["spec_comment"], f"{REPO}#{NUM}#issuecomment-IC_1")
+
+    def test_local_spec_path_is_named_only_when_it_exists(self):
+        tmp = tempfile.mkdtemp(prefix="fsf-spec45b-")
+        os.makedirs(os.path.join(tmp, "docs", "specs"))
+        with open(os.path.join(tmp, "docs", "specs", f"issue-{NUM}.md"), "w", encoding="utf-8") as fh:
+            fh.write("spec\n")
+        context = self._context(tmp, {})
+        self.assertTrue(context["spec"].endswith(f"docs/specs/issue-{NUM}.md"))
+        self.assertIn(f"{REPO}#{NUM}", context["spec_comment"])
+
+    def test_spec_stage_switches_revision_proof_to_comments(self):
+        entry = {}
+        self._context("", entry, stage="spec")
+        self.assertTrue(entry.get("spec_local"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -149,3 +149,10 @@ run_budget_overrides:
 # workers (#36), so the cap plus the verdict contract is the real backstop. max_attempts(cfg)
 # falls back to 5 when this key is absent or non-positive.
 max_stage_attempts: 8
+
+# File hygiene (#45 S3). Only the daily review / orchestrator acts on these; the tick never
+# deletes anything, so the monitor digest stays byte-stable (#23 C6). retention_days purges
+# job-log events the 24h review window no longer reads. cleanup_mode apply removes finished
+# items' scratch, worktrees, clones and merged branches; dry reports counts and writes nothing.
+retention_days: 1
+cleanup_mode: apply

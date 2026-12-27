@@ -28,6 +28,11 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import factory_config                                 # noqa: E402
 
+try:
+    import file_hygiene                              # noqa: E402  (#45 S3)
+except ImportError:                                  # a partial install reports, never crashes
+    file_hygiene = None
+
 STALL_TICKS = 6          # same item+stage seen this many ticks without moving -> chokepoint
 SLOW_SECONDS = 180       # a stage averaging above this is worth a proposal
 DECISION_PREFIXES = ("USER-CONFIG", "ASSERT-DRIFT", "ASSERT-MISSING", "ASSERT-TARGET-MISSING")
@@ -275,6 +280,8 @@ def main():
     _config_path, cfg = factory_config.find_config(__file__)
     p = argparse.ArgumentParser()
     p.add_argument("--hours", type=int, default=24)
+    p.add_argument("--cleanup", choices=("dry", "apply", "off"), default=None,
+                   help="#45 S3: defaults to config cleanup_mode; dry reports counts and writes nothing")
     a = p.parse_args()
     cutoff = datetime.now(timezone.utc) - timedelta(hours=a.hours)
     events = load(progress)
@@ -363,6 +370,32 @@ def main():
               "unknown_errors": {"bootstrap-check": f"{type(e).__name__}: {e}"[:120]}}
     for line in bootstrap_lines(lb):
         print(line)
+
+    # File hygiene (#45 S3): retention purge plus cleanup of finished items. Daily path only,
+    # never the tick, and computed AFTER the report so the output still describes the day it
+    # reviewed. dry reports counts and writes nothing; a failure is reported, never fatal.
+    mode = (a.cleanup or str(cfg.get("cleanup_mode") or "dry")).strip().lower()
+    if mode not in ("dry", "apply", "off"):
+        mode = "dry"
+    if mode == "off":
+        print("cleanup off")
+    elif file_hygiene is None:
+        print("cleanup unavailable: file_hygiene.py not installed beside this script")
+    else:
+        try:
+            loc = file_hygiene.resolve(cfg)
+            result = file_hygiene.plan(loc, cfg, apply=(mode == "apply"))
+            for line in sorted(result["lines"]):
+                print(line)
+            print("cleanup mode=" + mode + " "
+                  + " ".join(f"{k}={v}" for k, v in sorted(result["counts"].items())))
+            event = dict(file_hygiene.cleanup_event(result["counts"], mode),
+                         ts=datetime.now(timezone.utc).isoformat())
+            os.makedirs(os.path.dirname(progress), exist_ok=True)
+            with open(progress, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(event, sort_keys=True) + "\n")
+        except Exception as e:                            # noqa: BLE001
+            print(f"cleanup failed {type(e).__name__}: {str(e)[:160]}")
 
     # machine-readable tail for the agent
     os.makedirs(os.path.dirname(progress), exist_ok=True)

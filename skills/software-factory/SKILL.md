@@ -62,6 +62,25 @@ python scripts/factory-log.py --item <repo#issue|project:org/n/card/id> --stage 
 
 A stage that runs without logging is invisible to the daily review and counts as a defect. The scan logs its own `tick` line; proposals log `kind=proposal`; merges log `kind=merge`.
 
+## File hygiene (#45)
+
+`logs/`, `docs/specs/`, `state/` and `runs/` are local working data: gitignored, never
+committed, never installed. The job log stays readable locally; the spec is the bot-marked
+issue/card comment carrying its whole text, so a spec stage commits and pushes nothing and
+coding/adversary read the spec from that comment (`spec_comment` in the ledger and prompt
+run data).
+
+Cleanup lives in `scripts/file_hygiene.py` and runs only from the daily review / orchestrator,
+never from the tick, so the monitor digest stays byte-stable (#23 C6). It purges job-log events
+older than `retention_days`, drops ledger and pending records for terminal items, deletes
+reviewed scratch under `runs/` and `state/`, removes finished items' worktrees, local clones and
+already-merged branches, and deletes untracked local spec files. `cleanup_mode` (`dry` |
+`apply`) decides whether counts are reported or applied. Every gate fails safe: an `unknown`
+pid probe counts as alive, an unreadable label or PR read keeps the item, a dirty clone or an
+open factory item keeps its repo, `repo_root` is never deleted, and a tracked file is never
+removed. Remote-branch deletion is orchestrator work - never a stage worker's; a refused write
+logs `blocked` and leaves both refs standing.
+
 ## Self-upgrade loop
 
 The 9am daily job, when enabled, runs `scripts/daily-review.py` on `logs/progress.jsonl` and files at most three non-duplicate improvement issues in **software-factory**. Cite the stage, exact tracked skill path, observed counts, durations or sanitized errors, proposed edit and test. Config-only attribution is a candidate, not evidence that a skill ran. Never auto-approve, install, change jobs, push logs to default or loosen a gate.

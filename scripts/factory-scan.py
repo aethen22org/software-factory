@@ -35,6 +35,7 @@ from urllib.parse import urlencode
 # hyphenated names are not importable, so the scripts dir goes on sys.path first.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import factory_config                                 # noqa: E402
+import log_enrich                                     # noqa: E402  (#45 S2)
 
 # Set by main() from resolve_locations(); module-level so helpers keep their signatures.
 REPO_ROOT = None
@@ -1169,9 +1170,20 @@ def scan_projects(cfg, led):
     return lines, work
 
 
-def log_progress(event):
-    """Append-only job log, one JSON line per event. Read by scripts/daily-review.py."""
+def log_progress(event, transcript=None):
+    """Append-only job log, one JSON line per event. Read by scripts/daily-review.py.
+
+    #45 S2: `transcript` is the worker's run output. When given, the agent detail (thought,
+    commands, tools, answers, actions, tool_calls) is extracted there and merged, so a
+    collection step records what the worker actually did even when the worker died before
+    logging itself. Extraction never raises and never overwrites a field the caller set.
+    """
     event.setdefault("ts", utc_now())
+    if transcript:
+        detail = log_enrich.extract_transcript(transcript)
+        for key in log_enrich.FIELD_KEYS:
+            if key not in event and detail.get(key):
+                event[key] = detail[key]
     try:
         os.makedirs(os.path.dirname(PROGRESS), exist_ok=True)
         with open(PROGRESS, "a", encoding="utf-8") as fh:
@@ -1597,6 +1609,10 @@ def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=Non
         for c in comments:
             created = _utc(c.get("created_at"))
             if created is not None and created >= started:
+                # #45 S4: remember the artifact, so a later stage reads the spec from the
+                # comment instead of a repo path that is no longer tracked.
+                if c.get("id"):
+                    entry["spec_comment"] = f"{repo}#{num}#issuecomment-{c['id']}"
                 return True
         return False
     if stage == "coding":
@@ -1629,6 +1645,12 @@ def _revision_report(body, stage, num):
     if stage == "spec":
         paths = re.findall(r"docs/specs/issue-(\d+)\.md\b", text)
         if paths and str(num) not in paths:
+            return False
+        # #45 S4: the spec comment is the artifact, so a heading naming THIS item counts
+        # ("Spec #45 delivered"). A heading naming a different issue must not spend this
+        # item's signal. A legacy path mention stays accepted.
+        named = re.findall(r"#(\d+)", title)
+        if named and str(num) not in named:
             return False
         if (title.startswith(("[", "http", "docs/", "`docs/"))
                 and f"docs/specs/issue-{num}.md" in title):
@@ -1897,6 +1919,11 @@ def _revision_dates(repo, num, stage, labels, entry, comments):
                     yield event.get("created_at")
     else:
         branch = entry.get("branch") or f"factory-{repo.rsplit('/', 1)[-1]}-{num}"
+        # #45 S4: specs are no longer tracked, so commits touching docs/specs/ stop being a
+        # revision source for new items - the comment loop above is the proof. Legacy entries
+        # keep the commit source, so nothing already landed goes retroactively unverifiable.
+        if entry.get("spec_local"):
+            return
         query = urlencode({"sha": branch, "path": f"docs/specs/issue-{num}.md"}, safe="/")
         rows = _api_rows(f"repos/{repo}/commits?{query}")
         if rows is None:
@@ -2136,7 +2163,14 @@ def worker_prompt(template, cfg, item, entry, stage, attempt, worktree):
                ("project", "card", "branch", "pr", "head", "approved_scope", "artifacts", "repair")}
     if repo:
         context["branch"] = context["branch"] or f"factory-{repo.split('/')[-1]}-{num}"
-        context["spec"] = f"docs/specs/issue-{num}.md"
+        # #45 S4: specs never live in the remote repo. Point at the local file only when it is
+        # actually there, and always name the comment that carries the whole spec text.
+        local_spec = posix_path(os.path.join(worktree or "", "docs", "specs", f"issue-{num}.md"))
+        context["spec"] = local_spec if worktree and os.path.isfile(local_spec) else ""
+        context["spec_comment"] = (entry.get("spec_comment")
+                                   or f"{repo}#{num} spec comment (issue comments, bot-marked)")
+        if stage == "spec":
+            entry["spec_local"] = True      # revision proof comes from the comment, not commits
     context["thread_ids"] = item.get("thread_ids") or (entry.get("thread_ids") if retry else None)
     values = dict(key=item["key"], stage=stage, attempt=attempt, worktree=worktree,
                   context=json.dumps({k: v for k, v in context.items() if v}, sort_keys=True),
@@ -3210,7 +3244,8 @@ def main():
                 log_progress({"kind": "worktree", "item": item["key"], "stage": stage,
                               "status": "ok", "worker": "none",
                               "note": (f"removed {ent['worktree']}" if gone
-                                       else f"kept in flight {ent['worktree']}")})
+                                       else f"kept in flight {ent['worktree']}")},
+                             transcript=ent.get("run_out"))   # #45 S2: the collect step keeps detail
                 if gone:
                     led[item["key"]] = {**ent, "worktree": None}
                     cleaned.append(item["key"])
