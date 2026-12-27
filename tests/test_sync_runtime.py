@@ -1342,8 +1342,10 @@ class RuntimeContentIsRepoContentTest(unittest.TestCase):
         self.assertIn("a stage worker never runs it, not even with `--dry-run`", blob)
         ref = git(ROOT, "show", "HEAD:skills/software-factory/references/control-plane.md")
         self.assertIn("Workers never run `--ping`", ref)
-        spec = git(ROOT, "show", "HEAD:docs/specs/issue-27.md")
-        self.assertIn("orchestrator-invoked", spec)
+        # #45 S4: specs no longer live in the remote repo, so the rule is checked in the
+        # loaded skill/reference blobs only - docs/specs/ must be untracked.
+        self.assertEqual(git(ROOT, "ls-files", "--", "docs/specs"), "")
+        self.assertIn("docs/specs/", git(ROOT, "show", "HEAD:.gitignore"))
 
     def test_repo_skill_md_documents_generated_marker_and_tracked_guidance(self):
         blob = git(ROOT, "show", "HEAD:skills/software-factory/SKILL.md")

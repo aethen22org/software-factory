@@ -3241,11 +3241,15 @@ def main():
             elif ent.get("worktree"):
                 gone = not os.path.exists(ent["worktree"])
                 # Every cleanup decision is auditable, not just the failures (review F5).
-                log_progress({"kind": "worktree", "item": item["key"], "stage": stage,
-                              "status": "ok", "worker": "none",
-                              "note": (f"removed {ent['worktree']}" if gone
-                                       else f"kept in flight {ent['worktree']}")},
-                             transcript=ent.get("run_out"))   # #45 S2: the collect step keeps detail
+                event = {"kind": "worktree", "item": item["key"], "stage": stage,
+                         "status": "ok", "worker": "none",
+                         "note": (f"removed {ent['worktree']}" if gone
+                                  else f"kept in flight {ent['worktree']}")}
+                detail = log_enrich.extract_transcript(ent.get("run_out") or "")
+                for key in log_enrich.FIELD_KEYS:               # #45 S2: the collect step keeps detail
+                    if key not in event and detail.get(key):
+                        event[key] = detail[key]
+                log_progress(event)
                 if gone:
                     led[item["key"]] = {**ent, "worktree": None}
                     cleaned.append(item["key"])

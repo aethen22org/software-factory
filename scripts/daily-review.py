@@ -374,9 +374,9 @@ def main():
     # File hygiene (#45 S3): retention purge plus cleanup of finished items. Daily path only,
     # never the tick, and computed AFTER the report so the output still describes the day it
     # reviewed. dry reports counts and writes nothing; a failure is reported, never fatal.
-    mode = (a.cleanup or str(cfg.get("cleanup_mode") or "dry")).strip().lower()
+    mode = (a.cleanup or str(cfg.get("cleanup_mode") or "off")).strip().lower()
     if mode not in ("dry", "apply", "off"):
-        mode = "dry"
+        mode = "off"
     if mode == "off":
         print("cleanup off")
     elif file_hygiene is None:
@@ -389,11 +389,12 @@ def main():
                 print(line)
             print("cleanup mode=" + mode + " "
                   + " ".join(f"{k}={v}" for k, v in sorted(result["counts"].items())))
-            event = dict(file_hygiene.cleanup_event(result["counts"], mode),
-                         ts=datetime.now(timezone.utc).isoformat())
-            os.makedirs(os.path.dirname(progress), exist_ok=True)
-            with open(progress, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(event, sort_keys=True) + "\n")
+            if mode == "apply":
+                event = dict(file_hygiene.cleanup_event(result["counts"], mode),
+                             ts=datetime.now(timezone.utc).isoformat())
+                os.makedirs(os.path.dirname(progress), exist_ok=True)
+                with open(progress, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(event, sort_keys=True) + "\n")
         except Exception as e:                            # noqa: BLE001
             print(f"cleanup failed {type(e).__name__}: {str(e)[:160]}")
 

@@ -286,7 +286,8 @@ the same fields from `runs/<key>-<stage>-<n>.out` via `--transcript` or
 `factory-scan.log_progress(event, transcript=...)`.
 
 Config keys: `retention_days` (default 1 — job-log events past the daily review window are
-purged) and `cleanup_mode` (`dry` reports counts and writes nothing, `apply` deletes).
+purged) and `cleanup_mode` (`dry` reports counts and writes nothing, `apply` deletes; unset or
+invalid means `off`, so a fixture config never deletes).
 `daily-review.py --cleanup dry|apply|off` overrides the config value for that run.
 
 Cleanup gates (`scripts/file_hygiene.py`, daily/orchestrator path only):

@@ -153,6 +153,8 @@ max_stage_attempts: 8
 # File hygiene (#45 S3). Only the daily review / orchestrator acts on these; the tick never
 # deletes anything, so the monitor digest stays byte-stable (#23 C6). retention_days purges
 # job-log events the 24h review window no longer reads. cleanup_mode apply removes finished
-# items' scratch, worktrees, clones and merged branches; dry reports counts and writes nothing.
+# items' scratch, worktrees, clones and merged branches; dry reports counts and writes nothing;
+# unset/invalid means off. dry is the shipped default so the first runs are observed before any
+# deletion happens - flip it to apply (or pass --cleanup apply) once the counts look right.
 retention_days: 1
-cleanup_mode: apply
+cleanup_mode: dry
