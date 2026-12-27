@@ -137,18 +137,18 @@ worker:
 # Wall-clock seconds per worker run (--run-budget). Top level on purpose: the stdlib config
 # parser flattens nested maps, so `worker.run_budget_overrides.coding` would hoist `coding`
 # into `worker` and clobber `coding: codex`.
-run_budget: 420
+run_budget: 42000
 run_budget_overrides:
-  spec: 900
-  coding: 1800
-  review: 900
-  adversary: 2400
+  spec: 9000
+  coding: 18000
+  review: 9000
+  adversary: 12400
 
 # Attempt cap per stage (#43 C5). Was the hardcoded MAX_STAGE_ATTEMPTS = 5, which the adversary
 # burned on three attempts of the SAME deferred finding set. Budgets are advisory for detached
 # workers (#36), so the cap plus the verdict contract is the real backstop. max_attempts(cfg)
 # falls back to 5 when this key is absent or non-positive.
-max_stage_attempts: 8
+max_stage_attempts: 40
 
 # File hygiene (#45 S3). Only the daily review / orchestrator acts on these; the tick never
 # deletes anything, so the monitor digest stays byte-stable (#23 C6). retention_days purges
