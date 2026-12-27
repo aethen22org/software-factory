@@ -374,7 +374,7 @@ class VerdictTest(unittest.TestCase):
             self.assertTrue(ok, msg)
             launch.call_args.kwargs["stdout"].close()
             argv = launch.call_args.args[0]
-            self.assertEqual(argv[argv.index("--run-budget") + 1], "2400")
+            self.assertEqual(argv[argv.index("--run-budget") + 1], "12400")
             body = Path(argv[argv.index("--query-file") + 1]).read_text(encoding="utf-8")
         self.remote.assert_called_once_with(REPO, BRANCH)
         self.assertEqual(led[key]["spawn_head"], HEAD_NEW)
@@ -386,9 +386,9 @@ class VerdictTest(unittest.TestCase):
 
     def test_budget_overrides_resolve(self):
         cfg = scan.parse_config(os.path.join(ROOT, "config.yaml"))
-        self.assertEqual(scan.max_attempts(cfg), 8)
-        for stage, want in (("adversary", 2400), ("review", 900), ("coding", 1800),
-                            ("spec", 900), ("triage", 420)):
+        self.assertEqual(scan.max_attempts(cfg), 40)
+        for stage, want in (("adversary", 12400), ("review", 9000), ("coding", 18000),
+                            ("spec", 9000), ("triage", 42000)):
             self.assertEqual(scan.run_budget(cfg, stage), want)
 
 
