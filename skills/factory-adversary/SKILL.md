@@ -5,6 +5,10 @@ description: Use when testing and addressing factory PR findings.
 
 # Adversary
 
+For GitHub reads, use gh --jq or --template, or read a saved file with file tools.
+Unattended runs block inline Python flags, pipes to Python and temporary parsing
+scripts. Keep redirected output in a worktree-relative path.
+
 Inputs: approved scope, PR head, reviewer report and all current inline threads.
 Check the issue branch and read the complete paginated discussion. An unreadable
 review is not an empty review: stop, report the missing input and log blocked.
@@ -12,7 +16,7 @@ review is not an empty review: stop, report the missing input and log blocked.
 1. Test each claim against the spec and code. Cover all IDs, including inline IDs,
    in one verdict report. Give evidence for withdrawals. Fix defended findings on the PR branch
    and add a regression test. Do not silently drop threads or mark your own fixes
-   reviewed. Leave per-thread turn counting and escalation to the tick.
+   reviewed. Leave per-thread tracking to the tick.
 2. Run the required tests and inspect the diff. Commit scoped fixes only, push
    normally and verify the resulting head. For a clean review still check the
    acceptance criteria independently and give evidence.

@@ -71,12 +71,14 @@ projects:
     complexity: Complexity    # low / medium / high   (PVTSSF_lADOCtu-p84Bw3DLzhuxwzQ)
     type: Work type           # enhancement / bugfix  (PVTSSF_lADOCtu-p84Bw3DLzhuxwzU)
     target_repo: Target repo  # text: repo the card points at
-  card_rule: draft cards opened by the gate owner in Backlog mean create-a-new-repository
+  card_rule: draft cards opened by a factory operator in Backlog mean create-a-new-repository
 
 accept_phrase: "I accept this, software factory start working"
 
-# Approval tags: a label counts ONLY when the labeling actor is the owner below.
-gate_owner: aethen22
+# Human operators across both watched owners must be active members of this GitHub team.
+# The account that writes factory artifacts has no special operator privileges.
+operator_team: aethen22org/collaborators
+worker_login: aethen22              # pipeline author for spec, review and delivery evidence
 approve_labels:
   triage: factory:approve-triage
   spec: factory:approve-spec
@@ -121,31 +123,18 @@ working_labels:
   adversary: factory:working-adversary
   review-recheck: factory:working-review-recheck   # reviewer recheck after the adversary (#23 C5). Lock only: there is no factory:review-recheck phase label (#23 F3)
 
-max_review_turns: 3            # per-thread rebuttal rounds; now actually read (#23 C5)
-
 # Labels a transition never prunes (#23 C3): typology and the terminal/escalated markers.
 # complexity-* is kept by prefix in prune_consumed(), and a live factory:working-* lock is
-# kept until the stale/cap path releases it. This is data, not a hardcoded list a worker
+# kept until the worker releases it. This is data, not a hardcoded list a worker
 # can widen. parse_config keeps a flow list as one string; _keep_labels() splits it.
 keep_labels: ["enhancement", "bugfix", "factory:done", "factory:blocked", "factory:escalated"]
-stale_working_minutes: 40            # a working label with no run output -> blocked + ping
+# The launcher pins triage and spec to the local Strata route. Only coding,
+# review (including rechecks) and adversary request this Codex model.
 worker:
-  coding: codex                      # Codex CLI inside Hermes
-  routing: gpt-when-tokens-else-strata   # GPT when quota available, Strata local otherwise
-  small_task: strata-subagent
+  astra_model: gpt-6.3-astra
 
-# Wall-clock seconds per worker run (--run-budget). Top level on purpose: the stdlib config
-# parser flattens nested maps, so `worker.run_budget_overrides.coding` would hoist `coding`
-# into `worker` and clobber `coding: codex`.
-run_budget: 42000
-run_budget_overrides:
-  spec: 9000
-  coding: 18000
-  review: 9000
-  adversary: 12400
-
-# Attempt cap per stage (#43 C5). Was the hardcoded MAX_STAGE_ATTEMPTS = 5, which the adversary
-# burned on three attempts of the SAME deferred finding set. Budgets are advisory for detached
-# workers (#36), so the cap plus the verdict contract is the real backstop. max_attempts(cfg)
-# falls back to 5 when this key is absent or non-positive.
-max_stage_attempts: 40
+# Workers have no deadline or attempt limit. Counters identify runs and receipts.
+# Only the authorized daily review applies cleanup after publishing its report.
+# Use --cleanup dry for a read-only preview. The tick never deletes resources.
+retention_days: 1
+cleanup_mode: apply

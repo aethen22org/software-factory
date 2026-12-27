@@ -5,7 +5,13 @@ description: Use when implementing an approved factory specification.
 
 # Coding
 
-Inputs: issue, approved triage and `docs/specs/issue-<n>.md` on the issue branch,
+For GitHub reads, use gh --jq or --template, or read a saved file with file tools.
+Unattended runs block inline Python flags, pipes to Python and temporary parsing
+scripts. Keep redirected output in a worktree-relative path.
+
+Inputs: issue, approved triage and the spec comment on the issue/card (#45 S4: specs are
+local-only and never pushed, so read the whole spec from that comment;
+`docs/specs/issue-<n>.md` exists only while the local file is still in your worktree),
 existing PR if any, scoped rerun and any configured specialties. Verify the repo,
 branch and approved artifact against GitHub. Missing or contradictory approval,
 wrong checkout or unexpected local changes: preserve work and report blocked.

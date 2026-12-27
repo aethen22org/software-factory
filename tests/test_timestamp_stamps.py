@@ -5,7 +5,7 @@ stage_delivered("spec"), C4 the in-flight age path never raises, and a regressio
 PR #18's empty-live-attempt guard (asserted, not implemented here).
 """
 import importlib.util
-import inspect
+from unittest.mock import patch
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -18,7 +18,12 @@ _spec.loader.exec_module(scan)
 
 REPO = "aethen22org/software-factory"
 KEY = f"{REPO}#16"
-BOT = "Spec written. <!-- factory-bot -->"
+OWNER = {"login": "Aethen22"}          # #45 F20: comment proof needs the pipeline author
+# #45 F16: for a spec stage the comment IS the artifact, so it pastes the spec text.
+BOT = ("Spec written.\nScope: the pipeline stamps every run start in UTC, treats a naive stamp\n"
+       "as UTC, and never respawns a stage whose deliverable is already on GitHub. Retries are\n"
+       "counted per stage, and an unusable stamp never forces a respawn.\n"
+       "<!-- factory-bot -->")
 
 
 def _pages(comments):
@@ -57,7 +62,8 @@ class StampTests(unittest.TestCase):
         orig_pages, orig_log = scan.gh_json_pages, scan.log_progress
         logged = []
         try:
-            scan.gh_json_pages = _pages([{"body": BOT, "created_at": "2026-12-24T00:00:00Z"}])
+            scan.gh_json_pages = _pages([{"body": BOT, "created_at": "2026-12-24T00:00:00Z",
+                                          "user": OWNER}])
             scan.log_progress = lambda ev: logged.append(ev)
             future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
             entry = {"run_started_at": future}
@@ -96,8 +102,13 @@ class StampTests(unittest.TestCase):
             scan.gh_json_pages = _pages([{"body": BOT, "created_at": "2020-01-01T00:00:00Z"}])
             entry = {"run_started_at": datetime.now(timezone.utc).isoformat()}
             self.assertFalse(scan.stage_delivered({}, REPO, 16, "spec", [], entry))
-            scan.gh_json_pages = _pages([{"body": BOT, "created_at": datetime.now(timezone.utc).isoformat()}])
+            scan.gh_json_pages = _pages([{"body": BOT, "created_at": datetime.now(timezone.utc).isoformat(),
+                                          "user": OWNER}])
             self.assertTrue(scan.stage_delivered({}, REPO, 16, "spec", [], entry))
+            # #45 F20: the same report from another account is not proof of delivery.
+            scan.gh_json_pages = _pages([{"body": BOT, "created_at": datetime.now(timezone.utc).isoformat(),
+                                          "user": {"login": "Someoneelse"}}])
+            self.assertFalse(scan.stage_delivered({}, REPO, 16, "spec", [], entry))
         finally:
             scan.gh_json_pages = orig_pages
 
@@ -110,23 +121,11 @@ class StampTests(unittest.TestCase):
         self.assertIsNone(scan._utc("garbage"))    # unknown age -> in-flight, never stale->blocked
 
     def test_empty_live_attempts_spawn_allowed(self):
-        """PR #18's dead-pid guard: asserted here, not re-implemented."""
-        fn = getattr(scan, "reverify_before_spawn", None)
-        if fn is None:
-            self.skipTest("reverify_before_spawn not present (PR #18 not merged)")
-        src = inspect.getsource(fn)
-        guarded = ("if not live_att" in src or "not live_att" in src or "default=" in src
-                   or "live_att and" in src)
-        self.assertTrue(guarded, "PR #18 empty live-attempt guard missing")
-        sig = inspect.signature(fn)
-        positional = [p for p in sig.parameters.values() if p.default is inspect.Parameter.empty]
-        if len(positional) > 2:
-            self.skipTest("reverify_before_spawn signature differs from #18 form")
-        args = [{} if p.name in ("cfg", "live_att", "attempt_pids", "live") else
-                (KEY if p.name == "key" else "spec") for p in positional]
-        result = fn(*args)
-        self.assertIsInstance(result, tuple)
-        self.assertTrue(result[0])
+        """A finished attempt with no survivors must permit the next launch."""
+        ledger = {KEY: {"stage": "spec", "pid": 42, "spec_attempt": 17}}
+        with patch.object(scan, "probe_pid", return_value=(scan.PROBE_DEAD, "exited")):
+            ok, reason = scan.reverify_before_spawn({}, KEY, ledger, "spec")
+        self.assertTrue(ok, reason)
 
 
 if __name__ == "__main__":

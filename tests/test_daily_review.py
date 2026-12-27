@@ -149,8 +149,7 @@ class DriftAuditFailureTest(unittest.TestCase):
         d = os.path.join(self.tmp, "runtime")
         os.makedirs(d, exist_ok=True)
         for n in ("daily-review.py", "factory_config.py"):
-            subprocess.run(["cp", os.path.join(ROOT, "scripts", n), os.path.join(d, n)],
-                           capture_output=True)
+            Path(d, n).write_bytes(Path(ROOT, "scripts", n).read_bytes())
         with open(os.path.join(d, "config.yaml"), "w", encoding="utf-8") as fh:
             fh.write("gate_owner: aethen22\ndefault_branch: main\n")
         env = dict(os.environ, FACTORY_REPO=d, FACTORY_CONFIG=os.path.join(d, "config.yaml"),
@@ -260,6 +259,42 @@ class LiveDecisionTest(unittest.TestCase):
             row = next(line for line in out.splitlines() if line.startswith(prefix))
             self.assertIn("observed x1 skills/factory-coding/SKILL.md,skills/sql/SKILL.md", row)
         self.assertEqual(out, self.run_report()[0])
+
+    def test_bad_elapsed_times_do_not_distort_daily_health(self):
+        samples = (12, "18", 1798343913, "NaN", "inf", "unknown", -1, True, None)
+        for value in samples:
+            append(self.progress, {"kind": "stage", "stage": "coding", "ts": _utc(),
+                                   "status": "ok", "duration_s": value})
+        out, _ = self.run_report()
+        health = report(None, self.env)["health"]["coding"]
+        self.assertEqual(health["n"], len(samples))
+        self.assertEqual(health["avg_s"], 15)
+        self.assertNotIn("CHOKEPOINT:slow", out)
+
+    def test_only_the_scheduled_job_applies_retention_automatically(self):
+        append(self.progress, {"kind": "tick", "ts": "2020-01-01T00:00:00+00:00"})
+        self.run_report()
+        progress = Path(self.progress)
+        self.assertIn("2020-", progress.read_text())
+        job = self.review.parse_config(Path(ROOT, "runtime/cron-daily-review.yaml"))["job"]
+        script = Path(ROOT, "scripts", job["script"])
+        env = dict(self.env, PATH=str(self.home))
+        for key in ("FACTORY_DAILY", "FACTORY_ORCHESTRATOR", "FACTORY_STAGE_WORKER"):
+            env.pop(key, None)
+        result = subprocess.run([sys.executable, script], cwd=self.repo, env=env, capture_output=True)
+        self.assertEqual(result.returncode, 0, dec(result.stderr))
+        self.assertIn("cleanup mode=apply", dec(result.stdout))
+        self.assertEqual(json.loads(progress.read_text())["kind"], "cleanup")
+        self.assertTrue(progress.with_name("daily-report.json").is_file())
+
+    def test_failed_report_publish_preserves_cleanup_inputs(self):
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(sys, "argv", [REVIEW_SCRIPT, "--cleanup", "apply"]), \
+                mock.patch.object(self.review.factory_config, "save_json", side_effect=PermissionError), \
+                mock.patch.object(self.review.file_hygiene, "plan") as cleanup, \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(PermissionError):
+            self.review.main()
+        cleanup.assert_not_called()
 
     def test_daily_job_only_proposes_reviewed_edits(self):
         prompt = self.review.parse_config(Path(ROOT, "runtime/cron-daily-review.yaml"))["job"]["prompt"]

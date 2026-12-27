@@ -49,7 +49,8 @@ def report(findings=None, verdicts=None, head=None, created=STARTED, marker=scan
     if head:
         lines.append(f"Factory head: {head}")
     lines.append(marker)
-    return {"id": 900, "state": "COMMENTED", "submitted_at": created, "body": "\n".join(lines)}
+    return {"id": 900, "state": "COMMENTED", "user": {"login": "Aethen22"},
+            "submitted_at": created, "body": "\n".join(lines)}
 
 
 class ItemRepositoryTest(unittest.TestCase):
@@ -256,6 +257,7 @@ class VerdictTest(unittest.TestCase):
     def test_mixed_sources_union_and_retire_by_id(self):
         self.comments = True, [{"id": 12345, "created_at": BEFORE},
                                {"id": 12346, "in_reply_to_id": 12345, "created_at": STARTED,
+                                "user": {"login": "Aethen22"},
                                 "body": report(verdicts=[("12345", "withdrawn"), ("F10", "fixed"),
                                                         ("long-name_2", "deferred")],
                                                head=HEAD_NEW)["body"]}]
@@ -338,11 +340,9 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(self.gate(finding_rounds={"12345": 3}),
                          ("adversary-delivered->recheck-review", "review-recheck", ["F2"]))
         self.assert_reads()
-        with patch.object(scan, "_post_comment") as ping:
-            self.assertEqual(self.gate(finding_rounds={"F2": 3}),
-                             ("review-turns->escalated", None, ["F2"]))
-            ping.assert_called_once()
-        self.assertEqual(self.adds, [scan.ESCALATED])
+        self.assertEqual(self.gate(finding_rounds={"F2": 999}),
+                         ("adversary-delivered->recheck-review", "review-recheck", ["F2"]))
+        self.assertEqual(self.adds, [])
 
     def test_deferred_verdict_never_adds_ready(self):
         self.reviews = True, [report(["F2"], [("F2", "deferred")])]
@@ -351,12 +351,6 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(self.adds, [])
 
     # --- C5 / C4 ---------------------------------------------------------------------
-    def test_configurable_max_stage_attempts(self):
-        self.assertEqual(scan.max_attempts(CFG), 5)
-        self.assertEqual(scan.max_attempts({**CFG, "max_stage_attempts": 8}), 8)
-        self.assertEqual(scan.max_attempts({**CFG, "max_stage_attempts": 0}), 5)
-        self.assertEqual(scan.max_attempts({**CFG, "max_stage_attempts": "abc"}), 5)
-
     def test_scope_prompt_has_no_deferral_clause(self):
         offline_skills(self, scan, self.tmp)
         key = f"{REPO}#1"
@@ -364,8 +358,6 @@ class VerdictTest(unittest.TestCase):
                 "action": "rerun-adversary"}
         led = {key: {"scope": "F2+F10", "adversary_attempt": 5}}
         cfg = scan.parse_config(os.path.join(ROOT, "config.yaml"))
-        self.assertEqual(scan.spawn_stage_worker(CFG, item, led),
-                         (False, "attempt cap reached (6)"))
         with patch.object(scan, "latest_owner_comment", return_value=None), \
                 patch.object(scan, "ensure_worker_worktree", return_value=(True, "")), \
                 patch.object(scan.subprocess, "Popen") as launch:
@@ -374,7 +366,7 @@ class VerdictTest(unittest.TestCase):
             self.assertTrue(ok, msg)
             launch.call_args.kwargs["stdout"].close()
             argv = launch.call_args.args[0]
-            self.assertEqual(argv[argv.index("--run-budget") + 1], "2400")
+            self.assertNotIn("--run-budget", argv)
             body = Path(argv[argv.index("--query-file") + 1]).read_text(encoding="utf-8")
         self.remote.assert_called_once_with(REPO, BRANCH)
         self.assertEqual(led[key]["spawn_head"], HEAD_NEW)
@@ -384,12 +376,11 @@ class VerdictTest(unittest.TestCase):
         self.assertNotIn("--status ok", body)
         self.assertIn("Set <status> to fail", body)
 
-    def test_budget_overrides_resolve(self):
+    def test_no_configured_deadlines_or_retry_limits(self):
         cfg = scan.parse_config(os.path.join(ROOT, "config.yaml"))
-        self.assertEqual(scan.max_attempts(cfg), 8)
-        for stage, want in (("adversary", 2400), ("review", 900), ("coding", 1800),
-                            ("spec", 900), ("triage", 420)):
-            self.assertEqual(scan.run_budget(cfg, stage), want)
+        for key in ("run_budget", "run_budget_overrides", "max_stage_attempts",
+                    "stale_working_minutes", "max_review_turns"):
+            self.assertNotIn(key, cfg)
 
 
 if __name__ == "__main__":

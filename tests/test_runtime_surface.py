@@ -3,6 +3,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +37,8 @@ class RuntimeSurfaceTest(unittest.TestCase):
         live["fallback_providers"].insert(0, {"provider": "another"})
         live["fallback_providers"][1]["extra"] = "private"
         compare = lambda: surface.assert_config_fragment(declared, live)
+        self.assertEqual(compare(), [f"ASSERT-DRIFT {surface.CONFIG} unsafe fallback for local stages"])
+        live["fallback_providers"].pop(0)
         self.assertEqual(compare(), [])
         live["agent"]["reasoning_effort"] = "low"
         line = f"ASSERT-DRIFT {surface.CONFIG} agent.reasoning_effort expected=max live="
@@ -47,6 +50,27 @@ class RuntimeSurfaceTest(unittest.TestCase):
         live["providers"]["strata-local"]["base_url"] = "https://example:private@localhost/v1"
         self.assertEqual(len(compare()), 4)
         self.assertNotIn("private", str(compare()))
+
+    def test_local_route_rejects_missing_model_remote_endpoint_and_unsafe_fallback(self):
+        profile = config.parse_config(ROOT / surface.CONFIG)
+        profile["model"] = {"provider": "openai-codex", "default": "gpt-6.3-astra"}
+        with patch.object(surface, "_load_store", return_value=profile), \
+                patch.object(surface.http.client, "HTTPConnection") as http:
+            response = http.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"data":[{"id":"gyro-gyro-s"}]}'
+            surface.check_strata("home")
+            http.return_value.request.assert_called_once_with("GET", "/v1/models")
+            response.read.return_value = b'{"data":[]}'
+            with self.assertRaises(ValueError):
+                surface.check_strata("home")
+            http.reset_mock()
+            for key, value in [("fallback_model", profile["model"]), ("fallback_providers", [profile["model"]]),
+                               ("providers", {}), ("providers", {"strata-local": {"model": "gyro-gyro-s",
+                                                                            "base_url": "https://example.org"}})]:
+                with patch.dict(profile, {key: value}), self.assertRaises(ValueError):
+                    surface.check_strata("home")
+            http.assert_not_called()
 
     def test_cron_by_name_normalizes_paths_not_prompt_changes(self):
         job = config.parse_config(ROOT / surface.TICK)["job"]

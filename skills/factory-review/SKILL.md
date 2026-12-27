@@ -5,6 +5,10 @@ description: Use when reviewing a factory PR or rechecking threads.
 
 # Review and review-recheck
 
+For GitHub reads, use gh --jq or --template, or read a saved file with file tools.
+Unattended runs block inline Python flags, pipes to Python and temporary parsing
+scripts. Keep redirected output in a worktree-relative path.
+
 Inputs: approved spec, PR, current head and existing inline threads. A recheck also
 requires the assigned thread IDs. Verify the same-repo PR branch and review the
 actual head. If the head moves, an input is missing or a read fails, stop and log
@@ -16,7 +20,7 @@ blocked rather than reporting a clean review.
    in the report, with consequence, evidence and suggested fix. Use `Factory findings:`
    alone if clean. Do not rely on inline writes. For `review-recheck`, re-list the
    assigned IDs, including inline IDs, and give each a verdict per the shared query.
-   Never start duplicate threads, spend extra turns or reset the per-thread budget.
+   Revisit the existing thread until resolved. Never start a duplicate thread.
 3. Use `gh pr review --comment --body-file` for the PR report, giving the reviewed
    head, tests, thread IDs and verdict even if clean. For `review`, start the report
    with `Factory review: N=<full reviewed oid>` and `Attempt <attempt>: PR #<number>`
@@ -24,4 +28,4 @@ blocked rather than reporting a clean review.
    the PR report link and final bot marker. Verify delivery
    before releasing only the assigned working lock. A recheck keeps its own stage
    and attempt, not a new phase. Report failed writes or
-   unresolved owner decisions explicitly; never infer delivery from an empty read.
+   unresolved operator decisions explicitly; never infer delivery from an empty read.

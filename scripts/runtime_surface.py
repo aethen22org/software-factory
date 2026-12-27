@@ -1,5 +1,6 @@
 """Read-only comparisons of merged factory definitions with two Hermes stores (#35)."""
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -70,9 +71,50 @@ def _list(value):
     return []
 
 
+STRATA_PROVIDER = "strata-local"
+STRATA_MODEL = "gyro-gyro-s"
+STRATA_ENDPOINT = "http://127.0.0.1:47831/v1"
+
+
+def safe_fallbacks(profile):
+    """Hermes appends legacy fallback_model entries after fallback_providers."""
+    for key in ("fallback_providers", "fallback_model"):
+        rows = profile.get(key)
+        if not rows or rows in ("[]", "null"):
+            continue
+        if isinstance(rows, dict):
+            rows = [rows]
+        if not isinstance(rows, list) or not all(
+                isinstance(row, dict) and row.get("provider") == STRATA_PROVIDER
+                and row.get("model") == STRATA_MODEL
+                and row.get("base_url", STRATA_ENDPOINT) == STRATA_ENDPOINT for row in rows):
+            return False
+    return True
+
+
+def check_strata(home):
+    """Fail before launch if the local-only route could escape to a profile fallback."""
+    profile = _load_store(home, "live_config")
+    route = _get(profile, "providers.strata-local")
+    if (not isinstance(route, dict) or route.get("model") != STRATA_MODEL
+            or route.get("base_url") != STRATA_ENDPOINT or not safe_fallbacks(profile)):
+        raise ValueError("unverified strata-local route or fallback")
+    connection = http.client.HTTPConnection("127.0.0.1", 47831, timeout=5)
+    try:
+        connection.request("GET", "/v1/models")
+        response = connection.getresponse()
+        data = json.load(response) if response.status == 200 else {}
+        if not any(row.get("id") == STRATA_MODEL for row in data.get("data", [])):
+            raise ValueError("strata-local model unavailable")
+    finally:
+        connection.close()
+
+
 def assert_config_fragment(declared, live_cfg, artifact=CONFIG):
     """Only dependency keys are public. Extra providers, skills and model choices are private."""
     lines = []
+    if "fallback_providers" in declared and not safe_fallbacks(live_cfg):
+        lines.append(f"ASSERT-DRIFT {artifact} unsafe fallback for local stages")
     for key in CONFIG_FIELDS:
         expected, actual = _get(declared, key), _get(live_cfg, key)
         if expected is not None and actual != expected:

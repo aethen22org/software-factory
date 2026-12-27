@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from tests import SESSION_FOOTER
 from unittest.mock import patch
 
 from tests.test_factory_scan_merge import HEAD, OPEN, review_history
@@ -16,6 +17,7 @@ COMMENTS = ["gh", "api", "--paginate", f"repos/{REPO}/pulls/7/comments"]
 REVIEWS = ["gh", "api", "--paginate", f"repos/{REPO}/pulls/7/reviews"]
 OLD = {"id": 11, "created_at": "2020-01-01T11:59:59Z", "updated_at": "2020-01-01T12:01:00Z"}
 REPLY = {"id": 12, "in_reply_to_id": 11, "created_at": "2020-01-01T13:00:01+01:00",
+         "user": {"login": "Aethen22"},
          "body": "Factory verdict: 11 withdrawn\n" + scan.BOT_MARKER}
 
 
@@ -26,13 +28,13 @@ class ReviewDeliveryTest(unittest.TestCase):
         offline_skills(self, scan, tmp.name)
         self.footer = os.path.join(tmp.name, "worker.out")
         with open(self.footer, "w", encoding="utf-8") as fh:
-            fh.write("Resume this session\nSession: proc_test\n")
+            fh.write(SESSION_FOOTER)
         self.calls, self.logs = [], []
         self.prs = True, [{"number": 7, "headRefName": BRANCH, "state": "OPEN"}]
         self.comments = True, []
         self.reviews = True, []
         stubs = patch.multiple(scan, run=self.gh, probe_pid=lambda pid: (scan.PROBE_DEAD, "exited"),
-                               log_progress=self.logs.append, STATE=tmp.name, RUNS=tmp.name,
+                               log_progress=lambda event, **kw: self.logs.append(event), STATE=tmp.name, RUNS=tmp.name,
                                _LIVENESS_CHANGED=[])
         stubs.start()
         self.addCleanup(stubs.stop)
@@ -114,17 +116,18 @@ class ReviewDeliveryTest(unittest.TestCase):
     def test_fresh_comment_or_reply_on_later_page_collects(self):
         for stage in STAGES:
             for payload in ([{"id": 13, "created_at": "2020-01-01T12:00:01Z",
+                              "user": {"login": "Aethen22"},
                               "body": "Factory verdict: 13 withdrawn\n" + scan.BOT_MARKER}],
                             json.dumps([OLD]) + "\n" + json.dumps([REPLY])):
                 self.comments = True, payload
                 self.tick(stage, f"collect-{stage}")
                 self.assertEqual(self.calls.count(COMMENTS), 1)
 
-    def test_only_confirmed_empty_runs_hit_the_attempt_cap(self):
+    def test_empty_runs_still_retry_after_many_attempts(self):
         for stage in STAGES:
-            spent = {f"{stage}_attempt": scan.MAX_STAGE_ATTEMPTS}
+            spent = {f"{stage}_attempt": 1000}
             self.comments = True, [OLD]
-            self.tick(stage, f"cap-{stage}->factory:blocked", **spent)
+            self.tick(stage, f"empty-{stage}->respawn", **spent)
             self.comments = True, [REPLY]
             self.tick(stage, f"collect-{stage}", **spent)
 
@@ -207,6 +210,7 @@ class ReviewDeliveryTest(unittest.TestCase):
 
     def test_deferred_verdict_is_not_delivery(self):
         self.reviews = True, [{"state": "COMMENTED", "submitted_at": START,
+                               "user": {"login": "Aethen22"},
                                "body": "Factory verdict: F2 deferred\n" + scan.BOT_MARKER}]
         for stage in STAGES:
             self.tick(stage, f"empty-{stage}->respawn")
@@ -217,6 +221,7 @@ class ReviewDeliveryTest(unittest.TestCase):
     def test_confirmed_rewrite_escalates_instead_of_collecting_or_respawning(self):
         old, new = "a" * 40, "b" * 40
         self.reviews = True, [{"state": "COMMENTED", "submitted_at": START,
+                               "user": {"login": "Aethen22"},
                                "body": f"Factory verdict: F10 fixed\nFactory head: {new}\n"
                                        + scan.BOT_MARKER}]
         for stage in STAGES:

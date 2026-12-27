@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from tests import SESSION_FOOTER
 from datetime import datetime, timedelta, timezone
 
 _IS_WIN = sys.platform.startswith("win")
@@ -197,7 +198,7 @@ class ProbeTest(unittest.TestCase):
             old = (datetime.now(timezone.utc) - timedelta(minutes=41)).isoformat()
             lines2, _work2 = fs.scan_issues(CFG, ["aethen22org/software-factory"],
                                             {KEY: {"pid": 999999, "run_started_at": old}})
-            self.assertIn(f"stale-spec->{fs.BLOCKED}", lines2[0])    # age backstop only
+            self.assertEqual(lines2, [f"{KEY} spec-in-flight none"])
             self.assertNotIn("respawn", "\n".join(lines + lines2))
             self.assertEqual(spawned, [])                             # never respawns
         finally:
@@ -241,11 +242,11 @@ class ProbeTest(unittest.TestCase):
         self.assertNotEqual(state, fs.PROBE_ALIVE)      # dead or unknown, never alive
         self.assertTrue(reason)
 
-    def test_scan_unknown_with_finished_run_collects(self):
-        """No wait-state verdict (this host): the session footer decides collect."""
+    def test_scan_unknown_with_footer_alone_does_not_collect(self):
+        """No wait-state verdict (this host): a footer alone is insufficient."""
         out = os.path.join(self.tmp, "spec-1.out")
         with open(out, "w", encoding="utf-8") as fh:
-            fh.write("stage done\n\nResume this session\n")
+            fh.write("stage done\n\n" + SESSION_FOOTER)
         old_run, old_probe = fs.run, fs.probe_pid
         fs.run = _fake_working_spec_run
         fs.probe_pid = lambda pid: (fs.PROBE_UNKNOWN, "no synchronizable handle")
@@ -253,8 +254,8 @@ class ProbeTest(unittest.TestCase):
             led = {KEY: {"pid": 999999, "run_started_at": datetime.now(timezone.utc).isoformat(),
                          "run_out": out}}
             lines, work = fs.scan_issues(CFG, ["aethen22org/software-factory"], led)
-            self.assertEqual(lines, [f"{KEY} spec-in-flight collect-spec"])
-            self.assertEqual([w["action"] for w in work], ["collect-spec"])
+            self.assertEqual(lines, [f"{KEY} spec-in-flight none"])
+            self.assertEqual(work, [])
             self.assertNotIn("respawn", lines[0])
         finally:
             fs.run, fs.probe_pid = old_run, old_probe
@@ -286,7 +287,7 @@ class ProbeTest(unittest.TestCase):
     def test_run_finished_still_reads_mixed_separators(self):
         out = os.path.join(self.tmp, "run.out")
         with open(out, "w", encoding="utf-8") as fh:
-            fh.write("work\n\nResume this session\n")
+            fh.write("work\n\n" + SESSION_FOOTER)
         entry = {"run_out": out.replace("/", "\\")}
         self.assertTrue(fs.run_finished(entry))
 
@@ -358,27 +359,24 @@ class ProbeTest(unittest.TestCase):
         with open(out, "w", encoding="utf-8") as fh:
             fh.write("still working, no footer\n")        # no session footer -> not collected
         led = {KEY: {"pid": 999999, "run_started_at": self._old_start(), "run_out": out}}
-        self.assertFalse(fs.run_output_idle(led[KEY], 40))
         lines, work = self._scan_coding(led)
         self.assertEqual(lines, [f"{KEY} coding-in-flight none"])
         self.assertEqual(work, [])
         self.assertNotIn(f"stale-coding->{fs.BLOCKED}", lines[0])
 
-    def test_idle_output_is_stale(self):
+    def test_idle_output_keeps_unknown_lock(self):
         out = os.path.join(self.tmp, "coding-3.out")
         with open(out, "w", encoding="utf-8") as fh:
             fh.write("last write 41 minutes ago\n")
         past = time.time() - 41 * 60
         os.utime(out, (past, past))
         led = {KEY: {"pid": 999999, "run_started_at": self._old_start(), "run_out": out}}
-        self.assertTrue(fs.run_output_idle(led[KEY], 40))
-        lines, _work = self._scan_coding(led)
-        self.assertIn(f"stale-coding->{fs.BLOCKED}", lines[0])
+        self.assertEqual(self._scan_coding(led), ([f"{KEY} coding-in-flight none"], []))
 
-    def test_missing_output_counts_idle(self):
+    def test_missing_output_keeps_unknown_lock(self):
         led = {KEY: {"pid": 999999, "run_started_at": self._old_start(),
                      "run_out": os.path.join(self.tmp, "gone.out")}}
-        self.assertTrue(fs.run_output_idle(led[KEY], 40))
+        self.assertEqual(self._scan_coding(led), ([f"{KEY} coding-in-flight none"], []))
 
     def test_unknown_probe_is_alive_not_duplicate(self):
         """A probe failure is UNKNOWN (treated alive): one attempt, no duplicate, and the

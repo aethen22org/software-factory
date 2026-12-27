@@ -162,20 +162,15 @@ class ThreadFoldTest(unittest.TestCase):
         fails = [l for l in self.logs if l.get("kind") == "ready-check"]
         self.assertEqual([l["status"] for l in fails], ["fail"])
 
-    def test_unattributable_thread_cannot_recheck_forever(self):
-        """The synthetic key keeps finding_rounds advancing, so a payload we cannot attribute
-        escalates at max_review_turns instead of re-spawning with ids=[] (#23 F4)."""
-        self.stub((True, [{}]))               # top-level comment with no id
+    def test_unattributable_thread_remains_open_across_rechecks(self):
+        self.stub((True, [{}]))
         led = review_entry(pr=7, spawn_head=HEAD, finding_rounds={})
-        for _ in range(3):
+        for _ in range(5):
             action, stage, ids = self.gate(led)
             self.assertEqual(action, "adversary-delivered->recheck-review")
+            self.assertEqual(ids, ["unattributed-0"])
             led["finding_rounds"] = scan.bump_finding_rounds(led, ids)
-        action, stage, ids = self.gate(led)
-        self.assertEqual(action, "review-turns->escalated")
-        self.assertIsNone(stage)
-        self.assertEqual(scan.over_budget({"finding_rounds": {"unattributed-0": 3}},
-                                          ["unattributed-0"], 3), ["unattributed-0"])
+        self.assertEqual(led["finding_rounds"], {"unattributed-0": 5})
 
     # --- F3: the recheck stage lives only via its lock ----------------------------
     def test_no_review_recheck_phase_label_in_code(self):

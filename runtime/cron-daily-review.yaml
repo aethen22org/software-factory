@@ -1,4 +1,5 @@
 # Reviewed job definition only. Registration and re-enabling via cronjob_manage are owner decisions.
+# Preview daily-review.py --cleanup dry before enabling the scheduled entry point.
 job:
   name: software-factory-daily-review
   schedule_kind: cron
@@ -9,7 +10,7 @@ job:
   model: gyro-gyro-s
   provider: strata-local
   monitor_script: ""
-  script: daily-review.py
+  script: daily-review-job.py
   workdir: "{repo_root}"
   deliver: inbox
   enabled: false

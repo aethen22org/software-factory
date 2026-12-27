@@ -94,7 +94,7 @@ class env_clean(unittest.TestCase):
     def copy_scripts(self, dst, names=("factory-scan.py", "factory-log.py", "daily-review.py",
                                       "sync-runtime.py", "factory_config.py", "runtime_surface.py")):
         os.makedirs(dst, exist_ok=True)
-        for n in names:
+        for n in set(names) | {"log_enrich.py", "runtime_surface.py"}:
             shutil.copy(os.path.join(SCRIPTS, n), os.path.join(dst, n))
         return dst
 

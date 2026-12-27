@@ -10,18 +10,18 @@
 | `projects.board` | Projects v2 board number (1 = "Software Factory") |
 | `projects.status_field` | built-in Status field, drives card phase |
 | `projects.custom_fields` | `Complexity`, `Work type`, `Target repo` |
-| `projects.card_rule` | draft card opened by gate owner in Backlog = create-a-new-repository |
-| `gate_owner` | the only login whose tags/comments count as commands |
+| `projects.card_rule` | draft card opened by active operator in Backlog = create-a-new-repository |
+| `operator_team` | GitHub organization and team slug. Only active members can issue commands. |
+| `worker_login` | Account required on delivery evidence. Membership is checked separately for human commands. |
 | `approve_labels` / `revise_labels` / `abort_label` | tag gates per stage |
 | `approve_comments` / `revise_prefix` | exact comment gates |
 | `working_labels` | lock label per in-flight stage |
 | `stage_skills` | ordered lists of installed roles; prepend `software-factory` at launch, not in this map |
-| `max_review_turns` | reviewer turns per thread before escalation (3) — read by `factory-scan.py` (#23 C5) |
 | `keep_labels` | labels a transition never prunes (#23 C3); `complexity-*` and a live `factory:working-*` lock label are kept by prefix too |
-| `sync_surface` | repo prefix -> destination key from `paths:`: exactly what `sync-runtime.py` installs (#27 §1). Optional — missing/empty falls back to `factory_config.DEFAULT_SYNC_SURFACE` (`scripts`, `skills/software-factory`). Sorted by prefix, so every report line stays byte-stable across ticks. |
+| `sync_surface` | repo prefix -> destination key from `paths:`: exactly what `sync-runtime.py` installs (#27 `1). Optional — missing/empty falls back to `factory_config.DEFAULT_SYNC_SURFACE` (`scripts`, `skills/software-factory`). Sorted by prefix, so every report line stays byte-stable across ticks. |
 | `assert_surface` | merged definition -> read-only live target key. Optional, no comparisons by default. |
-| `stale_working_minutes` | lock age before an item is marked blocked (40) |
-| `worker.coding` / `worker.routing` / `worker.small_task` | Codex, GPT-when-tokens-else-Strata, Strata subagent |
+| `worker.astra_model` | Model for coding, PR reviews, adversary and optional draft critique. Polling, triage and spec always use Strata. |
+| `retention_days` / `cleanup_mode` | Daily retention window and cleanup policy |
 
 ## Sync surface, runtime ownership and the drift ping (#27, #35)
 
@@ -82,7 +82,7 @@ and the diagnostics above. `daily-report.json` counts `drift.pending_user_decisi
 per path across live findings and in-window drift rows, honoring the latest answer. An
 audit failure is visible, not fatal.
 
-Secret hygiene (#27 §5): `.env` and any `.env.*` are gitignored, `!.env.example` keeps the
+Secret hygiene (#27 `5): `.env` and any `.env.*` are gitignored, `!.env.example` keeps the
 committed template tracked, and the template carries variable names plus placeholder values only
 (`HERMES_HOME`, `GH_PROJECTS_TOKEN`, `FACTORY_REPO`, `FACTORY_CONFIG`, `FACTORY_LEDGER`,
 `FACTORY_PROGRESS`). No script reads `.env` — Hermes loads it into the environment.
@@ -124,10 +124,10 @@ verbatim so a multi-word stage never collapses to `review` (#23 C5).
 
 | Phase (from labels) | Action emitted |
 |---|---|
-| `untracked`, author = gate owner | label `factory:queued`, then `start-triage` |
-| `untracked`, author != gate owner | label `factory:waiting-acceptance`, action `none` |
+| `untracked`, author = active operator | label `factory:queued`, then `start-triage` |
+| `untracked`, author != active operator | label `factory:waiting-acceptance`, action `none` |
 | `await-owner-acceptance` + exact accept comment | `kickoff->triage` |
-| `queued` (author = gate owner) | `start-triage` |
+| `queued` (author = active operator) | `start-triage` |
 | `await-triage-approval` + your `factory:approve-triage` | `approve-triage->spec` |
 | `await-triage-approval` + your `factory:revise-triage` | `revise-triage` |
 | `await-spec-approval` + your `factory:approve-spec` | `approve-spec->coding` |
@@ -136,33 +136,22 @@ verbatim so a multi-word stage never collapses to `review` (#23 C5).
 | `review` or merge preflight + `CONFLICTING` / `DIRTY` | `repair-required`; see [repair](repair.md). No readiness or automated rewrite. |
 | `await-merge` + your `factory:approve-merge` (actor-verified) or the exact comment | `approve-merge->merge` — reachable because `ready-to-merge` outranks `factory:review`/`factory:coding` |
 | `review` + adversary delivered + 0 open threads + `MERGEABLE`/`CLEAN` | `none`; the tick adds `factory:ready-to-merge` once (#23 C4) |
-| `review` + adversary delivered + open threads | `adversary-delivered->recheck-review` (stage `review-recheck`, lock `factory:working-review-recheck`); past `max_review_turns` for a thread id → `review-turns->escalated`, no spawn (#23 C5) |
-| `review-recheck-in-flight` (lock present) | `none`, plus the normal liveness/stale/collect/cap path for that stage |
+| `review` + adversary delivered + open threads | `adversary-delivered->recheck-review` (stage `review-recheck`, lock `factory:working-review-recheck`) with no round limit (#23 C5) |
+| `review-recheck-in-flight` (lock present) | the same process and evidence checks as every other worker |
 | unreadable mergeability / thread read | `none`, `kind=ready-check status=fail` in the job log + stderr — fails closed, never labels (#23 C4) |
 | any phase + your `factory:abort` | `abort` |
-| `*-in-flight` (working label) | `none`; `stale-<stage>->factory:blocked` when the run is older than `stale_working_minutes` |
+| `*-in-flight` (working label) | keep the lock while alive or uncertain. Only confirmed exits can trigger a retry. |
 | `terminal` (`factory:done` / `factory:blocked`) | `none` |
 
-Projects cards map Status → phase: `Backlog→queued`, `Triage→triage`, `Approved→approved`, `Building→coding`, `Review→review`, `Done→terminal`. Only `DRAFT_ISSUE` cards created by the gate owner in `Backlog` produce work (`triage-new-repo`); cards linked to issues are handled by the issue pipeline.
+Projects cards map Status → phase: `Backlog→queued`, `Triage→triage`, `Approved→approved`, `Building→coding`, `Review→review`, `Done→terminal`. Only `DRAFT_ISSUE` cards created by an active operator in `Backlog` produce work (`triage-new-repo`); cards linked to issues are handled by the issue pipeline.
 
-## Review-tick read budget (`_review_gate`, #23 C4 + C5 + F4)
+## Review evidence (#23 C4, C5 and F4)
 
-A review item costs **three** gh reads per tick: `pr_for_issue` (`gh pr list --state all`),
-`thread_report` (one `gh api --paginate repos/<repo>/pulls/<pr>/comments`), and
-`pr_mergeability` (`gh pr view --json mergeable,mergeStateStatus`). `thread_report()` folds the
-thread ids out of that one comments read, so `open_threads()` (count) and `thread_ids()` (ids)
-are wrappers over it and the gate never reads the endpoint twice — two reads could disagree if a
-comment landed between them (#23 F4). `ready_to_merge()` receives the pr/threads the gate already
-read and re-reads nothing.
-
-Thread identity: one per **top-level** inline review comment; replies carry `in_reply_to_id` and
-fold into their parent thread, so a thread with N comments is one finding (#20 review F1).
-`--json reviewThreads` is GraphQL-only and is never used. REST carries no resolution flag, so a
-thread resolved in the UI still counts as open — the error direction is over-count only
-(escalation, never a merge). An unattributable payload entry (not a dict, or a dict without an
-`id`) becomes a synthetic key so the count stays non-zero and the per-thread round budget still
-escalates instead of re-spawning forever. Non-ok, non-list and empty-stdout reads fail closed:
-they never report zero threads.
+The scanner reuses the PR snapshot and a single paginated read of inline
+comments for the count and IDs. A top-level comment identifies a finding.
+Replies fold into their parent. Unknown entries cannot yield a clean verdict.
+Unverified reads block readiness. Rechecks use the outstanding IDs until they
+are resolved, with no attempt limit.
 
 `ready_to_merge()` is reached from the `review` phase only (#23 F6). Spec C4 also listed
 `await-merge`; that needs no call — the item already carries `factory:ready-to-merge`, and the
@@ -192,7 +181,7 @@ card=<done|none>`. Missing landing tip stops teardown; never substitute the PR h
 the next tick re-requests the same merge.
 
 Gate re-verification: `factory:approve-merge` present on the issue AND a `labeled` event whose
-actor is the gate owner (case-folded), or an exact non-bot owner comment whose first non-empty
+actor is an active operator, or an exact non-bot operator comment whose first non-empty
 line is the approve phrase; newest signal wins; trusted only when **no** bot-marked comment
 postdates the signal. The signal must carry a parseable timestamp (`created_at`, falling back to
 `updated_at`): with no timestamp the ordering is unverifiable and the gate returns
@@ -214,9 +203,9 @@ intact. Open review threads → `factory:escalated`, labels kept.
 ## Files the runtime actually uses
 
 - `$HERMES_HOME/scripts/factory-scan.py` — cron script + monitor
-- `$HERMES_HOME/scripts/daily-review.py` — daily job script
+- `$HERMES_HOME/scripts/daily-review-job.py` — scheduled entry point for `daily-review.py`
 - `$HERMES_HOME/skills/software-factory/SKILL.md` — loaded by both jobs
-- repo `state/ledger.json`, `state/pending.json`, `state/daily-report.json`, `runs/` — gitignored
+- repo `state/ledger.json`, `state/pending.json`, `logs/daily-report.json`, `runs/` — gitignored
 - repo `logs/progress.jsonl` — local evidence; never push directly to the default branch
 
 ## Working-label bootstrap (`gh label create`, #28)
@@ -258,10 +247,109 @@ done
 ```
 
 The gap diagnostic lives on the **daily** path only: `scripts/daily-review.py` reads
-`gh label list --repo <repo> --json name` for each watched repo and prints
+`gh api --paginate --slurp repos/<repo>/labels` for each watched repo and prints
 `label_bootstrap repos=<n> gaps=<total> unknown=<k>`, one sorted `label-bootstrap missing <repo>
 <label>` line per gap, `label-bootstrap unknown <repo> <short error>` for a repo whose read failed,
 and `label-bootstrap gaps none` when clean. It is never added to `scripts/factory-scan.py` or the
-tick: the monitor digest must stay byte-stable (#23 C6) and a review tick is already exactly three
-gh reads (#23 C4/F4). Fail-closed — an unparsable or non-zero read marks that repo `unknown`, never
+tick: the monitor digest must stay byte-stable (#23 C6) and bootstrap checks are independent of PR reads. Fail-closed — an unparsable or non-zero read marks that repo `unknown`, never
 "0 missing", and one repo's failure never suppresses the others.
+
+## File hygiene (#45)
+
+Ignore inventory: `state/`, `runs/`, `logs/`, `docs/specs/`, `*.tmp`, `__pycache__/`, `*.pyc`,
+`.env`, `.env.*` (except `.env.example`). None of these are sync surface, so `sync-runtime.py
+--check` reports nothing for them — no `STRAY-RUNTIME`, `MISSING-IN-DEFAULT` or `LOCAL-REF`,
+because drift is judged against tracked blobs only.
+
+### One-time untrack migration
+
+Post-merge orchestrator only, before **any** checkout or fast-forward that removes tracked
+logs or specs. Untracking in the PR checkout does not preserve a second checkout's files.
+
+1. Arrange a maintenance window with the owner. Stop dispatch, daily review and every other
+   writer, drain all workers, and verify none remain. Keep them stopped until the restore
+   and checks below finish. Old writers ignore the new locks. `--writers-stopped` is an
+   operator attestation, not a way to stop a running job. Do not proceed if uncertain.
+2. From the existing control plane on its default branch, `git fetch origin`. Verify the
+   same-repo `git ls-remote --symref origin HEAD` branch and full OID against the confirmed
+   landing and `git rev-parse origin/<default>`. Require `git merge-base --is-ancestor HEAD
+   <oid>`, no staged changes, and no unrelated edits. Stop on any mismatch; do not reset.
+3. The old checkout lacks the flags. Disable line-ending conversion for this export only:
+   `git -c core.autocrlf=false archive --format=zip --output=<scratch>/upgrade.zip <oid> scripts`,
+   then `python -m zipfile -e
+   <scratch>/upgrade.zip <scratch>/incoming` into a fresh private directory outside `runs/`
+   and the checkout. Compare `git hash-object --no-filters <scratch>/incoming/scripts/<file>`
+   against `git rev-parse <oid>:scripts/<file>` for `sync-runtime.py`, `factory_config.py`
+   and `runtime_surface.py`. Never execute code from a PR checkout or an unverified export.
+4. With `FACTORY_REPO` and `FACTORY_CONFIG` pointing at the original checkout and its config,
+   run `FACTORY_ORCHESTRATOR=1 python <scratch>/incoming/scripts/sync-runtime.py
+   --preserve-untracked --writers-stopped`. Check the saved paths, count and incoming OID.
+   Only then fast-forward that checkout with `git merge --ff-only <oid>` and verify HEAD.
+   Run the same verified helper with `--restore-untracked --writers-stopped` instead. Confirm
+   restored counts, local history and specs, and that `git ls-files logs/ docs/specs/` is empty.
+5. On interruption keep `state/untrack-migration/` intact. Retry preserve at the original
+   HEAD or restore at the recorded incoming HEAD. Never overwrite the snapshot. If a writer
+   recreated a file, stop and reconcile both copies with the owner, including any `kept-newer`
+   report. Only after verification run the usual merged-default install/check and resume writers.
+
+### Daily operation
+
+Job-log schema (`scripts/factory-log.py`, one JSON object per line). Core keys: `ts`, `kind`
+(`tick | stage | worker-summary | spawn | prune | proposal | sync | merge | drift | cleanup`), `item`, `stage`,
+`status`, `duration_s`, `worker`, `error`, `note`, `attempt`, `approved_by`, `approved_at`.
+Additive agent detail (#45 S2), omitted when not supplied: `thought` (<= 1200 chars),
+`commands` (<= 40 x 200 chars), `tools` (<= 20, sorted), `answers` (<= 3000 chars),
+`actions` (`label-add:`/`label-remove:`/`gate:`/`commit:`/`push:`/`pr:`/`tests:`/`findings:`/
+`verdict:`), `tool_calls`. Values pass `log_enrich.sanitize()`: credential shapes and
+token-like runs become `<redacted>`; Git evidence can retain a head, commit or push OID.
+`thought` is a public work summary, never a private reasoning trace. A worker may self
+report with `--thought/--commands/--tools/--answer/--actions/--tool-calls`; the scan extracts
+the same fields from `runs/<key>-<stage>-<n>.out` via `--transcript` or
+`factory-scan.log_progress(event, transcript=...)`. A complete trailing session summary
+produces a `worker-summary` independent of worktree disposal. Only `stage` counts in health.
+Commands record attempts. Git and test actions require matching result lines; gate and label
+actions come from the scanner. Separate repeated values with commas; escape literal commas as `\,`.
+
+Config keys: `retention_days` (default 1 — job-log events past the daily review window are
+purged) and `cleanup_mode` (`dry` reports counts and writes nothing, `apply` deletes; unset or
+invalid means `off`, so a fixture config never deletes).
+`daily-review.py --cleanup dry|apply|off` overrides the config value for that run. An explicit
+dry preview also suppresses `daily-report.json`; normal scheduled reports still publish it.
+The scheduled entry point `daily-review-job.py` sets `FACTORY_DAILY=1` for automatic apply. A manual `--cleanup apply`
+requires that grant or `FACTORY_ORCHESTRATOR=1`. `FACTORY_STAGE_WORKER`,
+a worker cwd or a worker script location overrides both grants and refuses before any writes.
+
+Cleanup gates (`scripts/file_hygiene.py`, daily/orchestrator path only):
+- terminal: fresh CLOSED issue with `factory:done` or terminal ledger plus `merge_sha`, or a
+  fresh matching project card with Status Done. Never clean a locked, blocked, escalated,
+  unresolved, uncollected or landing item. Keep pending handoffs and their worker evidence.
+- finished: require recorded pids, all dead, including attempts, Windows children and pending
+  records. Keep terminal inventory through subsequent ticks. Recheck under `scan.lock` and
+  skip changes since planning. Progress append and rotation share a separate sidecar lock.
+- files: exact item slug, stage and recognized scratch suffix only. Remove only a registered
+  `runs/wt-<safe>` via Git, never an arbitrary directory. Check its spec against the index
+  and HEAD; never guess a same-number control-plane path.
+- clone: exact fetch and push origin, clean status, no unmerged work, other worktrees, active
+  ledger peers or paginated open factory items. Never remove the control plane. Recheck after
+  remote reads and in an exclusively reserved quarantine. A journaled interrupted move can
+  only be restored, never swept by name. A foreign or ambiguous slot requires owner inspection.
+- branches: verify PR identity, review evidence, remote default and each tip independently.
+  Prove missing default commits in an isolated bare repository, not by changing tracking refs.
+  Use the checked remote OID as a deletion lease and compare-and-delete the local ref.
+  A refused push logs `blocked`, keeps both refs, clone and retry record, and is never rerouted.
+- one `kind=cleanup` job-log event per run carrying the counts
+  (`logs_purged, ledger_purged, pending_purged, files_removed, worktrees_removed,
+  clones_removed, branches_local, branches_remote, blocked, kept`).
+
+Spec proof: with specs untracked, a revision is proven by a bot-marked comment whose first
+non-empty line is `Spec #<n> delivered` / `Spec #<n> revised` and whose `created_at >=
+run_started_at`. `_revision_report()` accepts a heading naming the item and rejects a heading
+naming a different one; the #38 F1 negation guard stays. The commit-on-`docs/specs/` source is
+kept only for legacy entries (`entry.spec_local` unset, set by `worker_prompt()` for a spec run).
+`worker_prompt()` puts the local file path in `spec` only when it exists in the worktree and
+always sets `spec_comment`. Collection, revision, rerun and direct approval bind the newest
+fresh, item-bound report by the configured pipeline author. Local reports require the exact
+numbered heading, `## Scope` and `## Acceptance criteria` sections, and the complete draft.
+Verify the posted body with `factory-scan.py --verify-spec <n>` before releasing the spec lock.
+Order the approval and artifact on the same snapshot. Retain the verified comment ID with
+the rerun signal, stage and attempt so a downstream clock cannot spend the request twice.

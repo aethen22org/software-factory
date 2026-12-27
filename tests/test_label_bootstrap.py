@@ -35,7 +35,7 @@ CFG = {"owners": {"personal": "aethen22", "org": "aethen22org"},
 
 
 def stub(repos=(REPO,), labels=None, fail=()):
-    """Stub gh: the two owner repo-lists plus `gh label list --repo <repo> --json name`.
+    """Stub the watched repositories and paginated labels.
     A repo listed in `fail` answers with a transport error instead of a label list."""
     labels = labels or {}
 
@@ -44,11 +44,12 @@ def stub(repos=(REPO,), labels=None, fail=()):
             return True, [{"nameWithOwner": r} for r in repos]
         if args[:3] == ["gh", "api", "orgs/aethen22org/repos"]:
             return True, list(repos)
-        if args[:3] == ["gh", "label", "list"]:
-            repo = args[args.index("--repo") + 1]
+        if args[:4] == ["gh", "api", "--paginate", "--slurp"]:
+            repo = args[-1].removeprefix("repos/").partition("/labels")[0]
             if repo in fail:
                 return False, "gh: HTTP 500"
-            return True, [{"name": n} for n in labels.get(repo, [])]
+            rows = [{"name": n} for n in labels.get(repo, [])]
+            return True, [rows[:5], rows[5:]]
         return False, f"stub: unexpected call {args}"
     return run
 
@@ -94,6 +95,14 @@ class LabelBootstrapTest(unittest.TestCase):
         self.assertIn(f"label-bootstrap unknown {REPO} gh: HTTP 500", lines)
         self.assertNotIn("label-bootstrap gaps none", lines)
 
+    def test_invalid_second_page_does_not_report_a_missing_lock(self):
+        normal = stub()
+        self.patch(lambda args: (True, [[{"name": LOCKS[0]}], None])
+                   if "--slurp" in args else normal(args))
+        lb = review.label_bootstrap(CFG)
+        self.assertEqual(lb["unknown"], [REPO])
+        self.assertEqual(lb["gaps"], {})
+
     def test_per_repo_failure_keeps_other_repos(self):
         self.patch(stub(repos=(REPO, OTHER), labels={OTHER: LOCKS[:5]}, fail=(REPO,)))
         lb = review.label_bootstrap(CFG)
@@ -115,7 +124,8 @@ class LabelBootstrapTest(unittest.TestCase):
         imports = [l for l in scan_src.splitlines()
                    if re.match(r"^\s*(from|import)\s+\S*daily", l)]
         self.assertEqual(imports, [])
-        self.assertIn("gh label list", review_src)
+        self.assertIn("/labels?per_page=", review_src)
+        self.assertNotIn("/labels?per_page=", scan_src)
         self.assertIn("def label_bootstrap", review_src)
 
 

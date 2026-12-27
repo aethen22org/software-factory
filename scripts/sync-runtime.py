@@ -9,6 +9,10 @@ request that changed the factory, and before trusting any behaviour claim.
 
   sync-runtime.py            # copy the declared sync surface, read from the default branch
   sync-runtime.py --check    # report drift against those blobs without writing
+  sync-runtime.py --writers-stopped (--preserve-untracked | --restore-untracked)
+                             # one-time #45 rollout around a control-plane update: snapshot the
+                             # local-only log and specs that an older checkout still tracks, then
+                             # put them back afterwards. Orchestrator-only; installs nothing.
   sync-runtime.py --ping <repo#issue> [--dry-run]   # ask about owner files and live drift;
                                                 # --dry-run previews only: no comment, no rows
 
@@ -26,13 +30,16 @@ owner files and live assertion drift are report-only. The orchestrator's --ping 
 those decisions in one bot-marked comment and appends one kind=drift line per path. A clean
 runtime gets no comment. --dry-run previews only. No operation edits the live stores.
 """
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import factory_config                                 # noqa: E402
@@ -276,6 +283,168 @@ def default_files(repo_root, default, surface=None):
     return [n for n in names if not any(part in JUNK_DIRS for part in n.split("/"))]
 
 
+# #45 review-2 F21: logs/ and docs/specs/ became local-only. A checkout that still TRACKS
+# them loses its live job log when it moves to the merged head: git deletes a clean tracked
+# file that the new commit does not have, and an appended local file makes the update refuse
+# instead ("local changes would be overwritten"). The orchestrator snapshots before the
+# update and restores after it - reversible, byte-verified, and never a silent loss.
+UNTRACKED_MIGRATION = ("logs", "docs/specs")
+
+
+def _tracked_names(repo_root, ref, prefixes):
+    """Blob paths git TRACKS in commit <ref> under <prefixes>; forward slashes, junk pruned."""
+    ok, out = _git(repo_root, ["--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only",
+                               ref, "--"] + list(prefixes))
+    if not ok:
+        raise GitError(f"cannot list {ref}: git ls-tree failed ({out})")
+    names = out.decode("utf-8", "replace").strip("\0").split("\0") if out else []
+    return [n for n in names if n and not any(part in JUNK_DIRS for part in n.split("/"))]
+
+
+def _migration_path(root, rel):
+    """Validate both sides, including existing parents and the last component."""
+    path = Path(root).absolute()
+    if any(runtime_surface.redirected(p) for p in (path, *path.parents)):
+        raise SyncRefusedError("redirected migration root")
+    for part in rel.split("/"):
+        if (part in ("", ".", "..", ".env") or part.endswith((" ", ".")) or ":" in part
+                or "\\" in part or getattr(os.path, "isreserved", lambda p: False)(part)):
+            raise SyncRefusedError("invalid migration path")
+        path /= part
+        if not _inside(root, path) or runtime_surface.redirected(path):
+            raise SyncRefusedError("redirected migration path")
+    return path
+
+
+def _migration_dir(repo_root):
+    return _migration_path(repo_root, "state/untrack-migration")
+
+
+@contextmanager
+def _migration_lock(root):
+    # Pre-upgrade writers don't know either lock. They must be stopped before
+    # preserve and remain stopped through checkout, verification and restore.
+    with factory_config.file_lock(_migration_path(root, "state/scan.lock")), \
+            factory_config.file_lock(_migration_path(root, "logs/progress.jsonl.lock")):
+        yield
+
+
+def _file_id(path):
+    info = path.stat()
+    if not path.is_file() or not info.st_ino:
+        raise SyncRefusedError("missing migration file identity")
+    return [info.st_dev, info.st_ino]
+
+
+def _migration_files(root, source, incoming):
+    if not isinstance(source, str) or not _is_sha(source) or not _git(
+            root, ["merge-base", "--is-ancestor", source, incoming])[0]:
+        raise SyncRefusedError("migration requires a fast-forward")
+    return (set(_tracked_names(root, source, UNTRACKED_MIGRATION)) -
+            set(_tracked_names(root, incoming, UNTRACKED_MIGRATION)))
+
+
+def incoming_sha(repo_root, default):
+    """origin's commit for <default>, present locally. The orchestrator fetches first (#35 F4);
+    a remote tip this clone cannot read is a refusal, never a guess."""
+    sha = remote_commit(repo_root, default)
+    if not sha:
+        raise SyncRefusedError(f"{default} has no remote counterpart: nothing to migrate to")
+    if not commit_present(repo_root, sha):
+        raise SyncRefusedError(f"{sha} of {default} is not present locally: git fetch origin first")
+    return sha
+
+
+def preserve_untracked(repo_root, default):
+    """Journal file identities BEFORE moving anything. Rename the live file itself:
+    late bytes travel with it; there is no read/copy/unlink window."""
+    with _migration_lock(repo_root):
+        return _migrate(repo_root, default, restore=False)
+
+
+def restore_untracked(repo_root, default):
+    """Restore only the recorded files, never whatever happens to be in state/."""
+    with _migration_lock(repo_root):
+        return _migrate(repo_root, default, restore=True)
+
+
+def _migrate(repo_root, default, restore):
+    home = _migration_dir(repo_root)
+    manifest = _migration_path(home, "manifest.json")
+    if restore and not home.exists():
+        return ["untrack-migration restored=0 (no snapshot)"]
+    ok, head = _git_text(repo_root, ["rev-parse", "HEAD"])
+    if not ok or not _is_sha(head):
+        raise SyncRefusedError("cannot identify migration checkout")
+    if not home.exists():
+        incoming = incoming_sha(repo_root, default)
+        allowed = _migration_files(repo_root, head, incoming)
+        if not _git(repo_root, ["diff", "--cached", "--quiet", "HEAD", "--", *UNTRACKED_MIGRATION])[0]:
+            raise SyncRefusedError("staged migration paths")
+        files = {}
+        for rel in sorted(allowed):
+            target = _migration_path(repo_root, rel)
+            if target.exists():
+                files[rel] = {"id": _file_id(target)}
+        home.mkdir(mode=0o700)
+        journal = {"source": head, "incoming": incoming, "files": files}
+        factory_config.save_json(manifest, journal)
+    else:
+        journal = json.loads(manifest.read_text(encoding="utf-8"))
+        files, incoming = journal["files"], journal["incoming"]
+        if (not isinstance(files, dict) or not isinstance(incoming, str) or not _is_sha(incoming)
+                or head != (incoming if restore else journal["source"])
+                or (not restore and incoming != incoming_sha(repo_root, default))):
+            raise SyncRefusedError("migration checkout changed; retain snapshot")
+        allowed = _migration_files(repo_root, journal["source"], incoming)
+    if not files.keys() <= allowed:
+        raise SyncRefusedError("unowned migration entry")
+    lines, count = [], 0
+    for rel, record in files.items():
+        if not rel.startswith(("logs/", "docs/specs/")):
+            raise SyncRefusedError("invalid migration prefix")
+        target = _migration_path(repo_root, rel)
+        backup = _migration_path(home, rel)
+        if not restore and not backup.exists():
+            if "sha256" in record or _file_id(target) != record["id"]:
+                raise SyncRefusedError(f"migration source changed: {rel}")
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            target.rename(backup)
+        # If interrupted immediately after either rename, the original inode
+        # proves which side owns the file. Never adopt a recreated log on retry.
+        current = backup if backup.exists() else target
+        if _file_id(current) != record["id"]:
+            raise SyncRefusedError(f"migration file changed: {rel}")
+        blob = current.read_bytes()
+        digest = hashlib.sha256(blob).hexdigest()
+        if restore or "sha256" in record:
+            if digest != record.get("sha256"):
+                raise SyncRefusedError(f"migration checksum mismatch: {rel}")
+        if not restore:
+            if target.exists():
+                raise SyncRefusedError(f"writer recreated {rel}; retain both files")
+            record["sha256"] = digest
+            lines.append(f"untrack-migration saved {rel} bytes={len(blob)}")
+        elif current == target:
+            continue  # repeat after a successful rename
+        elif target.exists():
+            lines.append(f"untrack-migration kept-newer {rel}; reconcile saved copy before resuming")
+            continue
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            backup.rename(target)
+            lines.append(f"untrack-migration restored {rel} bytes={len(blob)}")
+        count += 1
+    if not restore:
+        factory_config.save_json(manifest, journal)
+    elif not any(_migration_path(home, rel).exists() for rel in files):
+        journal["files"] = {}  # completed retries must not re-read a growing log
+        factory_config.save_json(manifest, journal)
+    action = "restored" if restore else "preserved"
+    lines.append(f"untrack-migration {action}={count} incoming={incoming}")
+    return lines
+
+
 def head_branch(repo_root):
     """HEAD as a branch name, or detached:<sha> when symbolic-ref HEAD does not resolve."""
     ok, ref = _git_text(repo_root, ["symbolic-ref", "HEAD"])
@@ -350,6 +519,7 @@ def _canonical(path):
 def _inside(root, target):
     """True when target is root or a descendant of it, compared canonically."""
     try:
+        root, target = _canonical(root), _canonical(target)
         return os.path.commonpath([root, target]) == root
     except ValueError:
         return False
@@ -761,10 +931,7 @@ def log_drift(item, result, dest_of, progress):
                      "repo_state": repo, "runtime_state": live,
                      "decision": "pending"})
     if rows:
-        os.makedirs(os.path.dirname(progress), exist_ok=True)
-        with open(progress, "a", encoding="utf-8") as fh:
-            for row in rows:
-                fh.write(json_line(row))
+        factory_config.append_progress(progress, "".join(json_line(row) for row in rows))
     return len(rows)
 
 
@@ -810,6 +977,25 @@ def _opt(args, flag):
 
 def main():
     args = sys.argv[1:]
+    if "--preserve-untracked" in args or "--restore-untracked" in args:
+        # One-time #45 rollout step (#21): move the control plane onto the local-only log and
+        # specs without losing or blocking the live files. Orchestrator-only, like --ping: a
+        # stage worker never rearranges the checkout it is not allowed to update.
+        paths = resolve_locations()
+        role = authority(paths)
+        if role != "orchestrator" or _truthy("FACTORY_STAGE_WORKER"):
+            raise SyncRefusedError(f"untrack migration requires the orchestrator context "
+                                   f"(role={role}); set FACTORY_ORCHESTRATOR=1 from the "
+                                   "control-plane checkout")
+        if sorted(args) not in (["--preserve-untracked", "--writers-stopped"],
+                                ["--restore-untracked", "--writers-stopped"]):
+            raise SyncRefusedError("stop all legacy writers until restore; confirm with --writers-stopped")
+        default = resolve_default_branch(paths["repo_root"], paths.get("default_branch"))
+        lines = (preserve_untracked(paths["repo_root"], default) if "--preserve-untracked" in args
+                 else restore_untracked(paths["repo_root"], default))
+        for line in lines:
+            print(line)
+        return
     check = "--check" in args or "--dry-run" in args
     item = _opt(args, "--ping")
     # --ping reports and asks: it runs the check path so no runtime content is ever written.
@@ -885,9 +1071,9 @@ def main():
             if result["changed"] else f"unchanged from {result['sha']}")
     if result["marker"] not in ("unchanged", None):
         note = note + f"; marker {result['marker']}"
-    with open(progress, "a", encoding="utf-8") as fh:
-        fh.write(json_line({"ts": datetime.now(timezone.utc).isoformat(), "kind": "sync",
-                            "item": "runtime", "stage": "sync", "status": "ok", "note": note}))
+    factory_config.append_progress(progress, json_line({
+        "ts": datetime.now(timezone.utc).isoformat(), "kind": "sync", "item": "runtime",
+        "stage": "sync", "status": "ok", "note": note}))
     print("synced " + (" ".join(result["changed"]) if result["changed"] else
                        "nothing (runtime already matches the merged default branch)"))
 

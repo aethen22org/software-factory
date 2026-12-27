@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from tests import SESSION_FOOTER
 from pathlib import Path
 from unittest import mock
 
@@ -51,7 +52,7 @@ EXPECTED_JOBS = {
     "software-factory-daily-review": {
         "schedule_kind": "cron", "schedule_expr": "0 9 * * *", "schedule_display": "0 9 * * *",
         "skills": ["software-factory"], "model": "gyro-gyro-s", "provider": "strata-local",
-        "script": "daily-review.py", "monitor_script": "", "deliver": "inbox", "enabled": False},
+        "script": "daily-review-job.py", "monitor_script": "", "deliver": "inbox", "enabled": False},
 }
 
 
@@ -479,17 +480,76 @@ class WorkerWorktreeTest(unittest.TestCase):
         self.assertEqual(open(os.path.join(wt, "keep-me.txt"), encoding="utf-8").read(),
                          "uncommitted worker edit\n")
 
-    def test_stale_non_worktree_directory_is_replaced(self):
-        """F2: isdir() is not a worktree. A directory git does not register holds no
-        resumable worker edits, so it is rebuilt from the default branch."""
+    def test_stale_non_worktree_directory_is_preserved_not_replaced(self):
+        """F3 (#45 review-2): an unregistered directory may still hold local-only work (the
+        spec comment draft, uncommitted edits). Refusing to rebuild it is the safe answer;
+        the spawn then refuses rather than running in the control-plane checkout."""
         wt = os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1")
         os.makedirs(wt, exist_ok=True)
         with open(os.path.join(wt, "junk.txt"), "w", encoding="utf-8") as fh:
             fh.write("not a worktree\n")
         ok, msg = scan.ensure_worker_worktree(CFG, wt)
-        self.assertTrue(ok, msg)
-        self.assertTrue(os.path.isfile(os.path.join(wt, "scripts", "alpha.py")))
-        self.assertFalse(os.path.exists(os.path.join(wt, "junk.txt")))
+        self.assertFalse(ok)
+        self.assertIn("preserved", msg)
+        self.assertTrue(os.path.isfile(os.path.join(wt, "junk.txt")))
+        self.assertFalse(os.path.exists(os.path.join(wt, "scripts", "alpha.py")))
+        led = {}
+        ok, msg = self._spawn(led)
+        self.assertFalse(ok)
+        self.assertIn("worktree unavailable", msg)
+        self.assertEqual(self.popen_calls, [])
+
+    def test_the_scan_has_no_worktree_disposal_path(self):
+        """F3: disposal lives in the daily terminal-state cleanup, not in the tick. Neither a
+        footer nor an abort may force-remove a checkout, and the scan exposes no removal API."""
+        wt = os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1")
+        ok, _msg = scan.ensure_worker_worktree(CFG, wt)
+        self.assertTrue(ok)
+        self.assertTrue(os.path.isdir(wt))
+        self.assertFalse(hasattr(scan, "remove_worker_worktree"))
+        self.assertFalse("import shutil" in Path(os.path.join(ROOT, "scripts",
+                                                          "factory-scan.py")).read_text(encoding="utf-8"))
+        no_footer = os.path.join(self.tmp, "runs", "coding-1.out")
+        with open(no_footer, "w", encoding="utf-8") as fh:
+            fh.write("killed mid tool call\n")
+        footer = os.path.join(self.tmp, "runs", "coding-2.out")
+        with open(footer, "w", encoding="utf-8") as fh:
+            fh.write("done\n\n" + SESSION_FOOTER)
+        for run_out in (no_footer, footer):
+            scan.load_ledger = lambda entry={"run_out": run_out, "worktree": wt}: {KEY: entry}
+            scan.resolve_locations = lambda: (CFG, [])
+            scan.repo_list = lambda cfg: ([REPO], [])
+            scan.scan_issues = lambda cfg, repos, state: (
+                [f"{KEY} coding-in-flight collect-coding"],
+                [{"key": KEY, "repo": REPO, "number": 1, "phase": "coding-in-flight",
+                  "action": "collect-coding", "approved": {}, "signal": None}])
+            scan.scan_projects = lambda cfg, state: ([], [])
+            scan.save_ledger = lambda value: None
+            scan.main()
+            self.assertTrue(os.path.isdir(wt), f"{run_out} disposed the checkout")
+
+    def test_collect_tick_reports_no_disposal_and_keeps_going(self):
+        """F3: the tick cannot delete anything, so it also cannot fail deleting anything."""
+        wt = os.path.join(self.tmp, "not-a-worktree")
+        os.makedirs(wt, exist_ok=True)
+        footer = os.path.join(self.tmp, "finished.out")
+        with open(footer, "w", encoding="utf-8") as fh:
+            fh.write("done\n\n" + SESSION_FOOTER)
+        scan.REPO_ROOT = self.tmp          # not a git repo: any removal would have failed
+        scan.resolve_locations = lambda: (CFG, [])
+        scan.repo_list = lambda cfg: ([REPO], [])
+        scan.load_ledger = lambda: {KEY: {"worktree": wt, "phase": "coding-in-flight",
+                                          "run_out": footer}}
+        saved = {}
+        scan.save_ledger = lambda value: saved.update(value)
+        scan.scan_issues = lambda cfg, repos, state: (
+            [f"{KEY} coding-in-flight collect-coding"],
+            [{"key": KEY, "repo": REPO, "number": 1, "phase": "coding-in-flight",
+              "action": "collect-coding", "approved": {}, "signal": None}])
+        scan.scan_projects = lambda cfg, state: ([], [])
+        scan.main()                                          # must not raise
+        self.assertEqual([l for l in self.logs if l.get("kind") == "worktree"], [])
+        self.assertTrue(os.path.isdir(wt))                 # kept for daily cleanup
 
     def test_spawn_refuses_without_a_worktree(self):
         """F2: a worktree failure must never fall back to the control-plane checkout."""
@@ -526,51 +586,210 @@ class WorkerWorktreeTest(unittest.TestCase):
         self.assertNotIn("4242", joined)
         self.assertNotIn(self.repo.replace("/", "-"), joined.replace(KEY, ""))
 
-    def test_removal_gated_on_run_finished(self):
+    def test_abort_also_keeps_the_checkout_and_its_local_spec(self):
+        """F3: an owner abort is a reason to preserve evidence, not to destroy it."""
         wt = os.path.join(scan.RUNS, "wt-aethen22org-software-factory-1")
-        ok, _msg = scan.ensure_worker_worktree(CFG, wt)
-        self.assertTrue(ok)
-        self.assertTrue(os.path.isdir(wt))
-        no_footer = os.path.join(self.tmp, "runs", "coding-1.out")
-        with open(no_footer, "w", encoding="utf-8") as fh:
-            fh.write("killed mid tool call\n")
-        kept = scan.remove_worker_worktree(CFG, KEY, {"worktree": wt, "run_out": no_footer})
-        self.assertTrue(kept[0])
-        self.assertIn("in flight", kept[1])
-        self.assertTrue(os.path.isdir(wt))                  # never deleted while in flight
-        footer = os.path.join(self.tmp, "runs", "coding-2.out")
-        with open(footer, "w", encoding="utf-8") as fh:
-            fh.write("done\n\nResume this session\nSession: x\n")
-        removed = scan.remove_worker_worktree(CFG, KEY, {"worktree": wt, "run_out": footer})
-        self.assertTrue(removed[0], removed[1])
-        self.assertFalse(os.path.isdir(wt))
-        aborted = scan.remove_worker_worktree(CFG, KEY, {"worktree": wt, "run_out": no_footer},
-                                             abort=True)
-        self.assertTrue(aborted[0], aborted[1])
-
-    def test_cleanup_failure_logs_and_never_aborts_the_scan(self):
-        wt = os.path.join(self.tmp, "not-a-worktree")
-        os.makedirs(wt, exist_ok=True)
-        footer = os.path.join(self.tmp, "finished.out")
-        with open(footer, "w", encoding="utf-8") as fh:
-            fh.write("done\n\nResume this session\n")
-        scan.REPO_ROOT = self.tmp          # not a git repo, so git worktree remove must fail
+        self.assertTrue(scan.ensure_worker_worktree(CFG, wt)[0])
+        spec = os.path.join(wt, "docs", "specs", "issue-1.md")
+        os.makedirs(os.path.dirname(spec), exist_ok=True)
+        with open(spec, "w", encoding="utf-8") as fh:
+            fh.write("local-only spec\n")
         scan.resolve_locations = lambda: (CFG, [])
         scan.repo_list = lambda cfg: ([REPO], [])
-        scan.load_ledger = lambda: {KEY: {"worktree": wt, "phase": "coding-in-flight",
-                                          "run_out": footer}}
-        saved = {}
-        scan.save_ledger = lambda value: saved.update(value)
+        scan.load_ledger = lambda: {KEY: {"worktree": wt, "phase": "blocked",
+                                          "run_out": os.path.join(self.tmp, "none.out")}}
+        scan.save_ledger = lambda value: None
         scan.scan_issues = lambda cfg, repos, state: (
-            [f"{KEY} coding-in-flight collect-coding"],
-            [{"key": KEY, "repo": REPO, "number": 1, "phase": "coding-in-flight",
-              "action": "collect-coding", "approved": {}, "signal": None}])
+            [f"{KEY} blocked abort"],
+            [{"key": KEY, "repo": REPO, "number": 1, "phase": "blocked",
+              "action": "abort", "approved": {}, "signal": None}])
         scan.scan_projects = lambda cfg, state: ([], [])
-        scan.main()                                          # must not raise
-        fails = [l for l in self.logs if l.get("kind") == "worktree"]
-        self.assertEqual(len(fails), 1)
-        self.assertEqual(fails[0]["status"], "fail")
-        self.assertTrue(os.path.isdir(wt))                 # failure logged, scan kept going
+        scan.main()
+        self.assertTrue(os.path.isdir(wt))
+        self.assertTrue(os.path.isfile(spec))
+
+
+class UntrackMigrationTest(unittest.TestCase):
+    """#45 review-2 F21: untracking logs/ and docs/specs/ must neither lose the live job log
+    nor block the update in a checkout that still tracks them - including a SECOND checkout,
+    which is where the post-merge control-plane refresh lands."""
+
+    LOG = json.dumps({"ts": "2026-12-26T00:00:00+00:00", "kind": "tick"}) + "\n"
+    SPEC = "# Spec\nfull text\n"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fsf-untrack45-")
+        self.repo = make_repo(self.tmp)
+        os.makedirs(os.path.join(self.repo, "logs"))
+        os.makedirs(os.path.join(self.repo, "docs", "specs"))
+        Path(self.repo, "logs", "progress.jsonl").write_text(self.LOG, encoding="utf-8")
+        Path(self.repo, "docs", "specs", "issue-9.md").write_text(self.SPEC, encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-q", "-m", "legacy tracked logs and specs")
+        git(self.repo, "push", "-q", "origin", "main:main")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        # The #45 head untracks them; the files stay on disk in the originating checkout.
+        git(self.repo, "rm", "--cached", "-q", "logs/progress.jsonl", "docs/specs/issue-9.md")
+        Path(self.repo, ".gitignore").write_text("logs/\ndocs/specs/\nstate/\nruns/\n",
+                                                 encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-q", "-m", "untrack logs and specs")
+        git(self.repo, "push", "-q", "origin", "main:main")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+
+    def second_checkout(self, appended=False):
+        other = os.path.join(self.tmp, "checkout2")
+        subprocess.run(["git", "clone", "-q", os.path.join(self.tmp, "origin.git"), "checkout2"],
+                       cwd=self.tmp, capture_output=True)
+        git(other, "checkout", "-q", self.base)
+        if appended:
+            Path(other, "logs", "progress.jsonl").write_text(
+                self.LOG + json.dumps({"ts": "2026-12-26T01:00:00+00:00", "kind": "stage"}) + "\n",
+                encoding="utf-8")
+        return other
+
+    def run_step(self, checkout, flag):
+        p = subprocess.run([sys.executable, SYNC_SCRIPT, flag, "--writers-stopped"],
+                           env=sync_env(checkout, self.tmp), capture_output=True)
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        return dec(p.stdout)
+
+    def test_update_without_migration_loses_a_clean_tracked_log(self):
+        """The defect, proven on a second checkout: git deletes a clean tracked file the new
+        commit does not carry."""
+        other = self.second_checkout()
+        git(other, "checkout", "-q", self.head)
+        self.assertFalse(Path(other, "logs", "progress.jsonl").exists())
+        self.assertFalse(Path(other, "docs", "specs", "issue-9.md").exists())
+
+    def test_update_without_migration_refuses_an_appended_log(self):
+        other = self.second_checkout(appended=True)
+        blob = Path(other, "logs", "progress.jsonl").read_text(encoding="utf-8")
+        p = subprocess.run(["git", "-C", other, "checkout", "-q", self.head], capture_output=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("progress.jsonl", dec(p.stderr) + dec(p.stdout))
+        self.assertEqual(Path(other, "logs", "progress.jsonl").read_text(encoding="utf-8"), blob)
+
+    def test_preserve_then_update_then_restore_round_trips_both_files(self):
+        other = self.second_checkout()
+        out = self.run_step(other, "--preserve-untracked")
+        self.assertIn("untrack-migration saved logs/progress.jsonl", out)
+        self.assertIn("untrack-migration saved docs/specs/issue-9.md", out)
+        self.assertIn("preserved=2", out)
+        git(other, "checkout", "-q", self.head)
+        self.assertFalse(Path(other, "logs", "progress.jsonl").exists())
+        out = self.run_step(other, "--restore-untracked")
+        self.assertIn("restored=2", out)
+        self.assertEqual(Path(other, "logs", "progress.jsonl").read_text(encoding="utf-8"), self.LOG)
+        self.assertEqual(Path(other, "docs", "specs", "issue-9.md").read_text(encoding="utf-8"),
+                         self.SPEC)
+        self.assertEqual(git(other, "status", "--porcelain"), "")   # restored, ignored, clean
+        # The snapshot is consumed, so a repeat restore changes nothing.
+        self.assertIn("restored=0", self.run_step(other, "--restore-untracked"))
+
+    def test_appended_log_survives_the_migration_with_its_new_lines(self):
+        other = self.second_checkout(appended=True)
+        blob = Path(other, "logs", "progress.jsonl").read_text(encoding="utf-8")
+        self.assertIn("saved logs/progress.jsonl", self.run_step(other, "--preserve-untracked"))
+        git(other, "checkout", "-q", self.head)
+        self.run_step(other, "--restore-untracked")
+        self.assertEqual(Path(other, "logs", "progress.jsonl").read_text(encoding="utf-8"), blob)
+
+    def test_restore_never_overwrites_bytes_a_newer_writer_produced(self):
+        other = self.second_checkout()
+        self.run_step(other, "--preserve-untracked")
+        git(other, "checkout", "-q", self.head)
+        os.makedirs(os.path.join(other, "logs"), exist_ok=True)
+        Path(other, "logs", "progress.jsonl").write_text("written after the update\n",
+                                                         encoding="utf-8")
+        out = self.run_step(other, "--restore-untracked")
+        self.assertIn("kept-newer logs/progress.jsonl", out)
+        self.assertEqual(Path(other, "logs", "progress.jsonl").read_text(encoding="utf-8"),
+                         "written after the update\n")
+
+    def test_forward_slash_root_and_only_manifest_members_are_restored(self):
+        other = Path(self.second_checkout()).as_posix()
+        self.run_step(other, "--preserve-untracked")
+        home = Path(other, "state", "untrack-migration")
+        for rel in ("operator-note.txt", "logs/other.jsonl"):
+            (home / rel).write_bytes(b"not a saved file")
+        git(other, "checkout", "-q", self.head)
+        self.assertIn("restored=2", self.run_step(other, "--restore-untracked"))
+        for rel in ("operator-note.txt", "logs/other.jsonl"):
+            self.assertEqual((home / rel).read_bytes(), b"not a saved file")
+            self.assertFalse(Path(other, rel).exists())
+
+    def test_required_writer_stop_and_late_legacy_append(self):
+        other = self.second_checkout()
+        log = Path(other, "logs/progress.jsonl")
+        p = subprocess.run([sys.executable, SYNC_SCRIPT, "--preserve-untracked"],
+                           env=sync_env(other, self.tmp), capture_output=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("writers-stopped", dec(p.stderr))
+        rename = Path.rename
+
+        def append_before_move(path, destination):
+            if path == log:
+                # Legacy writer ignores progress.lock; it writes after inventory.
+                with log.open("ab") as fh:
+                    fh.write(b"last legacy row\n")
+            return rename(path, destination)
+
+        before = log.read_bytes()
+        with mock.patch.object(Path, "rename", append_before_move):
+            sync_mod.preserve_untracked(other, "main")
+        git(other, "checkout", "-q", self.head)
+        self.run_step(other, "--restore-untracked")
+        self.assertEqual(log.read_bytes(), before + b"last legacy row\n")
+
+    def test_interrupted_preserve_retries_without_replacing_saved_history(self):
+        other = self.second_checkout(appended=True)
+        log = Path(other, "logs/progress.jsonl")
+        before = log.read_bytes()
+        save = sync_mod.factory_config.save_json
+
+        def interrupted(path, data):
+            if not log.exists():
+                raise OSError("interrupted before checkpoint")
+            save(path, data)
+
+        with mock.patch.object(sync_mod.factory_config, "save_json", interrupted), self.assertRaises(OSError):
+            sync_mod.preserve_untracked(other, "main")
+        self.run_step(other, "--preserve-untracked")
+        sync_mod.factory_config.append_progress(log, "new writer\n")
+        with self.assertRaisesRegex(sync_mod.SyncRefusedError, "writer recreated"):
+            sync_mod.preserve_untracked(other, "main")
+        self.assertEqual(Path(other, "state/untrack-migration/logs/progress.jsonl").read_bytes(), before)
+        self.assertEqual(log.read_text(encoding="utf-8"), "new writer\n")
+
+    def test_tampering_or_redirection_on_backup_side_refuses_restore(self):
+        other = self.second_checkout()
+        self.run_step(other, "--preserve-untracked")
+        git(other, "checkout", "-q", self.head)
+        saved = Path(other, "state/untrack-migration/docs/specs/issue-9.md")
+        link = Path(other, "operator-copy")
+        os.link(saved, link)
+        with self.assertRaisesRegex(sync_mod.SyncRefusedError, "redirected"):
+            sync_mod.restore_untracked(other, "main")
+        link.unlink()
+        saved.write_bytes(b"substituted")
+        with self.assertRaisesRegex(sync_mod.SyncRefusedError, "checksum"):
+            sync_mod.restore_untracked(other, "main")
+        self.assertFalse(Path(other, "docs/specs/issue-9.md").exists())
+        self.assertTrue(saved.exists())
+
+    def test_a_stage_worker_cannot_run_the_migration(self):
+        """Orchestrator-only, like --ping: a worker never rearranges a checkout it may not update."""
+        other = self.second_checkout()
+        for flag in ("--preserve-untracked", "--restore-untracked"):
+            p = subprocess.run([sys.executable, SYNC_SCRIPT, flag],
+                               env=sync_env(other, self.tmp, role="worker"), capture_output=True)
+            self.assertNotEqual(p.returncode, 0, f"{flag} ran as a worker")
+            self.assertIn("orchestrator", dec(p.stderr))
+            self.assertEqual(Path(other, "logs", "progress.jsonl").read_text(encoding="utf-8"),
+                             self.LOG)
 
 
 class NestedRuntimeWalkTest(unittest.TestCase):
@@ -945,10 +1164,10 @@ class HermesSurfaceTest(unittest.TestCase):
             self.assertEqual(post.call_count, 2)
             self.assertFalse(self.runtime.exists())
 
-    def test_head_pins_declarations_ownership_and_strata_route(self):
-        def head(name):
-            return git(ROOT, "show", "HEAD:" + name)
-        cfg = sync_mod.factory_config.parse_config_text(head("config.yaml"))
+    def test_candidate_pins_declarations_ownership_and_strata_route(self):
+        def candidate(name):
+            return Path(ROOT, name).read_text(encoding="utf-8")
+        cfg = sync_mod.factory_config.parse_config_text(candidate("config.yaml"))
         self.assertEqual(cfg["sync_surface"], dict(sync_mod.DEFAULT_SURFACE, **{
             **{f"skills/factory-{s}": f"{s}_skill_dir" for s in self.roles},
             "skills/strata-first": "strata_skill_dir", "runtime": "factory_runtime",
@@ -957,12 +1176,12 @@ class HermesSurfaceTest(unittest.TestCase):
                                                  for name in self.definitions})
         for name in ("config.yaml", "docs/HOWTO.md", "skills/software-factory/SKILL.md",
                      "skills/software-factory/references/control-plane.md"):
-            text = head(name)
+            text = candidate(name)
             for term in ("#35 routines and runtimes exception", "daily-review", "post-merge",
                          "assert_surface", "factory_env_example", "runtime/software-factory/", "--ping"):
                 self.assertIn(term, text, name)
         for name in self.definitions[:2]:
-            job = sync_mod.factory_config.parse_config_text(head(name))["job"]
+            job = sync_mod.factory_config.parse_config_text(candidate(name))["job"]
             self.assertEqual(job_fields(job, EXPECTED_JOBS[job["name"]]),
                              dict(EXPECTED_JOBS[job["name"]]), name)   # F7: fields pinned here
             self.assertIn("{repo_root}", job["prompt"])
@@ -972,18 +1191,18 @@ class HermesSurfaceTest(unittest.TestCase):
             if name == TICK_NAME:
                 self.assertIn("<!-- factory-bot -->", job["prompt"], name)
             for phrase in (("git fetch origin", "merge --ff-only", "--launch-pending",
-                           "never spawn a second worker", "run_budget_overrides")
+                           "never spawn a second worker", "strata-local only")
                            if name == TICK_NAME else
                            ("daily-report.json", "never run sync-runtime.py --ping",
                             "at most three")):
                 self.assertIn(phrase, lowered, f"{name}: prompt must order {phrase}")
             self.assertNotIn("notify=true", lowered, name)      # unavailable in cron
-            self.assertNotRegex(lowered, r"run-budget\s+\d+", name)   # budget comes from config
-        self.assertNotRegex(head(".env.example"), r"(?m)^\s*GH_TOKEN=")
+            self.assertNotRegex(lowered, r"run-budget\s+\d+", name)   # no job budgets
+        self.assertNotRegex(candidate(".env.example"), r"(?m)^\s*GH_TOKEN=")
         self.assertNotIn("scripts/factory-config.yaml", git(ROOT, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
-        self.assertIn("${HERMES_SKILL_DIR}", head(self.skill[0]))
-        route = sync_mod.factory_config.parse_config_text(head(self.definitions[2]))["providers"]["strata-local"]
-        pins = {n.targets[0].id: ast.literal_eval(n.value) for n in ast.parse(head(self.skill[1])).body
+        self.assertIn("${HERMES_SKILL_DIR}", candidate(self.skill[0]))
+        route = sync_mod.factory_config.parse_config_text(candidate(self.definitions[2]))["providers"]["strata-local"]
+        pins = {n.targets[0].id: ast.literal_eval(n.value) for n in ast.parse(candidate(self.skill[1])).body
                 if isinstance(n, ast.Assign)}
         self.assertEqual((pins["ENDPOINT"], pins["MODEL"]), (route["base_url"], route["model"]))
 
@@ -1342,8 +1561,10 @@ class RuntimeContentIsRepoContentTest(unittest.TestCase):
         self.assertIn("a stage worker never runs it, not even with `--dry-run`", blob)
         ref = git(ROOT, "show", "HEAD:skills/software-factory/references/control-plane.md")
         self.assertIn("Workers never run `--ping`", ref)
-        spec = git(ROOT, "show", "HEAD:docs/specs/issue-27.md")
-        self.assertIn("orchestrator-invoked", spec)
+        # #45 S4: specs no longer live in the remote repo, so the rule is checked in the
+        # loaded skill/reference blobs only - docs/specs/ must be untracked.
+        self.assertEqual(git(ROOT, "ls-files", "--", "docs/specs"), "")
+        self.assertIn("docs/specs/", Path(ROOT, ".gitignore").read_text(encoding="utf-8"))
 
     def test_repo_skill_md_documents_generated_marker_and_tracked_guidance(self):
         blob = git(ROOT, "show", "HEAD:skills/software-factory/SKILL.md")
