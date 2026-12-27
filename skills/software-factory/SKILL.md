@@ -75,7 +75,9 @@ never from the tick, so the monitor digest stays byte-stable (#23 C6). It purges
 older than `retention_days`, drops ledger and pending records for terminal items, deletes
 reviewed scratch under `runs/` and `state/`, removes finished items' worktrees, local clones and
 already-merged branches, and deletes untracked local spec files. `cleanup_mode` (`dry` |
-`apply`) decides whether counts are reported or applied. Every gate fails safe: an `unknown`
+`apply`) selects preview or execution. Explicit `--cleanup dry` leaves the report file alone.
+Apply also requires `FACTORY_ORCHESTRATOR=1` or `FACTORY_DAILY=1` outside a stage worker.
+Keep the terminal ledger record until daily cleanup succeeds. Every gate fails safe: an `unknown`
 pid probe counts as alive, an unreadable label or PR read keeps the item, a dirty clone or an
 open factory item keeps its repo, `repo_root` is never deleted, and a tracked file is never
 removed. Remote-branch deletion is orchestrator work - never a stage worker's; a refused write

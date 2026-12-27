@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
 
 try:
     from test_sync_runtime import ROOT, dec, make_repo, sync_env
@@ -102,7 +104,61 @@ class ExtractTest(unittest.TestCase):
         broken = os.path.join(self.tmp, "broken.out")
         with open(broken, "wb") as fh:
             fh.write(b"\xff\xfe truncated")
-        self.assertIsInstance(enrich.extract_transcript(broken), dict)
+        self.assertEqual(enrich.extract_transcript(broken), {})
+
+    def test_only_complete_trailing_summary_and_public_output(self):
+        for text in (TRANSCRIPT.split("Duration:")[0], TRANSCRIPT + "\nstill running",
+                     TRANSCRIPT.replace("9m 9s", "9m unfinished"),
+                     "Query: user\n$ git diff\nSession: echoed\nunfinished"):
+            Path(self.out).write_text(text, encoding="utf-8")
+            self.assertEqual(enrich.extract_transcript(self.out), {})
+        text = TRANSCRIPT.replace("Let me read", "<think>private trace</think>Let me read")
+        Path(self.out).write_text(text, encoding="utf-8")
+        detail = enrich.extract_transcript(self.out)
+        self.assertNotIn("private trace", str(detail))
+        self.assertNotIn("Query:", str(detail))
+        self.assertNotIn("read_file", detail["answers"])
+
+    def test_strip_credentials_before_parsing_actions(self):
+        text = TRANSCRIPT.replace("Ready for review.", "Authorization: Bearer gate:example\n"
+                                  "var_name=commit:abababa\nexport foo=tests:7/11")
+        Path(self.out).write_text(text, encoding="utf-8")
+        detail = json.dumps(enrich.extract_transcript(self.out))
+        for sample in ("gate:example", "abababa", "tests:7/11"):
+            self.assertNotIn(sample, detail)
+
+    def test_failed_log_append_does_not_consume_attempt(self):
+        scan = _load("factory-scan.py")
+        entry = {"stage": "coding", "coding_attempt": 1, "run_out": self.out}
+        with mock.patch.object(scan.factory_config, "append_progress", side_effect=OSError):
+            self.assertIs(scan.collect_summary("test/repo#1", entry), False)
+        self.assertNotIn("collected_out", entry)
+        with mock.patch.object(scan.factory_config, "append_progress") as append:
+            scan.collect_summary("test/repo#1", entry)
+            append.assert_called_once()
+        self.assertEqual(entry["collected_out"], self.out)
+
+    def test_lock_released_scan_collects_once_without_a_worktree(self):
+        scan = _load("factory-scan.py")
+        progress = Path(self.tmp, "progress.jsonl")
+        key = "aethen22org/software-factory#45"
+        entry = {"stage": "coding", "coding_attempt": 1, "lock": None, "run_out": self.out,
+                 "run_actions": ["gate:approve-spec", "label-add:factory:working-coding"]}
+        Path(self.out).write_text(TRANSCRIPT.replace("Factory findings:",
+            f"commit:{SHA} push:topic@{SHA} 13/13 tests passed\nFactory findings:"), encoding="utf-8")
+        with mock.patch.multiple(scan, resolve_locations=lambda: ({}, {}), STATE=self.tmp,
+                                 PROGRESS=str(progress), LEDGER=str(Path(self.tmp, "ledger.json")),
+                                 repo_list=lambda cfg: ([], [])):
+            scan.save_ledger({key: entry})
+            scan.main()
+            scan.main()
+            self.assertEqual(scan.load_ledger()[key]["collected_out"], self.out)
+        rows = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["kind"] for r in rows], ["worker-summary", "tick", "tick"])
+        self.assertEqual(rows[0]["duration_s"], 549)
+        self.assertEqual(rows[0]["attempt"], 1)
+        for action in (*entry["run_actions"], f"commit:{SHA}", f"push:topic@{SHA}", "tests:13/13"):
+            self.assertIn(action, rows[0]["actions"])
 
     def test_caps(self):
         fields = enrich.fields(thought="x" * 5000, commands=[f"cmd{i}" for i in range(60)],
@@ -122,6 +178,19 @@ class LogEventTest(unittest.TestCase):
         event = log_line(self.env, ["--item", "Aethen22/x#1", "--stage", "triage",
                                     "--status", "ok", "--duration", "12", "--worker", "strata"])
         self.assertEqual(set(event), OLD_KEYS)
+
+    def test_serialized_cli_and_transcript_strip_entire_credentials(self):
+        sample = ("Authorization: Bearer harmless-sample\n-----BEGIN PRIVATE KEY-----\n"
+                  "SYNTHETIC PAYLOAD\n-----END PRIVATE KEY-----\nFOO='short value'\n"
+                  "OPENAI_API_KEY=sample-value\nabcdefghijklmnopqrstuvwxyz\n123456789012345678901234")
+        transcript = Path(self.tmp, "report.out")
+        transcript.write_text(TRANSCRIPT.replace("Ready for review.", sample), encoding="utf-8")
+        for args in (["--answer", sample, "--actions", sample, "--commands", sample, "--thought", sample],
+                     ["--transcript", str(transcript)]):
+            event = json.dumps(log_line(self.env, args))
+            self.assertIn("<redacted>", event)
+            for value in ("harmless-sample", "SYNTHETIC", "short value", "sample-value", "abcdefghi", "123456789012345678901"):
+                self.assertNotIn(value, event)
 
     def test_self_report_adds_the_new_fields(self):
         event = log_line(self.env, ["--item", "Aethen22/x#1", "--stage", "coding",

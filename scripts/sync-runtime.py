@@ -761,10 +761,7 @@ def log_drift(item, result, dest_of, progress):
                      "repo_state": repo, "runtime_state": live,
                      "decision": "pending"})
     if rows:
-        os.makedirs(os.path.dirname(progress), exist_ok=True)
-        with open(progress, "a", encoding="utf-8") as fh:
-            for row in rows:
-                fh.write(json_line(row))
+        factory_config.append_progress(progress, "".join(json_line(row) for row in rows))
     return len(rows)
 
 
@@ -885,9 +882,9 @@ def main():
             if result["changed"] else f"unchanged from {result['sha']}")
     if result["marker"] not in ("unchanged", None):
         note = note + f"; marker {result['marker']}"
-    with open(progress, "a", encoding="utf-8") as fh:
-        fh.write(json_line({"ts": datetime.now(timezone.utc).isoformat(), "kind": "sync",
-                            "item": "runtime", "stage": "sync", "status": "ok", "note": note}))
+    factory_config.append_progress(progress, json_line({
+        "ts": datetime.now(timezone.utc).isoformat(), "kind": "sync", "item": "runtime",
+        "stage": "sync", "status": "ok", "note": note}))
     print("synced " + (" ".join(result["changed"]) if result["changed"] else
                        "nothing (runtime already matches the merged default branch)"))
 

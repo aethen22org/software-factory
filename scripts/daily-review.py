@@ -283,6 +283,14 @@ def main():
     p.add_argument("--cleanup", choices=("dry", "apply", "off"), default=None,
                    help="#45 S3: defaults to config cleanup_mode; dry reports counts and writes nothing")
     a = p.parse_args()
+    mode = (a.cleanup or str(cfg.get("cleanup_mode") or "off")).strip().lower()
+    if mode not in ("dry", "apply", "off"):
+        mode = "off"
+    # Refuse before any audit, log, report or cleanup writes, including when a
+    # stage worker inherits both an enabling flag and a future apply default.
+    if mode == "apply" and (not file_hygiene or not file_hygiene.authorized(file_hygiene.resolve(cfg))):
+        print("cleanup blocked: daily/orchestrator authority required", file=sys.stderr)
+        sys.exit(1)
     cutoff = datetime.now(timezone.utc) - timedelta(hours=a.hours)
     events = load(progress)
     recent = []
@@ -374,9 +382,6 @@ def main():
     # File hygiene (#45 S3): retention purge plus cleanup of finished items. Daily path only,
     # never the tick, and computed AFTER the report so the output still describes the day it
     # reviewed. dry reports counts and writes nothing; a failure is reported, never fatal.
-    mode = (a.cleanup or str(cfg.get("cleanup_mode") or "off")).strip().lower()
-    if mode not in ("dry", "apply", "off"):
-        mode = "off"
     if mode == "off":
         print("cleanup off")
     elif file_hygiene is None:
@@ -392,13 +397,14 @@ def main():
             if mode == "apply":
                 event = dict(file_hygiene.cleanup_event(result["counts"], mode),
                              ts=datetime.now(timezone.utc).isoformat())
-                os.makedirs(os.path.dirname(progress), exist_ok=True)
-                with open(progress, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(event, sort_keys=True) + "\n")
+                factory_config.append_progress(progress, json.dumps(event, sort_keys=True) + "\n")
         except Exception as e:                            # noqa: BLE001
             print(f"cleanup failed {type(e).__name__}: {str(e)[:160]}")
 
-    # machine-readable tail for the agent
+    # Explicit previews are read-only. A scheduled report still publishes its
+    # normal health JSON when only the cleanup policy defaults to preview.
+    if a.cleanup == "dry":
+        return
     os.makedirs(os.path.dirname(progress), exist_ok=True)
     json.dump({"window_hours": a.hours, "ticks": len(ticks), "stages": len(stages),
                "health": {k: {"n": v["n"], "fail": v["fail"], "escalated": v["esc"],

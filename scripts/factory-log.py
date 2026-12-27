@@ -150,9 +150,7 @@ def main():
             event["duration_s"] = tx["duration_s"]
     event.update(detail)
     progress = resolve_progress()
-    os.makedirs(os.path.dirname(progress), exist_ok=True)
-    with open(progress, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(event, sort_keys=True) + "\n")
+    factory_config.append_progress(progress, json.dumps(event, sort_keys=True) + "\n")
     print("logged " + json.dumps({k: event[k] for k in ("kind", "item", "stage", "status")}))
 
 

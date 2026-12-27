@@ -607,7 +607,7 @@ class RevisionGateTest(unittest.TestCase):
         self.assertEqual(self.prompt(retry).count(self.NOTES), 1)
         self.labels = [self.WAIT["spec"], scan.APPROVE_SPEC]
         self.entry.update(run_started_at=self.START, lock=None)
-        self.pages[self.COMMENTS].append(self.report("### Spec ready for review"))
+        self.pages[self.COMMENTS].append(self.report("Spec #35 revised\nFull spec and acceptance criteria"))
         approved = {"actor": "Aethen22", "ts": "2026-12-25T23:05:00Z"}
         self.pages[self.EVENTS] = [{"event": "labeled", "label": {"name": scan.APPROVE_SPEC},
                                     "actor": {"login": approved["actor"]}, "created_at": approved["ts"]}]
@@ -619,6 +619,7 @@ class RevisionGateTest(unittest.TestCase):
         self.assertTrue(self.entry["revise_consumed"])
         self.assertEqual(self.entry["scope"], "")
         prompt = self.prompt({**transition, "signal": item["signal"]})
+        self.assertIn("#issuecomment-8078539687", prompt)
         self.assertIn(prose, prompt)
         self.assertNotIn(self.NOTES, prompt)
         self.assertNotIn("revise-spec:", prompt)
@@ -631,7 +632,7 @@ class RevisionGateTest(unittest.TestCase):
             self.entry.update(spec_attempt=1, **prior)
             self.launch()
             self.assertEqual(self.entry["scope"], scope)
-            self.pages[self.COMMENTS] = [self.command, self.report("Spec delivered")]
+            self.pages[self.COMMENTS] = [self.command, self.report("Spec #35 delivered\nThe full spec text")]
             self.check_action("none")
             self.assertTrue(self.entry["revise_consumed"])
             self.assertEqual({k: self.entry[k] for k in prior}, prior)
@@ -659,7 +660,7 @@ class RevisionGateTest(unittest.TestCase):
                                             self.pages[self.COMMENTS]), False)
         self.check_action("revise-spec")          # nothing revised: the request stays live
         self.assertFalse(self.entry["revise_consumed"])
-        self.pages[self.COMMENTS].append(self.report("Spec delivered"))
+        self.pages[self.COMMENTS].append(self.report("Spec #35 revised\nSpec and test plan"))
         self.check_action("none")                 # genuine delivery consumes it
         self.assertTrue(self.entry["revise_consumed"])
 
@@ -686,9 +687,11 @@ class RevisionGateTest(unittest.TestCase):
         self.assertNotIn("second scope line", prompt)
 
         self.launch()                             # the run the delivery report must follow
-        self.pages[self.COMMENTS].append(self.report("Spec delivered"))
+        self.entry.update(spec_local=True, spec_comment="stale")
+        self.pages[self.COMMENTS].append(self.report("Spec #35 revised\nScope, plan and tests"))
         self.check_action("none")
         self.assertTrue(self.entry["revise_consumed"])
+        self.assertEqual(self.entry["spec_comment"], f"{REPO}#35#issuecomment-8078539687")
         self.labels = [self.WAIT["spec"], scan.APPROVE_SPEC]
         self.entry.update(run_started_at=self.START)
         self.pages[self.EVENTS] = [{"event": "labeled", "label": {"name": scan.APPROVE_SPEC},

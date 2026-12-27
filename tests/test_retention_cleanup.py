@@ -5,8 +5,10 @@ Run from the repo root: python -m unittest discover -s tests
 import json
 import os
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest import mock
 
 try:
@@ -66,6 +68,39 @@ class LogRetentionTest(unittest.TestCase):
         hygiene.purge_log(self.l["progress"], 1.0, apply=True)
         self.assertFalse(os.path.exists(self.l["progress"] + ".tmp"))
 
+    def test_second_read_failure_never_replaces_log(self):
+        path = Path(self.l["progress"])
+        before = path.read_bytes()
+        with mock.patch.object(hygiene, "filter_lines", side_effect=[([], 1), OSError("read failed")]), \
+                self.assertRaises(OSError):
+            hygiene.purge_log(path, 1, apply=True)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_appender_arriving_during_replace_writes_to_new_file(self):
+        path = Path(self.l["progress"])
+        started = threading.Event()
+        written = threading.Event()
+        replace = os.replace
+
+        def append():
+            started.set()
+            hygiene.factory_config.append_progress(path, '{"kind":"late"}\n')
+            written.set()
+
+        worker = threading.Thread(target=append)
+
+        def queued(source, destination):
+            worker.start()
+            self.assertTrue(started.wait(3))
+            self.assertFalse(written.wait(.1))
+            replace(source, destination)
+
+        with mock.patch.object(os, "replace", queued):
+            hygiene.purge_log(path, 1, apply=True)
+        worker.join(5)
+        self.assertTrue(written.is_set())
+        self.assertTrue(path.read_text().endswith('{"kind":"late"}\n'))
+
     def test_an_append_between_the_filter_and_the_replace_survives(self):
         """The purge re-reads immediately before os.replace, so a tick appending concurrently
         is not thrown away. Simulated by making the second filter see the appended line."""
@@ -106,18 +141,21 @@ class LedgerAndPendingTest(unittest.TestCase):
             "popped": [], "merges": [], "capped": [], "worktree_cleaned": []}, indent=2))
 
     def _plan(self, apply, pid_state="dead"):
-        with mock.patch.object(hygiene, "item_terminal",
-                               lambda repo, num, entry: (True, "factory:done")
-                               if num == "9" else (False, "issue open")), \
+        # Isolate state transactions; the Git and gh gates run in test_cleanup_gates.
+        def state_only(loc, cfg, key, led, pending):
+            hygiene.eligible(key, led[key], led, pending)
+            return "", None, None, None, None, [], None
+
+        with mock.patch.object(hygiene, "authorized", return_value=True), \
              mock.patch.object(hygiene, "pid_state", lambda pid: pid_state), \
-             mock.patch.object(hygiene, "delete_branches", lambda *a, **k: None), \
-             mock.patch.object(hygiene, "remove_clone", lambda *a, **k: None):
+             mock.patch.object(hygiene, "_prepare", state_only):
             return hygiene.plan(self.l, {"retention_days": 1}, apply=apply)
 
     def test_dry_changes_the_ledger_not_at_all(self):
         before = open(self.l["ledger"], encoding="utf-8").read()
         result = self._plan(False)
-        self.assertEqual(result["counts"]["ledger_purged"], 0)
+        self.assertEqual(result["counts"]["ledger_purged"], 1)
+        self.assertEqual(result["counts"]["pending_purged"], 2)
         self.assertEqual(open(self.l["ledger"], encoding="utf-8").read(), before)
 
     def test_apply_removes_terminal_entries_and_keeps_live_counters(self):
@@ -134,21 +172,46 @@ class LedgerAndPendingTest(unittest.TestCase):
                 write(l["ledger"], json.dumps({f"{REPO}#9": {"phase": "done",
                                                              "merge_sha": "a" * 40, "pid": 7}}))
                 write(l["progress"], json.dumps({"ts": stamp(0), "kind": "tick"}) + "\n")
-                with mock.patch.object(hygiene, "item_terminal", lambda *a: (True, "factory:done")), \
-                     mock.patch.object(hygiene, "pid_state", lambda pid: state), \
-                     mock.patch.object(hygiene, "delete_branches", lambda *a, **k: None):
+                with mock.patch.object(hygiene, "authorized", return_value=True), \
+                     mock.patch.object(hygiene, "pid_state", lambda pid: state):
                     result = hygiene.plan(l, {"retention_days": 1}, apply=True)
                 self.assertEqual(result["counts"]["ledger_purged"], 0)
                 self.assertTrue(os.path.isfile(l["ledger"]))
                 self.assertIn(f"cleanup keep {REPO}#9 pid alive/unknown", result["lines"])
 
     def test_pending_prune_keeps_an_outstanding_handoff(self):
-        removed = hygiene.prune_pending(self.l["state"], [f"{REPO}#9"])
-        pending = json.loads(open(os.path.join(self.l["state"], "pending.json"),
-                                  encoding="utf-8").read())
+        path = Path(self.l["state"], "pending.json")
+        data = hygiene._read(path)
+        data["work"][1]["handoff"] = 4
+        pending, removed = hygiene.prune_pending(data, [f"{REPO}#9"])
         self.assertEqual(removed, 2)
         self.assertEqual([w["key"] for w in pending["work"]], [f"{REPO}#10"])
         self.assertEqual(pending["spawned"], [])
+        for field, values in (("work", {"handoff": 1}), ("work", {"thread_ids": ["F1"]}),
+                              ("spawned", {"pid": 999}),
+                              ("merges", {"windows_pids": [999]})):
+            data = hygiene._read(path)
+            data[field].append({"key": f"{REPO}#9", **values})
+            with mock.patch.object(hygiene, "pid_state", return_value="unknown"), self.assertRaises(hygiene.Keep):
+                hygiene.prune_pending(data, [f"{REPO}#9"])
+
+    def test_new_spawn_before_lock_keeps_both_documents(self):
+        led = hygiene._read(self.l["ledger"])
+        pending = Path(self.l["state"], "pending.json")
+        lock = hygiene.factory_config.file_lock
+
+        def interleave(path, **kw):
+            if Path(path).name == "scan.lock":
+                led[f"{REPO}#9"].update(phase="coding-in-flight", pid=321, coding_attempt=4)
+                hygiene.factory_config.save_json(self.l["ledger"], led)
+                hygiene.factory_config.save_json(pending, {"spawned": [{"key": f"{REPO}#9", "pid": 321}]})
+            return lock(path, **kw)
+
+        with mock.patch.object(hygiene.factory_config, "file_lock", interleave):
+            counts = self._plan(True)["counts"]
+        self.assertEqual(counts["blocked"], 1)
+        self.assertEqual(hygiene._read(self.l["ledger"]), led)
+        self.assertEqual(hygiene._read(pending)["spawned"][0]["pid"], 321)
 
     def test_cleanup_event_carries_the_counts(self):
         event = hygiene.cleanup_event({"files_removed": 3, "blocked": 0}, "apply")

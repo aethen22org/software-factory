@@ -201,14 +201,18 @@ class ForgeryTest(LifecycleTest):
         started = NOW - timedelta(hours=1)
         out = self.footer_file("mid-run.out")
         led = {KEY: self.entry(stage="spec", lock="factory:working-spec",
-                               phase="spec-in-flight", run_started_at=iso(started), run_out=out)}
+                               phase="spec-in-flight", run_started_at=iso(started), run_out=out,
+                               spec_local=True)}
+        report = bot_comment(started + timedelta(minutes=20),
+                             "Spec #1 delivered\nPreserve genuine owner approvals during collection.")
         self.stub_gh([issue_item(1, ["factory:working-spec", SPEC])],
                      events=[labeled(SPEC, "Aethen22", started + timedelta(minutes=30))],
-                     comments=[bot_comment(started + timedelta(minutes=20))])
+                     comments=[dict(report, id=12)])
         self.assertEqual(scan.forged_labels_in_window(CFG_A, REPO, 1, iso(started),
                                                      scan.run_window_end(led[KEY])), [])
         lines, _ = scan.scan_issues(CFG_A, [REPO], led)
         self.assertEqual(lines, [f"{KEY} spec-in-flight collect-spec"])
+        self.assertEqual(led[KEY]["spec_comment"], f"{KEY}#issuecomment-12")
         self.assertNotIn("--remove-label", " ".join(" ".join(c) for c in self.gh_calls))
 
     def test_forged_check_runs_before_the_deliverable_decision(self):

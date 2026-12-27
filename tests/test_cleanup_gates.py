@@ -8,9 +8,13 @@ Run from the repo root: python -m unittest discover -s tests
 """
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest import mock
 
 try:
@@ -23,6 +27,8 @@ ITEM = "aethen22org/other"
 KEY = f"{ITEM}#9"
 BRANCH = "factory-other-9"
 SAFE = "aethen22org-other-9"
+CFG = {"owners": {"org": "aethen22org"}, "retention_days": 1, "cleanup_mode": "dry"}
+ORIGIN = f"https://github.com/{ITEM}"
 
 
 def item_clone(tmp, origin="bare", dirty=False, tracked_spec=False):
@@ -63,7 +69,7 @@ def item_clone(tmp, origin="bare", dirty=False, tracked_spec=False):
     if dirty:
         with open(os.path.join(clone, "uncommitted.txt"), "wb") as fh:
             fh.write(b"wip\n")
-    wt = os.path.join(tmp, "wt-item")
+    wt = os.path.join(tmp, "runs", "wt-" + SAFE)
     if origin == "bare":
         git(clone, "worktree", "add", wt, BRANCH)
     return clone, wt, (bare if origin == "bare" else "")
@@ -105,11 +111,54 @@ def seed(tmp, repo_root, wt, key=KEY, branch=BRANCH, spec_local=True):
     return l, transcript, scratch, spec
 
 
-def run_plan(l, apply, pid_state="dead"):
-    with mock.patch.object(hygiene, "item_terminal", lambda *a: (True, "factory:done")), \
-         mock.patch.object(hygiene, "pid_state", lambda pid: pid_state), \
-         mock.patch.object(hygiene, "repo_open_items", lambda repo: False):
-        return hygiene.plan(l, {"retention_days": 1}, apply=apply)
+@contextmanager
+def offline(pid_state="dead", *, labels=("factory:done",), pulls=None, issues=None,
+            pr=None, reviews=None, inline=None, origin=ORIGIN, push_url=None, refuse=None):
+    """Only the transport is stubbed. Real Git operations target private bare fixtures."""
+    real = subprocess.run
+    calls = []
+
+    def transport(args, **kw):
+        calls.append(args)
+        if args[0] == "gh":
+            if args[1:3] == ["issue", "view"]:
+                result = {"number": int(args[3]), "state": "CLOSED", "labels": [{"name": v} for v in labels]}
+            elif args[1:3] == ["pr", "view"]:
+                assert args[4:6] == ["--repo", ITEM]
+                result = pr
+            else:
+                assert args[1:4] == ["api", "--paginate", "--slurp"]
+                url = args[-1]
+                if "/issues?" in url:
+                    result = issues if issues is not None else [[]]
+                elif "/pulls?" in url:
+                    result = pulls if pulls is not None else [[]]
+                elif url.endswith("/reviews"):
+                    result = [reviews or []]
+                else:
+                    assert url.endswith("/comments")
+                    result = [inline or []]
+            return subprocess.CompletedProcess(args, 0, json.dumps(result))
+        assert args[0] == "git", args
+        if refuse in args:
+            return subprocess.CompletedProcess(args, 1, "", "denied")
+        if "get-url" in args:
+            return subprocess.CompletedProcess(args, 0, (push_url or origin) if "--push" in args else origin)
+        if "ls-remote" in args or "push" in args:
+            root = args[args.index("-C") + 1]
+            assert real(["git", "-C", root, "remote", "get-url", "origin"], capture_output=True,
+                        text=True).stdout.strip().endswith("origin-item.git")
+        return real(args, **kw)
+
+    with mock.patch.object(hygiene, "authorized", return_value=True), \
+         mock.patch.object(hygiene, "pid_state", side_effect=lambda pid: "alive" if pid == 456 else pid_state), \
+         mock.patch.object(subprocess, "run", transport):
+        yield calls
+
+
+def run_plan(l, apply, pid_state="dead", **kwargs):
+    with offline(pid_state, **kwargs):
+        return hygiene.plan(l, CFG, apply=apply)
 
 
 class CleanupGateTest(unittest.TestCase):
@@ -124,7 +173,10 @@ class CleanupGateTest(unittest.TestCase):
                                                    self.transcript, self.scratch, self.spec)}
         branches = git(self.clone, "branch", "--list", BRANCH)
         result = run_plan(self.l, False)
-        self.assertEqual(result["counts"]["files_removed"], 3)
+        self.assertEqual(result["counts"]["files_removed"], 3, result)
+        self.assertEqual(result["counts"]["ledger_purged"], 1)
+        self.assertEqual(result["counts"]["pending_purged"], 1)
+        self.assertEqual(result["counts"]["clones_removed"], 1)
         self.assertEqual(result["counts"]["worktrees_removed"], 1)
         self.assertEqual(result["counts"]["branches_local"], 1)
         self.assertEqual(result["counts"]["branches_remote"], 1)
@@ -134,15 +186,24 @@ class CleanupGateTest(unittest.TestCase):
         self.assertTrue(os.path.isdir(self.wt) and os.path.isdir(self.clone))
 
     def test_apply_removes_worktree_scratch_and_merged_branch(self):
+        # Another live item needs the clone, so both ref deletions can be inspected.
+        led = hygiene._read(self.l["ledger"])
+        led[ITEM + "#95"] = {"phase": "coding-in-flight", "pid": 456, "coding_attempt": 3}
+        hygiene.factory_config.save_json(self.l["ledger"], led)
+        sibling = Path(self.l["runs"], SAFE + "5-coding-1.out")
+        sibling.write_text("live")
+        other = Path(self.l["runs"], SAFE + "-not-a-worker.out")
+        other.write_text("not scratch")
         result = run_plan(self.l, True)
-        self.assertFalse(os.path.exists(self.transcript))
+        self.assertFalse(os.path.exists(self.transcript), result)
+        self.assertTrue(sibling.exists() and other.exists())
         self.assertFalse(os.path.exists(self.scratch))
         self.assertFalse(os.path.exists(self.spec))
         self.assertFalse(os.path.exists(self.wt))
         self.assertEqual(git(self.clone, "branch", "--list", BRANCH), "")
         self.assertEqual(git(self.bare, "for-each-ref", f"refs/heads/{BRANCH}"), "")
         self.assertTrue(os.path.isdir(self.control))       # control plane never deleted
-        self.assertEqual(json.loads(open(self.l["ledger"], encoding="utf-8").read()), {})
+        self.assertEqual(hygiene._read(self.l["ledger"]), {ITEM + "#95": led[ITEM + "#95"]})
         self.assertEqual(result["counts"]["worktrees_removed"], 1)
         self.assertEqual(result["counts"]["branches_remote"], 1)
         self.assertEqual(result["counts"]["branches_local"], 1)
@@ -166,14 +227,38 @@ class CleanupGateTest(unittest.TestCase):
             self.assertEqual(result["counts"]["ledger_purged"], 0)
             self.assertIn(f"cleanup keep {KEY} pid alive/unknown", result["lines"])
 
-    def test_clone_with_github_origin_is_removed(self):
-        tmp = tempfile.mkdtemp(prefix="fsf-gates45-gh-")
-        control = make_repo(tmp)
-        clone, _wt, _bare = item_clone(tmp, origin="github")
-        l, _t, _s, _p = seed(tmp, control, "", branch="")
-        result = run_plan(l, True)
-        self.assertFalse(os.path.isdir(clone))
+    def test_landing_survives_following_tick_until_daily_cleanup(self):
+        scan = hygiene._scan()
+        led = hygiene._read(self.l["ledger"])
+        pr = {"number": 7, "state": "MERGED", "isCrossRepository": False, "headRefName": BRANCH,
+              "headRefOid": git(self.clone, "rev-parse", BRANCH), "baseRefName": "main"}
+        led[KEY].update(phase="await-merge", landing={"pr": 7, "head": pr["headRefOid"]},
+                        repair={"H": "b" * 40}, thread_ids=["F1"])
+        item = {"key": KEY, "repo": ITEM, "number": 9, "action": "resume-landing", "closed": True,
+                "labels": [scan.DONE]}
+
+        def confirmed(cfg, repo, num, entry, snapshot):
+            snapshot.update(pr)
+            return True, 7, True
+
+        # Complete a previously submitted landing without issuing a merge, then
+        # run a fresh idle tick against the persisted state. All GitHub IO is stubbed.
+        with mock.patch.multiple(scan, pr_for_issue=confirmed, run=lambda args: (True, pr),
+                merge_sha=lambda *a: pr["headRefOid"], remove_labels=lambda *a: (True, ""),
+                card_done=lambda *a: ("none", ""), resolve_locations=lambda: (CFG, {}),
+                repo_list=lambda cfg: ([], []), scan_projects=lambda *a: ([], []),
+                closed_issue_numbers=lambda *a: {KEY: "closed"}, LEDGER=self.l["ledger"],
+                STATE=self.l["state"], PROGRESS=self.l["progress"]):
+            self.assertTrue(scan.merge_stage(CFG, item, led)[0])
+            scan.save_ledger(led)
+            scan.main()
+            self.assertEqual(scan.load_ledger()[KEY]["phase"], "terminal")
+            self.assertTrue(Path(self.wt).exists() and Path(self.transcript).exists())
+        result = run_plan(self.l, True, pr=pr, pulls=[[{"state": "closed", "number": 7}]])
+        self.assertFalse(os.path.isdir(self.clone), result)
         self.assertEqual(result["counts"]["clones_removed"], 1)
+        self.assertFalse(os.path.exists(self.wt))
+        self.assertEqual(hygiene._read(self.l["ledger"]), {})
 
     def test_dirty_clone_is_kept(self):
         tmp = tempfile.mkdtemp(prefix="fsf-gates45-dirty-")
@@ -199,34 +284,37 @@ class CleanupGateTest(unittest.TestCase):
         l, _t, _s, _p = seed(tmp, control, "", key=key, branch="")
         with open(os.path.join(l["runs"], f"{safe}-coding-1.out"), "w", encoding="utf-8") as fh:
             fh.write("done\n")
-        result = run_plan(l, True)
-        self.assertIn("cleanup keep-clone software-factory control plane", result["lines"])
+        self.assertEqual(hygiene.resources.remove_clone(l, ITEM, Path(control), "", [], True), 0)
         self.assertTrue(os.path.isdir(control))
-        self.assertEqual(result["counts"]["clones_removed"], 0)
 
     def test_tracked_spec_file_is_never_deleted(self):
-        tmp = tempfile.mkdtemp(prefix="fsf-gates45-tracked-")
-        control = make_repo(tmp)
-        clone, wt, _bare = item_clone(tmp, tracked_spec=True)
-        l, _t, _s, _p = seed(tmp, control, wt, spec_local=False)
-        run_plan(l, True)
-        self.assertTrue(os.path.isfile(os.path.join(clone, "docs", "specs", "issue-9.md")))
+        self.assertEqual(run_plan(self.l, True, refuse="ls-files")["counts"]["blocked"], 1)
+        self.assertTrue(os.path.isfile(self.spec))
+        git(self.wt, "add", "docs/specs/issue-9.md")
+        self.assertEqual(run_plan(self.l, True)["counts"]["worktrees_removed"], 0)
+        self.assertTrue(os.path.isfile(self.spec))
 
     def test_refused_remote_delete_blocks_and_keeps_both_refs(self):
-        real_run = hygiene.run
-
-        def refusal(args, timeout=60):
-            if "push" in args:
-                return False, "approval mode refuses remote writes"
-            return real_run(args, timeout)
-
-        with mock.patch.object(hygiene, "run", refusal):
-            result = run_plan(self.l, True)
-        self.assertEqual(result["counts"]["blocked"], 1)
-        self.assertIn("cleanup blocked remote-branch", "\n".join(result["lines"]))
+        daily = _load("daily45", os.path.join(ROOT, "scripts", "daily-review.py"))
+        with offline(refuse="push") as calls, mock.patch.multiple(daily, file_hygiene=hygiene,
+                resolve_progress=lambda: self.l["progress"], watched_repos=lambda cfg: ([], []),
+                drift_audit=lambda: {"lines": [], "failed": "", "files": []}), \
+                mock.patch.object(hygiene, "resolve", return_value=self.l), \
+                mock.patch.object(daily.factory_config, "find_config", return_value=("", CFG)), \
+                mock.patch.object(sys, "argv", ["daily-review.py", "--cleanup", "apply"]):
+            daily.main()
+        events = [json.loads(row) for row in Path(self.l["progress"]).read_text().splitlines()]
+        self.assertEqual([(r["kind"], r["status"]) for r in events[1:]], [("cleanup", "blocked")])
+        self.assertIn("blocked=1", events[-1]["note"])
+        self.assertIn("branches_local=0", events[-1]["note"])
+        self.assertIn(KEY, hygiene._read(self.l["ledger"]))
+        self.assertTrue(os.path.isdir(self.wt) and os.path.isfile(self.transcript))
+        pushes = [args for args in calls if "push" in args]
+        self.assertEqual(len(pushes), 1)
+        self.assertIn(f"--force-with-lease=refs/heads/{BRANCH}:{git(self.clone, 'rev-parse', BRANCH)}", pushes[0])
         self.assertIn(BRANCH, git(self.bare, "for-each-ref", f"refs/heads/{BRANCH}"))
         self.assertIn(BRANCH, git(self.clone, "branch", "--list", BRANCH))
-        self.assertEqual(result["counts"]["branches_local"], 0)
+        self.assertTrue(os.path.isdir(self.clone))
 
 
 if __name__ == "__main__":

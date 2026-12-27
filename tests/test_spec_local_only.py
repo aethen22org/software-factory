@@ -27,11 +27,16 @@ def iso(hours_ago=0.0):
 
 class ReportContractTest(unittest.TestCase):
     def test_heading_naming_the_item_proves_delivery(self):
-        body = f"Spec #{NUM} delivered (local-only, full text below)\n\n# Spec body\n{BOT}"
+        body = f"Spec #{NUM} delivered (local-only, full text below)\n\n# Spec body and tests\n{BOT}"
         self.assertTrue(scan._revision_report(body, "spec", NUM))
 
     def test_heading_naming_a_different_item_is_not_proof(self):
         self.assertFalse(scan._revision_report(f"Spec #40 delivered\n{BOT}", "spec", NUM))
+
+    def test_links_and_hidden_text_are_not_the_pasted_artifact(self):
+        for stub in ("See docs/specs/issue-45.md", "https://github.com/x/y/issues/45",
+                     "<!-- only a comment -->"):
+            self.assertFalse(scan._revision_report(f"Spec #45 delivered\n{stub}\n{BOT}", "spec", NUM))
 
     def test_negation_and_in_progress_wording_stay_rejected(self):
         self.assertFalse(scan._revision_report(f"Spec revision started; no changes yet.\n{BOT}",
@@ -49,7 +54,7 @@ class ReviseProofTest(unittest.TestCase):
         entry = {"stage": "spec", "run_started_at": iso(1), "branch": "factory-software-factory-45",
                  "spec_local": True, "revise_signal_id": "c1"}
         comments = [{"id": "c2", "created_at": iso(0.5),
-                     "body": f"Spec #{NUM} revised per owner notes\nfull text\n{BOT}"}]
+                     "body": f"Spec #{NUM} revised per owner notes\nfull specification text\n{BOT}"}]
         self.assertTrue(scan.revise_delivered(REPO, NUM, "spec", [], entry, comments))
 
     def test_negation_comment_is_a_complete_miss(self):
@@ -72,10 +77,31 @@ class ReviseProofTest(unittest.TestCase):
 
 
 class DeliveryRecordsTheArtifactTest(unittest.TestCase):
+    def test_collection_revision_and_rerun_require_the_same_fresh_report(self):
+        entry = {"stage": "spec", "run_started_at": iso(1), "spec_local": True}
+        for heading in ("Spec #45 question", "Spec #45 failed", "Spec #4 delivered",
+                        "Factory coding: unrelated", "Spec ready", "Spec #45 delivered?"):
+            rows = [{"id": 1, "created_at": iso(.5), "body": f"{heading}\nA long enough body\n{BOT}"},
+                    {"id": 2, "created_at": iso(.4), "body": f"Spec #45 delivered\n{BOT}"},
+                    {"id": 3, "created_at": iso(2), "body": f"Spec #45 revised\nOld full spec\n{BOT}"}]
+            with self.subTest(heading=heading), mock.patch.object(scan, "gh_json_pages", return_value=(True, rows)):
+                self.assertFalse(scan.stage_delivered({}, REPO, NUM, "spec", [], entry))
+                self.assertFalse(scan.revise_delivered(REPO, NUM, "spec", [], entry, rows))
+                self.assertFalse(scan.rerun_delivered({}, REPO, NUM, "spec", [], entry))
+                self.assertNotIn("spec_comment", entry)
+        with mock.patch.object(scan, "gh_json_pages", return_value=(False, "offline")):
+            self.assertFalse(scan.stage_delivered({}, REPO, NUM, "spec", [], entry))
+            self.assertIsNone(scan.rerun_delivered({}, REPO, NUM, "spec", [], entry))
+
     def test_spec_comment_id_is_stored_for_the_next_stage(self):
-        entry = {"run_started_at": iso(1)}
-        comments = [{"id": "IC_123", "created_at": iso(0.5), "body": f"Spec text\n{BOT}"}]
-        with mock.patch.object(scan, "gh_json_pages", lambda args: (True, comments)):
+        entry = {"run_started_at": iso(1), "spec_local": True}
+        comments = [{"id": "IC_122", "created_at": iso(0.8),
+                     "body": f"Spec #{NUM} delivered\nOriginal scope and tests\n{BOT}"},
+                    {"id": "IC_123", "created_at": iso(0.5),
+                     "body": f"Spec #{NUM} revised\nTest the new scope against docs/specs/issue-12.md\n{BOT}"},
+                    {"id": "IC_124", "created_at": iso(0.1),
+                     "body": f"Spec #{NUM} question\nA later unrelated comment\n{BOT}"}]
+        with mock.patch.object(scan, "gh_json_pages", lambda args, **kw: (True, comments)):
             self.assertTrue(scan.stage_delivered({}, REPO, NUM, "spec", [], entry))
         self.assertEqual(entry["spec_comment"], f"{REPO}#{NUM}#issuecomment-IC_123")
 

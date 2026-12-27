@@ -18,9 +18,55 @@ acceptance, in every module: a config must declare owners or gate_owner.
 
 Stdlib only: yaml is not guaranteed in the interpreter that runs cron scripts.
 """
+import json
 import os
+import tempfile
+from contextlib import contextmanager
 
 MARKER_NAME = "factory-config.yaml"
+
+
+@contextmanager
+def file_lock(path, *, wait=False):
+    """Lock a stable sidecar, not the file that an atomic replace retires."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "a+b") as lock:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield
+
+
+def append_progress(path, text):
+    # Open only after acquiring the lock: even an appender queued during rotation
+    # must write to the replacement, not to an unlinked old inode.
+    with file_lock(os.fspath(path) + ".lock", wait=True):
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(text)
+
+
+@contextmanager
+def atomic_writer(path):
+    directory = os.path.dirname(os.path.abspath(path))
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
+                                     suffix=".tmp", delete=False) as fh:
+        try:
+            yield fh
+            fh.close()  # required before replace on Windows
+            os.replace(fh.name, path)
+        finally:
+            fh.close()
+            if os.path.exists(fh.name):
+                os.unlink(fh.name)
+
+
+def save_json(path, data):
+    with atomic_writer(path) as fh:
+        json.dump(data, fh, indent=2)
 
 # Fallback sync surface (#27 §1) for a config that declares no sync_surface: the two prefixes
 # the factory has always installed, so existing installs keep working and --check output stays

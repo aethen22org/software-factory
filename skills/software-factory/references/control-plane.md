@@ -274,35 +274,42 @@ Ignore inventory: `state/`, `runs/`, `logs/`, `docs/specs/`, `*.tmp`, `__pycache
 because drift is judged against tracked blobs only.
 
 Job-log schema (`scripts/factory-log.py`, one JSON object per line). Core keys: `ts`, `kind`
-(`tick | stage | spawn | prune | proposal | sync | merge | drift | cleanup`), `item`, `stage`,
+(`tick | stage | worker-summary | spawn | prune | proposal | sync | merge | drift | cleanup`), `item`, `stage`,
 `status`, `duration_s`, `worker`, `error`, `note`, `attempt`, `approved_by`, `approved_at`.
 Additive agent detail (#45 S2), omitted when not supplied: `thought` (<= 1200 chars),
 `commands` (<= 40 x 200 chars), `tools` (<= 20, sorted), `answers` (<= 3000 chars),
 `actions` (`label-add:`/`label-remove:`/`gate:`/`commit:`/`push:`/`pr:`/`tests:`/`findings:`/
 `verdict:`), `tool_calls`. Values pass `log_enrich.sanitize()`: credential shapes and
-high-entropy runs become `<redacted>`; a 40-char lowercase hex sha is kept. A worker may self
+token-like runs become `<redacted>`; Git evidence can retain a head, commit or push OID.
+`thought` is a public work summary, never a private reasoning trace. A worker may self
 report with `--thought/--commands/--tools/--answer/--actions/--tool-calls`; the scan extracts
 the same fields from `runs/<key>-<stage>-<n>.out` via `--transcript` or
-`factory-scan.log_progress(event, transcript=...)`.
+`factory-scan.log_progress(event, transcript=...)`. A complete trailing session summary
+produces a `worker-summary` independent of worktree disposal. Only `stage` counts in health.
 
 Config keys: `retention_days` (default 1 — job-log events past the daily review window are
 purged) and `cleanup_mode` (`dry` reports counts and writes nothing, `apply` deletes; unset or
 invalid means `off`, so a fixture config never deletes).
-`daily-review.py --cleanup dry|apply|off` overrides the config value for that run.
+`daily-review.py --cleanup dry|apply|off` overrides the config value for that run. An explicit
+dry preview also suppresses `daily-report.json`; normal scheduled reports still publish it.
+Apply requires `FACTORY_DAILY=1` or `FACTORY_ORCHESTRATOR=1`. `FACTORY_STAGE_WORKER`,
+a worker cwd or a worker script location overrides both grants and refuses before any writes.
 
 Cleanup gates (`scripts/file_hygiene.py`, daily/orchestrator path only):
-- terminal: `factory:done`, or CLOSED with `merge_sha`, or ledger phase `done/terminal/merged`
-  with `merge_sha`, or card `Status = Done`; a non-MERGED PR keeps the item.
-- finished: every recorded pid (`pid`, `<stage>_pid`, `attempt_pids`) probes dead. `alive` or
-  `unknown` keeps the item, its worktree, scratch files and branches.
-- files: `runs/<safe>-*.out` and `state/<safe>-*` scratch; `ledger.json`, `pending.json` and
-  `runtime-interim.md` are never swept. A spec file is deleted only when `git ls-files
-  --error-unmatch` says it is untracked.
-- clone: origin matches `owner/repo`, `git status --porcelain` empty, no open factory item in
-  that repo, and never `repo_root`.
-- branches: local `git branch -D` and remote `git push origin --delete` only for a proven
-  merged branch, never the default branch. The remote write is attempted first; if it is
-  refused the run logs `blocked` and BOTH refs stay. A stage worker never performs it.
+- terminal: fresh CLOSED issue with `factory:done` or terminal ledger plus `merge_sha`, or a
+  fresh matching project card with Status Done. Never clean a locked, blocked, escalated,
+  unresolved, uncollected or landing item. Keep pending handoffs and their worker evidence.
+- finished: require recorded pids, all dead, including attempts, Windows children and pending
+  records. Keep terminal inventory through subsequent ticks. Recheck under `scan.lock` and
+  skip changes since planning. Progress append and rotation share a separate sidecar lock.
+- files: exact item slug, stage and recognized scratch suffix only. Remove only a registered
+  `runs/wt-<safe>` via Git, never an arbitrary directory. Check its spec against the index
+  and HEAD; never guess a same-number control-plane path.
+- clone: exact fetch and push origin, clean status, no unmerged work, other worktrees, active
+  ledger peers or paginated open factory items. Never remove the control plane.
+- branches: verify PR identity, review evidence, remote default and each tip independently.
+  Use the checked remote OID as a deletion lease and compare-and-delete the local ref.
+  A refused push logs `blocked`, keeps both refs, clone and retry record, and is never rerouted.
 - one `kind=cleanup` job-log event per run carrying the counts
   (`logs_purged, ledger_purged, pending_purged, files_removed, worktrees_removed,
   clones_removed, branches_local, branches_remote, blocked, kept`).
@@ -313,4 +320,5 @@ run_started_at`. `_revision_report()` accepts a heading naming the item and reje
 naming a different one; the #38 F1 negation guard stays. The commit-on-`docs/specs/` source is
 kept only for legacy entries (`entry.spec_local` unset, set by `worker_prompt()` for a spec run).
 `worker_prompt()` puts the local file path in `spec` only when it exists in the worktree and
-always sets `spec_comment`; `stage_delivered("spec")` records the delivering comment id there.
+always sets `spec_comment`. Collection, revision, rerun and direct approval bind the newest
+fresh, item-bound report with a substantive body; a mere status line is never a local spec.

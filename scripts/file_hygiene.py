@@ -1,468 +1,379 @@
 #!/usr/bin/env python3
-"""File hygiene (#45 S3/S4): job-log retention and automatic cleanup of finished items.
-
-Called from daily-review.py (the 9am job / orchestrator) only. The tick never runs it:
-deletion is destructive and the monitor digest must stay byte-stable (#23 C6).
-
-Every gate fails safe - KEEP unless the condition is positively proven:
-  terminal   factory:done label, or CLOSED with merge_sha, or a ledger phase
-             done/terminal/merged with merge_sha, or card_status == "Done"
-  finished   every recorded pid probes dead; ALIVE or UNKNOWN keeps the item
-             (probe_pid semantics from factory-scan.py, #16/#23)
-  readable   an unreadable label, PR-state or open-item read keeps the item
-  clone      origin matches owner/repo, porcelain empty, repo has no open factory item
-  remote     a refused remote delete is reported blocked and leaves BOTH refs standing
-  control plane repo_root is never deleted, and a tracked spec file is never removed.
-
-Nothing raises: a failed step is reported and skipped. Output lines carry no timestamps and
-are sorted by the caller, so the daily report diffs cleanly.
-"""
+"""Daily-only retention and cleanup. An unproved or failed operation keeps its inventory."""
+import importlib.util
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import factory_config                                 # noqa: E402
-import log_enrich                                     # noqa: E402
-
-_STATE_KEEP = {"ledger.json", "pending.json", "runtime-interim.md"}
-_TERMINAL_PHASES = {"done", "terminal", "merged"}
+import cleanup_git as resources                        # noqa: E402
+import factory_config                                  # noqa: E402
+from cleanup_git import Blocked, Keep, canonical, direct  # noqa: E402
 
 
+@lru_cache(maxsize=1)
 def _scan():
-    """factory-scan.py beside us, for probe_pid. Loaded lazily: the tick never imports this
-    module, and a partial install must not take the daily review down."""
-    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "factory-scan.py")
+    path = Path(__file__).with_name("factory-scan.py")
     try:
-        import importlib.util
         spec = importlib.util.spec_from_file_location("factory_scan_hygiene", path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
-    except Exception:                                   # noqa: BLE001
+    except (ImportError, OSError):
         return None
 
 
-def run(args, timeout=60):
-    """Subprocess -> (ok, stdout-or-message). Never raises."""
-    try:
-        p = subprocess.run(args, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout)
-    except Exception as e:                              # noqa: BLE001
-        return False, f"{type(e).__name__}: {e}"
-    if p.returncode != 0:
-        return False, (p.stderr or p.stdout).strip()[:300]
-    return True, (p.stdout or "").strip()
-
-
-def pid_state(pid):
-    """'dead' | 'alive' | 'unknown'. An unprobeable pid is 'unknown', which keeps the item."""
-    scan = _scan()
-    if scan is None:
-        return "unknown"
-    state, _reason = scan.probe_pid(pid)
-    dead = getattr(scan, "PROBE_DEAD", "dead")
-    alive = getattr(scan, "PROBE_ALIVE", "alive")
-    return "dead" if state == dead else ("alive" if state == alive else "unknown")
-
-
 def resolve(cfg=None):
-    """Locations with the documented precedence: env -> config paths: -> derived. -> dict."""
+    """Use the scan's exact paths, including its state directory and lock."""
     if cfg is None:
-        _path, cfg = factory_config.find_config(__file__)
-    cfg = cfg if isinstance(cfg, dict) else {}
-    block = cfg.get("paths")
-    block = block if isinstance(block, dict) else {}
-    derived = factory_config.derived_repo_root(__file__)
-    local_root = cfg.get("local_root") or derived
-    try:
-        repo = factory_config._expand(block.get("repo_root") or "", {"local_root": local_root})
-    except Exception:                                   # noqa: BLE001
-        repo = ""
-    repo = os.environ.get("FACTORY_REPO") or repo or derived
-
-    def child(key, tail):
-        try:
-            value = factory_config._expand(block.get(key) or "",
-                                           {"local_root": local_root, "repo_root": repo})
-        except Exception:                               # noqa: BLE001
-            value = ""
-        return value or os.path.join(repo, *tail)
-
-    return {"repo_root": repo, "local_root": local_root,
-            "config": os.environ.get("FACTORY_CONFIG") or block.get("config")
-                      or os.path.join(repo, "config.yaml"),
-            "ledger": os.environ.get("FACTORY_LEDGER") or child("ledger", ("state", "ledger.json")),
-            "progress": os.environ.get("FACTORY_PROGRESS")
-                        or child("progress", ("logs", "progress.jsonl")),
-            "state": child("state", ("state",)),
-            "runs": child("runs", ("runs",))}
+        _, cfg = factory_config.find_config(__file__)
+    scan = _scan()
+    if not scan:
+        raise Blocked("scan module missing")
+    return scan._resolve_paths(cfg)
 
 
-def load_json(path, default):
-    if not os.path.isfile(path):
-        return default
-    try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            return json.load(fh)
-    except (OSError, json.JSONDecodeError):
-        return default
-
-
-def save_atomic(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2)
-    os.replace(tmp, path)
+def authorized(loc):
+    """A stage worker is never a cleanup principal, even with inherited flags."""
+    if os.environ.get("FACTORY_STAGE_WORKER"):
+        return False
+    runs = Path(loc["runs"]).resolve()
+    for path in (Path(__file__).resolve(), Path.cwd().resolve()):
+        if path == runs or runs in path.parents or any(
+                p.name.lower().startswith("wt-") and p.parent.name.lower() == "runs"
+                for p in (path, *path.parents)):
+            return False
+    return any(os.environ.get(key) == "1" for key in ("FACTORY_ORCHESTRATOR", "FACTORY_DAILY"))
 
 
 def retention_days(cfg):
     try:
         days = float((cfg or {}).get("retention_days"))
     except (TypeError, ValueError):
-        days = 1.0
+        return 1.0
     return days if days > 0 else 1.0
 
 
 def filter_lines(progress, cutoff):
-    """(kept, dropped). An unparsable or undated line is KEPT - never delete evidence you
-    cannot date. Reads fresh every call so a concurrent append is not lost."""
+    """Keep undatable evidence. Never turn a failed read into an empty replacement."""
     kept, dropped = [], 0
-    try:
-        lines = open(progress, encoding="utf-8", errors="replace").read().splitlines()
-    except OSError:
-        return [], 0
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            ts = datetime.fromisoformat(str(json.loads(line).get("ts", "")))
-        except (json.JSONDecodeError, ValueError, TypeError):
-            kept.append(line)
-            continue
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=timezone.utc)
-        if ts >= cutoff:
-            kept.append(line)
-        else:
-            dropped += 1
+    with open(progress, encoding="utf-8") as fh:
+        for line in fh:
+            try:
+                ts = datetime.fromisoformat(str(json.loads(line).get("ts", "")))
+            except (AttributeError, ValueError, TypeError):
+                kept.append(line)
+                continue
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if ts >= cutoff:
+                kept.append(line)
+            else:
+                dropped += 1
     return kept, dropped
 
 
-def purge_log(progress, days, apply=True):
-    """Drop events older than `days`; dry runs report without writing. The filter is re-run
-    immediately before the atomic replace so an append from the tick survives. -> (kept, dropped)."""
-    if not os.path.isfile(progress):
+def purge_log(progress, days, apply=False):
+    progress = direct(progress)
+    if not progress.exists():
         return 0, 0
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     kept, dropped = filter_lines(progress, cutoff)
     if apply and dropped:
-        kept, dropped = filter_lines(progress, cutoff)      # fresh read, right before replace
-        try:
-            tmp = progress + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write("\n".join(kept) + "\n")
-            os.replace(tmp, progress)
-        except OSError:
-            return len(kept), 0
+        with factory_config.file_lock(str(progress) + ".lock", wait=True):
+            kept, dropped = filter_lines(progress, cutoff)
+            if dropped:
+                with factory_config.atomic_writer(progress) as fh:
+                    fh.writelines(kept)
     return len(kept), dropped
 
 
 def split_key(key):
-    """'owner/repo#num' -> (repo, num); a card key -> ('', '')."""
-    if "#" in key:
-        repo, _, num = key.partition("#")
-        return repo, num
-    return "", ""
+    match = re.fullmatch(r"([\w-]+/[\w.-]+)#([1-9]\d*)", key)
+    if match:
+        return match.groups()
+    if re.fullmatch(r"project:[\w-]+/\d+/card/[\w-]+", key):
+        return "", ""
+    raise Keep("unknown item key")
+
+
+def pid_state(pid):
+    scan = _scan()
+    if not scan or type(pid) is not int or pid <= 0:
+        return "unknown"
+    return "dead" if scan.probe_pid(pid)[0] == scan.PROBE_DEAD else "live or unknown"
 
 
 def pids(entry):
-    out = []
-    if isinstance(entry.get("pid"), int):
-        out.append(entry["pid"])
-    for key, value in entry.items():
-        if key.endswith("_pid") and isinstance(value, int):
-            out.append(value)
-    for group in ("attempt_pids", "apids"):
-        block = entry.get(group)
-        if isinstance(block, dict):
-            out += [v for v in block.values() if isinstance(v, int)]
+    out = [v for k, v in entry.items() if k == "pid" or k.endswith("_pid")]
+    for group in ("attempt_pids", "apids", "windows_pids", "pids"):
+        values = entry.get(group, [])
+        if isinstance(values, dict):
+            values = list(values.values())
+        out.extend(values if isinstance(values, list) else [None])
     return out
 
 
-def in_flight(entry):
-    """True when any recorded pid is alive or unknown. Dead-only means finished."""
-    return any(pid_state(p) != "dead" for p in pids(entry))
+def in_flight(entry, *, require_pid=True):
+    found = pids(entry)
+    return (require_pid and not found) or any(type(p) is not int or p <= 0 or pid_state(p) != "dead"
+                                            for p in found)
 
 
 def item_terminal(repo, num, entry):
-    """-> (True|False, reason). Fail-closed: an unreadable GitHub read is False (keep)."""
-    if entry.get("merge_sha") and str(entry.get("phase") or "").lower() in _TERMINAL_PHASES:
-        return True, "merged"
-    if str(entry.get("card_status") or "").lower() == "done":
-        return True, "card done"
-    if repo and num:
-        ok, data = run(["gh", "issue", "view", str(num), "--repo", repo,
-                        "--json", "labels,state"])
-        if not ok or not isinstance(data, dict):
-            return False, "labels unreadable"
-        names = {l.get("name") for l in (data.get("labels") or []) if isinstance(l, dict)}
-        if "factory:done" in names:
-            return True, "factory:done"
-        if data.get("state") != "CLOSED":
-            return False, "issue open"
-        pr = entry.get("pr")
-        if pr:
-            ok, pdata = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "state"])
-            if not ok or not isinstance(pdata, dict):
-                return False, "pr state unreadable"
-            if pdata.get("state") != "MERGED":
-                return False, "pr not merged"
-        if entry.get("merge_sha"):
-            return True, "closed+merge_sha"
-        return False, "closed without merge proof"
-    return False, "no issue to read"
+    data = resources.gh(["issue", "view", num, "--repo", repo, "--json", "number,state,labels"])
+    labels = resources.labels(data)
+    if (data.get("number") != int(num) or data.get("state") != "CLOSED"
+            or any(label.startswith("factory:working-") for label in labels)
+            or labels.intersection({"factory:blocked", "factory:escalated", "factory:review",
+                                    "factory:ready-to-merge"})):
+        raise Keep("issue active or locked")
+    if "factory:done" not in labels and not (entry.get("phase") == "terminal" and
+                                             re.fullmatch("[0-9a-f]{40}", entry.get("merge_sha") or "")):
+        raise Keep("terminal proof missing")
 
 
-def posix(path):
-    return str(path).replace("\\", "/")
+def card_terminal(key, cfg):
+    org, project, _, cid = key[len("project:"):].split("/")
+    scan = _scan()
+    if not scan or org != (cfg.get("owners") or {}).get("org"):
+        raise Keep("unknown project")
+    ok, result = scan.graphql('{ node(id: "%s") { ... on ProjectV2Item { id isArchived '
+                              'project { number owner { ... on Organization { login } } } '
+                              'status: fieldValueByName(name: "Status") { '
+                              '... on ProjectV2ItemFieldSingleSelectValue { name } } } } }' % cid)
+    if not ok or not isinstance(result, dict) or result.get("errors"):
+        raise Blocked("card unreadable")
+    data = result.get("data")
+    node = data.get("node") if isinstance(data, dict) else None
+    board = node.get("project") if isinstance(node, dict) else None
+    if (not isinstance(board, dict) or not isinstance(board.get("owner"), dict)
+            or not isinstance(node.get("status"), dict)):
+        raise Blocked("card status unreadable")
+    if (node.get("id") != cid or node.get("isArchived") is not False or board.get("number") != int(project)
+            or board["owner"].get("login") != org or node["status"].get("name") != "Done"):
+        raise Keep("card not done")
+
+
+def _safe(key):
+    return re.sub(r"[^A-Za-z0-9._-]", "-", key)
 
 
 def scratch_files(loc, safe):
-    """runs/<safe>-*.out and state/<safe>-* scratch for one item; shared state files kept."""
-    found = []
-    for directory in (loc["runs"], loc["state"]):
-        if not os.path.isdir(directory):
+    """Match complete names; a prefix, a suffix or a bare issue number isn't ownership."""
+    stage = r"(?:triage|spec|coding|review|review-recheck|adversary)"
+    shapes = {"runs": rf"{stage}-[1-9]\d*\.out",
+              "state": rf"{stage}-[\w.-]+\.(?:stamp|md|pid|prompt)"}
+    for directory, shape in shapes.items():
+        folder = direct(loc[directory])
+        if not folder.exists():
             continue
-        for name in sorted(os.listdir(directory)):
-            if name in _STATE_KEEP or name.endswith(".tmp"):
+        for path in folder.iterdir():
+            if not re.fullmatch(re.escape(safe) + "-" + shape, path.name) or not direct(path).is_file():
                 continue
-            path = os.path.join(directory, name)
-            if os.path.isfile(path) and name.startswith(safe):
-                found.append(posix(path))
-    return found
+            if path.suffix == ".pid":
+                raw = path.read_text(encoding="utf-8").strip()
+                if not raw.isdecimal() or pid_state(int(raw)) != "dead":
+                    raise Keep("scratch pid live or unknown")
+            yield path
 
 
-def local_specs(loc, wt, num):
-    """Untracked docs/specs/issue-<n>.md in the item worktree. Never a tracked file."""
-    root = wt if wt and os.path.isdir(wt) else loc["repo_root"]
-    if not root or not os.path.isdir(root):
-        return []
-    target = os.path.join(root, "docs", "specs", f"issue-{num}.md")
-    if not os.path.isfile(target):
-        return []
-    ok, _out = run(["git", "-C", root, "ls-files", "--error-unmatch",
-                    f"docs/specs/issue-{num}.md"])
-    return [] if ok else [posix(target)]
-
-
-def default_branch(root):
-    ok, ref = run(["git", "-C", root, "symbolic-ref", "refs/remotes/origin/HEAD"])
-    if ok and ref.startswith("refs/remotes/"):
-        return ref[len("refs/remotes/"):]
-    return "origin/main"
-
-
-def branch_merged(root, branch, entry):
-    """True only on positive proof: a MERGED PR, or a tip that is an ancestor of the default."""
-    pr = entry.get("pr")
-    if pr:
-        ok, data = run(["gh", "pr", "view", str(pr), "--json", "state"])
-        if ok and isinstance(data, dict) and data.get("state") == "MERGED":
-            return True
-    ok, _ = run(["git", "-C", root, "merge-base", "--is-ancestor", branch, default_branch(root)])
-    return ok
-
-
-def delete_branches(root, branch, entry, counts, lines, apply):
-    """Delete a proven-merged branch. Remote first: a refused remote write leaves BOTH refs."""
-    if not branch or branch == default_branch(root) or branch in ("main", "master"):
-        lines.append(f"cleanup keep-branch {branch} default")
-        return
-    if not branch_merged(root, branch, entry):
-        lines.append(f"cleanup keep-branch {branch} not merged")
-        return
-    if not apply:
-        counts["branches_local"] += 1
-        counts["branches_remote"] += 1
-        return
-    ok, ref = run(["git", "-C", root, "ls-remote", "origin", f"refs/heads/{branch}"])
-    if ok and ref.strip():
-        ok, msg = run(["git", "-C", root, "push", "origin", "--delete", f"refs/heads/{branch}"])
-        if not ok:
-            counts["blocked"] += 1
-            lines.append(f"cleanup blocked remote-branch {branch} {log_enrich.sanitize(msg, 120)}")
-            return                                  # R2: never reroute a refused write
-        counts["branches_remote"] += 1
-    ok, msg = run(["git", "-C", root, "branch", "-D", branch])
-    if ok:
-        counts["branches_local"] += 1
-    else:
-        lines.append(f"cleanup branch-fail {branch} {log_enrich.sanitize(msg, 120)}")
-
-
-def repo_open_items(repo):
-    """True when the repo still has an open factory item, or the read is unreadable."""
-    ok, data = run(["gh", "issue", "list", "--repo", repo, "--state", "open", "--json", "labels"])
-    if not ok or not isinstance(data, list):
-        return True
-    return any(isinstance(l, dict) and str(l.get("name") or "").startswith("factory:")
-               for d in data for l in (d.get("labels") or []))
-
-
-def _rmtree(path):
-    """Remove a git clone/worktree on Windows: git writes read-only object files, so clear the
-    flag first. -> bool (False means it is still there)."""
+def _read(path):
     try:
-        for root, dirs, files in os.walk(path):
-            for name in files:
-                try:
-                    os.chmod(os.path.join(root, name), 0o600)
-                except OSError:
-                    pass
-        shutil.rmtree(path, ignore_errors=True)
-    except OSError:
-        pass
-    return not os.path.exists(path)
+        with direct(path).open(encoding="utf-8") as fh:
+            obj = json.load(fh)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(obj, dict):
+        raise Blocked("bad state file")
+    return obj
 
 
-def remove_clone(loc, repo, counts, lines, apply):
-    """Delete C:/github/<repo-name> only when nothing in that repo is still factory-live."""
-    name = repo.split("/")[1] if "/" in repo else repo
-    path = os.path.join(loc["local_root"], name)
-    if os.path.normcase(os.path.normpath(path)) == os.path.normcase(os.path.normpath(loc["repo_root"])):
-        lines.append(f"cleanup keep-clone {name} control plane")
-        return
-    if not os.path.isdir(path):
-        return
-    ok, url = run(["git", "-C", path, "remote", "get-url", "origin"])
-    if not ok or not re.search(rf"github\.com[:/]{re.escape(repo)}(?:\.git)?", url or "", re.I):
-        lines.append(f"cleanup keep-clone {name} origin mismatch")
-        return
-    ok, status = run(["git", "-C", path, "status", "--porcelain"])
-    if not ok or status.strip():
-        lines.append(f"cleanup keep-clone {name} dirty")
-        return
-    if repo_open_items(repo):
-        lines.append(f"cleanup keep-clone {name} open factory items")
-        return
-    if apply:
-        if not _rmtree(path):
-            lines.append(f"cleanup clone-fail {name}")
-            return
-    counts["clones_removed"] += 1
+def _pending_key(row):
+    if isinstance(row, str):
+        return row
+    if not isinstance(row, dict) or not isinstance(row.get("key"), str):
+        raise Blocked("invalid pending record")
+    return row["key"]
 
 
-def clone_root(loc, repo):
-    """The clone an item's branches and worktrees live in (never the control plane unless it IS
-    the item repo). -> path string."""
-    name = repo.split("/")[1] if "/" in repo else ""
-    if not name:
-        return loc["repo_root"]
-    path = os.path.join(loc["local_root"], name)
-    return path if os.path.isdir(path) else loc["repo_root"]
+def _pending(pending, key):
+    for field in ("work", "spawned", "capped", "worktree_cleaned", "merges", "popped"):
+        rows = pending.get(field, [])
+        if not isinstance(rows, list):
+            raise Blocked("pending records unreadable")
+        for row in rows:
+            if _pending_key(row) != key:
+                continue
+            if isinstance(row, dict) and ("handoff" in row or row.get("lock") or row.get("landing")
+                                          or row.get("thread_ids") or row.get("unresolved")
+                                          or in_flight(row, require_pid=False)):
+                raise Keep("outstanding handoff or pending pid")
+            yield field, row
+
+
+def prune_pending(pending, finished):
+    """Return a new document and projected count, shared by preview and commit."""
+    result = dict(pending)
+    removed = 0
+    for key in finished:
+        for field in {field for field, _ in _pending(pending, key)}:
+            rows = result[field]
+            result[field] = [row for row in rows if _pending_key(row) != key]
+            removed += len(rows) - len(result[field])
+    return result, removed
+
+
+def eligible(key, entry, led, pending):
+    if in_flight(entry):
+        raise Keep("pid alive/unknown")
+    if (entry.get("phase") in ("blocked", "escalated", "await-merge") or
+            (not key.startswith("project:") and str(entry.get("phase")).endswith("-in-flight")) or
+            any(entry.get(k) for k in ("landing", "lock", "thread_ids", "unresolved", "head_rewrite",
+                                      "duplicate_pid", "duplicate_count", "repair", "handoff"))):
+        raise Keep("outstanding work")
+    if entry.get("run_out") and entry.get("collected_out") != entry["run_out"]:
+        raise Keep("uncollected run")
+    list(_pending(pending, key))
+    for other in led:
+        if other != key and _safe(other).casefold() == _safe(key).casefold():
+            raise Keep("ambiguous scratch key")
+
+
+def _prepare(loc, cfg, key, led, pending):
+    entry = led[key]
+    eligible(key, entry, led, pending)
+    repo, num = split_key(key)
+    root = None
+    if repo:
+        owners = (cfg.get("owners") or {}).values()
+        if repo.split("/")[0].casefold() not in {str(o).casefold() for o in owners}:
+            raise Keep("unwatched owner")
+        item_terminal(repo, num, entry)
+        root = resources.clone_root(loc, repo)
+    else:
+        card_terminal(key, cfg)
+    owner, wt = resources.worktree(loc, entry, _safe(key), root, _scan())
+    spec = resources.local_spec(wt, num)
+    files = sorted(scratch_files(loc, _safe(key)))
+    protected = {canonical(e[f]) for k, e in led.items() if k != key
+                 for f in ("run_out", "worktree") if e.get(f)}
+    if any(canonical(path) in protected for path in [*files, wt] if path):
+        raise Keep("resource referenced by another item")
+    refs = None
+    if repo:
+        expected = f"factory-{repo.split('/')[1]}-{num}"
+        branch = entry.get("branch") or expected
+        if branch != expected or any(k != key and e.get("branch") == branch and
+                                     k.casefold().startswith(repo.casefold() + "#") for k, e in led.items()):
+            raise Keep("branch ownership ambiguous")
+        refs = resources.branch_plan(root, repo, branch, entry, wt, _scan())
+    return repo, root, owner, wt, spec, files, refs
+
+
+def _execute(candidate, counts, apply):
+    repo, root, owner, wt, spec, files, refs = candidate
+    if refs:
+        ref, local, remote, base = refs
+        if apply:
+            resources.verify_origin(root, repo)
+        counts["branches_remote"] += resources.delete_remote(root, ref, remote, apply)
+    if wt:
+        if apply:
+            resources.git(owner, "worktree", "remove", "--force", str(wt))
+            if wt.exists():
+                raise Blocked("worktree remains")
+        counts["worktrees_removed"] += 1
+        counts["files_removed"] += int(spec is not None)
+    if refs:
+        counts["branches_local"] += resources.delete_local(root, ref, local, apply)
+    for path in files:
+        if apply:
+            direct(path).unlink()
+        counts["files_removed"] += 1
 
 
 def plan(loc, cfg, apply=False):
-    """Report first, delete second. -> {"counts": {...}, "lines": [...]}."""
-    counts = {"logs_purged": 0, "ledger_purged": 0, "pending_purged": 0, "files_removed": 0,
-              "worktrees_removed": 0, "clones_removed": 0, "branches_local": 0,
-              "branches_remote": 0, "blocked": 0, "kept": 0}
+    """Prepare without holding up the tick. Revalidate under its lock before writes."""
+    counts = dict.fromkeys(("logs_purged", "ledger_purged", "pending_purged", "files_removed",
+                            "worktrees_removed", "clones_removed", "branches_local",
+                            "branches_remote", "blocked", "kept"), 0)
     lines = []
-    days = retention_days(cfg)
-    kept, dropped = purge_log(loc["progress"], days, apply)
-    counts["logs_purged"] = dropped
-    lines.append(f"cleanup log-retention days={days:g} kept={kept} purged={dropped}")
+    result = {"counts": counts, "lines": lines}
 
-    led = load_json(loc["ledger"], {})
-    if not isinstance(led, dict):
-        led = {}
-    finished = []
-    for key in sorted(led):
-        entry = led.get(key) or {}
-        repo, num = split_key(key)
-        terminal, reason = item_terminal(repo, num, entry)
-        if terminal is not True:
-            counts["kept"] += 1
-            lines.append(f"cleanup keep {key} {reason}")
-            continue
-        if in_flight(entry):
-            counts["kept"] += 1
-            lines.append(f"cleanup keep {key} pid alive/unknown")
-            continue
-        safe = re.sub(r"[^A-Za-z0-9._-]", "-", key)
-        wt = entry.get("worktree")
-        root = clone_root(loc, repo)
-        files = scratch_files(loc, safe)
-        specs = local_specs(loc, wt, num)
-        counts["files_removed"] += len(files) + len(specs)
-        if wt and os.path.exists(wt):
-            counts["worktrees_removed"] += 1
-        branch = entry.get("branch") or (f"factory-{repo.split('/')[1]}-{num}" if repo and num else "")
-        if apply:
-            for path in files + specs:
+    def failed(key, exc):
+        blocked = not isinstance(exc, Keep) or isinstance(exc, Blocked)
+        counts["blocked" if blocked else "kept"] += 1
+        reason = str(exc) if isinstance(exc, Keep) else type(exc).__name__
+        lines.append(f"cleanup {'blocked' if blocked else 'keep'} {key} {reason}")
+
+    if apply and not authorized(loc):
+        failed("apply", Blocked("daily/orchestrator authority required"))
+        return result
+    try:
+        days = retention_days(cfg)
+        kept, dropped = purge_log(loc["progress"], days, apply)
+        counts["logs_purged"] = dropped
+        lines.append(f"cleanup log-retention days={days:g} kept={kept} purged={dropped}")
+        pending_path = Path(loc["state"], "pending.json")
+        led, pending = _read(loc["ledger"]), _read(pending_path)
+        if not all(isinstance(e, dict) for e in led.values()):
+            raise Blocked("invalid ledger")
+        prepared = {}
+        for key in sorted(led):
+            try:
+                prepared[key] = _prepare(loc, cfg, key, led, pending)
+            except (Keep, OSError, TypeError, ValueError) as exc:
+                failed(key, exc)
+        if not prepared:
+            return result
+        lock = factory_config.file_lock(Path(loc["state"], "scan.lock")) if apply else nullcontext()
+        with lock:
+            if apply and (led != _read(loc["ledger"]) or pending != _read(pending_path)):
+                raise Blocked("scan state changed; retry next run")
+            finished = set()
+            for key, candidate in prepared.items():
                 try:
-                    os.remove(path)
-                except OSError:
-                    lines.append(f"cleanup file-fail {path}")
-            if wt and os.path.exists(wt):
-                ok, msg = run(["git", "-C", loc["repo_root"], "worktree", "remove", "--force", wt])
-                if not ok and root != loc["repo_root"]:
-                    ok, msg = run(["git", "-C", root, "worktree", "remove", "--force", wt])
-                if not ok:
-                    _rmtree(wt)
-                if os.path.exists(wt):
-                    counts["worktrees_removed"] -= 1
-                    lines.append(f"cleanup worktree-fail {key} {log_enrich.sanitize(msg, 120)}")
-        # Branch deletion comes AFTER the worktree is gone: git refuses to drop a branch that a
-        # live worktree still has checked out.
-        if branch:
-            delete_branches(root, branch, entry, counts, lines, apply)
-        finished.append(key)
-
-    if apply and finished:
-        remain = {k: v for k, v in led.items() if k not in finished}
-        counts["ledger_purged"] = len(led) - len(remain)
-        if counts["ledger_purged"]:
-            save_atomic(loc["ledger"], remain)
-        counts["pending_purged"] = prune_pending(loc["state"], finished)
-    for repo in sorted({r for r, _ in (split_key(k) for k in finished)}):
-        remove_clone(loc, repo, counts, lines, apply)
-    return {"counts": counts, "lines": lines}
-
-
-def prune_pending(state_dir, finished):
-    """Drop records for items that are done. The file itself is never deleted."""
-    path = os.path.join(state_dir, "pending.json")
-    pending = load_json(path, {})
-    if not isinstance(pending, dict):
-        return 0
-    removed = 0
-    for field in ("work", "spawned", "capped", "worktree_cleaned", "merges", "popped"):
-        rows = pending.get(field)
-        if not isinstance(rows, list):
-            continue
-        keep = []
-        for row in rows:
-            key = row.get("key") if isinstance(row, dict) else row
-            if key in finished:
-                removed += 1
-            else:
-                keep.append(row)
-        pending[field] = keep
-    if removed:
-        save_atomic(path, pending)
-    return removed
+                    if apply:
+                        # Re-probe pids, labels, pending work, paths, PR and OIDs;
+                        # never execute a stale preview after waiting for the lock.
+                        if candidate != _prepare(loc, cfg, key, led, pending):
+                            raise Blocked("item evidence changed")
+                    _execute(candidate, counts, apply)
+                    finished.add(key)
+                except (Keep, OSError, TypeError, ValueError) as exc:
+                    failed(key, exc)
+            for repo in sorted({prepared[k][0] for k in finished} - {""}):
+                keys = {k for k in led if k.casefold().startswith(repo.casefold() + "#")}
+                if not keys <= finished:
+                    lines.append(f"cleanup keep-clone {repo} other ledger items")
+                    continue
+                _, root, _, _, _, _, refs = prepared[min(keys)]
+                removed = [(prepared[k][3], prepared[k][6][0]) for k in keys]
+                try:
+                    counts["clones_removed"] += resources.remove_clone(loc, repo, root, refs[3], removed, apply)
+                except (Keep, OSError, TypeError, ValueError) as exc:
+                    finished.difference_update(keys)
+                    failed(repo, exc)
+            updated, removed = prune_pending(pending, finished)
+            if apply and removed:
+                factory_config.save_json(pending_path, updated)
+            counts["pending_purged"] = removed
+            if apply and finished:
+                factory_config.save_json(loc["ledger"], {k: v for k, v in led.items() if k not in finished})
+            counts["ledger_purged"] = len(finished)
+    except (Keep, OSError, TypeError, ValueError, OverflowError) as exc:
+        failed("state", exc)
+    return result
 
 
 def cleanup_event(counts, mode):
-    """The kind=cleanup job-log line: the counts ARE the agent actions S2 asks to record."""
-    return {"kind": "cleanup", "item": "", "stage": "cleanup", "status": "ok",
-            "worker": "hermes",
-            "note": log_enrich.sanitize(
-                f"mode={mode} " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())), 300),
+    return {"kind": "cleanup", "item": "", "stage": "cleanup", "worker": "hermes",
+            "status": "blocked" if counts.get("blocked") else "ok",
+            "note": f"mode={mode} " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())),
             "actions": [f"cleanup:{k}={v}" for k, v in sorted(counts.items()) if v]}

@@ -377,10 +377,7 @@ def load_ledger():
 
 def save_ledger(led):
     os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
-    tmp = LEDGER + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(led, fh, indent=2)
-    os.replace(tmp, LEDGER)
+    factory_config.save_json(LEDGER, led)
 
 
 def repo_list(cfg):
@@ -926,6 +923,14 @@ def scan_issues(cfg, repos, led):
             action, prune, stage, seen_threads = "none", [], None, None
             entry = led.get(key, {})
             snapshot = {}
+            # The worker normally releases its own lock. Bind the latest valid
+            # artifact from this same snapshot even if no collect action ran.
+            if phase == "await-spec-approval" and entry.get("stage") == "spec":
+                proof = _bind_spec(repo, num, entry, comments)
+                if entry.get("spec_local") and proof is not True:
+                    approved.pop("spec", None)
+                    approval_meta.pop("spec", None)
+                led[key] = entry
             if phase == "await-owner-acceptance" and sig and sig[0] == "kickoff":
                 action, prune, stage = "kickoff->triage", PRUNE_ON_KICKOFF, "triage"
             elif phase == "queued" and same_login(author, gate_owner):
@@ -1016,8 +1021,9 @@ def scan_issues(cfg, repos, led):
                 elif state == PROBE_UNKNOWN and started and run_finished(entry):
                     # No wait-state verdict on this host: the session footer is the evidence
                     # that the worker finished. Never retry a pid that might still be alive.
-                    if stage not in ("adversary", "review-recheck") or stage_delivered(
-                            cfg, repo, num, stage, labels, entry):
+                    needs_proof = stage in ("adversary", "review-recheck") or (
+                        stage == "spec" and entry.get("spec_local"))
+                    if not needs_proof or stage_delivered(cfg, repo, num, stage, labels, entry):
                         action = f"collect-{stage}"
                     elif entry.get("head_rewrite"):
                         _escalate_rewrite(key, entry)
@@ -1161,6 +1167,8 @@ def scan_projects(cfg, led):
             itype = item.get("type")
             status = ((item.get("status") or {}).get("name") or "Backlog").lower()
             phase = PROJECT_STATUS_PHASE.get(status, "queued")
+            if key in led:
+                led[key]["card_status"] = status
             creator = (item.get("creator") or {}).get("login")
             title = ((item.get("content") or {}).get("title") or "").strip()
             lines.append(f"{key} {phase} {itype}")
@@ -1181,18 +1189,42 @@ def log_progress(event, transcript=None):
     event.setdefault("ts", utc_now())
     if transcript:
         detail = log_enrich.extract_transcript(transcript)
-        for key in log_enrich.FIELD_KEYS:
-            if key not in event and detail.get(key):
-                event[key] = detail[key]
+        if not detail.get("finished") and event.get("kind") == "worker-summary":
+            return False
+        for key in (*log_enrich.FIELD_KEYS, "duration_s"):
+            if key in detail:
+                if key == "actions":
+                    event[key] = event.get(key, []) + detail[key]
+                else:
+                    event.setdefault(key, detail[key])
+    raw = {k: event.pop(k) for k in log_enrich.FIELD_KEYS if k in event}
+    event.update(log_enrich.fields(**raw))
     try:
-        os.makedirs(os.path.dirname(PROGRESS), exist_ok=True)
-        with open(PROGRESS, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(event, sort_keys=True) + "\n")
+        factory_config.append_progress(PROGRESS, json.dumps(event, sort_keys=True) + "\n")
     except OSError:
-        pass
+        return False
+    return True
 
 
-def run_finished(entry):
+def collect_summary(key, entry):
+    """One non-stage row per finished attempt, independent of lock and worktree disposal."""
+    stage, out = entry.get("stage"), entry.get("run_out")
+    if not out or stage not in STAGE_NAMES or entry.get("collected_out") == out:
+        return
+    if not run_finished(entry, complete=True):
+        return
+    actions = list(entry.get("run_actions") or [])
+    if entry.get("pr"):
+        actions.append(f"pr:{entry['pr']}")
+    event = {"kind": "worker-summary", "item": key, "stage": stage, "worker": "strata",
+             "attempt": stage_attempt(entry, stage), "actions": actions}
+    if log_progress(event, transcript=out):
+        entry["collected_out"] = out
+    else:
+        return False  # do not overwrite the only reference after an append failure
+
+
+def run_finished(entry, *, complete=False):
     """A worker that exited normally ends with Hermes' session footer. A worker killed
     mid-tool-call has no footer -- that is a real orphan, not a completed stage."""
     out = (entry.get("run_out") or "").replace("\\", "/")
@@ -1205,7 +1237,9 @@ def run_finished(entry):
             tail = fh.read()
     except OSError:
         return False
-    return "Resume this session" in tail or "Session:" in tail
+    # Legacy workers emitted only a final resume line and optional session id.
+    return bool(log_enrich.footer(tail) or not complete and re.search(
+        r"(?m)^Resume this session[ \t]*(?:\r?\nSession:\s*[-.\w]+)?\s*\Z", tail))
 
 
 MAX_STAGE_ATTEMPTS = 5
@@ -1432,6 +1466,7 @@ def prune_consumed(cfg, item, led):
         print(f"PRUNE-FAIL {item['key']} {' '.join(targets)}: {str(msg)[:200]}", file=sys.stderr)
         return False, str(msg)
     led[item["key"]] = {**led.get(item["key"], {}), "labels_pruned": targets}
+    led[item["key"]].setdefault("run_actions", []).extend(f"label-remove:{t}" for t in targets)
     print(f"PRUNED {item['key']} {' '.join(targets)}", file=sys.stderr)
     return True, "pruned " + " ".join(targets)
 
@@ -1574,6 +1609,29 @@ def _future_start(repo, num, stage, raw, started):
     return True
 
 
+def _bind_spec(repo, num, entry, comments):
+    """True/False/None: a fresh, addressable, complete local-spec report/miss/bad read."""
+    started, now = _utc(entry.get("run_started_at")), _utc(utc_now())
+    if not isinstance(comments, list) or not started or started > now:
+        return None
+    best = None
+    for row in comments:
+        if not isinstance(row, dict) or not isinstance(row.get("body"), str):
+            return None
+        if not _revision_report(row["body"], "spec", num, local=True):
+            continue
+        created = _utc(row.get("created_at"))
+        cid = row.get("id")
+        if not created or created > now or not cid:
+            return None
+        if created >= started and (not best or created >= best[0]):
+            best = created, cid
+    if not best:
+        return False
+    entry["spec_comment"] = f"{repo}#{num}#issuecomment-{best[1]}"
+    return True
+
+
 def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=None):
     """Only collection fails open on unreadable evidence. Gates require positive proof."""
     if stage in ("review", "merge"):
@@ -1595,6 +1653,9 @@ def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=Non
     if stage == "spec":
         raw = entry.get("run_started_at")
         started = _utc(raw)
+        if entry.get("spec_local"):
+            return _bind_spec(repo, num, entry, _api_rows(
+                f"repos/{repo}/issues/{num}/comments")) is True
         if started is None:
             return True                      # unusable stamp never respawns (#16 C3)
         ok, comments = gh_json_pages(
@@ -1606,13 +1667,11 @@ def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=Non
             return True
         if _future_start(repo, num, stage, raw, started):
             return bool(comments)
+        if _bind_spec(repo, num, entry, comments):
+            return True
         for c in comments:
-            created = _utc(c.get("created_at"))
-            if created is not None and created >= started:
-                # #45 S4: remember the artifact, so a later stage reads the spec from the
-                # comment instead of a repo path that is no longer tracked.
-                if c.get("id"):
-                    entry["spec_comment"] = f"{repo}#{num}#issuecomment-{c['id']}"
+            created = _utc(c.get("created_at")) if isinstance(c, dict) else None
+            if created and created >= started and _revision_report(c.get("body") or "", stage, num):
                 return True
         return False
     if stage == "coding":
@@ -1625,7 +1684,7 @@ def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=Non
     return True
 
 
-def _revision_report(body, stage, num):
+def _revision_report(body, stage, num, *, local=False):
     """Recognise a stage heading or spec link, not mentions in another worker's report."""
     body = body.strip()
     if not body.endswith(BOT_MARKER) or PING_MARKER in body:
@@ -1643,12 +1702,19 @@ def _revision_report(body, stage, num):
                  r"partial|planned|to[ -]?do)\b", title):
         return False
     if stage == "spec":
-        paths = re.findall(r"docs/specs/issue-(\d+)\.md\b", text)
+        # A numbered report is never eligible for the looser, pre-#45 rules.
+        # Only the heading binds the issue. The spec may cite other spec paths.
+        if local or re.match(r"spec\s*#", title):
+            payload = text.partition("\n")[2].strip()
+            # A link to a local path, a URL or markup alone is not a pasted spec.
+            payload = re.sub(r"<!--.*?-->|https?://\S+|docs/specs/issue-\d+\.md", "", payload,
+                             flags=re.I | re.S)
+            return bool(re.fullmatch(rf"spec #{num} (?:delivered|revised)(?:[ :(.\-].*)?", title)
+                        and not title.endswith("?") and body.splitlines()[-1].strip() == BOT_MARKER
+                        and len(re.findall(r"\w+", payload)) >= 3)
+        paths = re.findall(r"docs/specs/issue-(\d+)\.md\b", title)
         if paths and str(num) not in paths:
             return False
-        # #45 S4: the spec comment is the artifact, so a heading naming THIS item counts
-        # ("Spec #45 delivered"). A heading naming a different issue must not spend this
-        # item's signal. A legacy path mention stays accepted.
         named = re.findall(r"#(\d+)", title)
         if named and str(num) not in named:
             return False
@@ -1948,6 +2014,12 @@ def revise_delivered(repo, num, stage, labels, entry, comments):
                       if isinstance(c, dict) and c.get("id") == entry.get("revise_signal_id")), None)
     if requested and started < requested:
         return None  # a stale clock for the same stage is not this request's run
+    if stage == "spec":
+        if comments is None:
+            return None
+        proof = _bind_spec(repo, num, entry, comments)
+        if entry.get("spec_local") or proof is True:
+            return proof
     result = False
     for raw in _revision_dates(repo, num, stage, labels, entry, comments):
         created = _utc(raw)
@@ -2039,9 +2111,12 @@ def rerun_delivered(cfg, repo, num, stage, labels, entry):
              "--jq", '[.[] | select(.body | contains("<!-- factory-bot -->"))]'])
         if not ok or not isinstance(comments, list):
             return None
+        proof = _bind_spec(repo, num, entry, comments)
+        if entry.get("spec_local") or proof is True:
+            return proof
         for c in comments:
-            created = _utc(c.get("created_at"))
-            if created is not None and created >= started:
+            created = _utc(c.get("created_at")) if isinstance(c, dict) else None
+            if created and created >= started and _revision_report(c.get("body") or "", stage, num):
                 return True
         return False
     if stage == "coding":
@@ -2211,6 +2286,8 @@ def spawn_stage_worker(cfg, item, led, selected=None):
     ok, msg = reverify_before_spawn(cfg, key, led, stage)   # scan->spawn is not atomic
     if not ok:
         return False, msg                                   # no prompt file written yet
+    if collect_summary(key, entry) is False:  # also covers --launch-pending between ticks
+        return False, "previous attempt summary not recorded"
     wt_ok, wt_msg = ensure_worker_worktree(cfg, wt_path)
     if not wt_ok:
         # No worktree -> no spawn. Running in the control-plane checkout is the defect #6
@@ -2243,7 +2320,8 @@ def spawn_stage_worker(cfg, item, led, selected=None):
         with open(out_path, "w", encoding="utf-8") as out:
             started = utc_now()
             proc = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, start_new_session=True, cwd=wt_path)
+                                    stdin=subprocess.DEVNULL, start_new_session=True, cwd=wt_path,
+                                    env=dict(os.environ, FACTORY_STAGE_WORKER="1"))
     except Exception as e:                                  # noqa: BLE001
         msg = f"{type(e).__name__}: {e}"
         log_progress({"kind": "spawn", "item": key, "stage": stage, "status": "fail",
@@ -2261,6 +2339,11 @@ def spawn_stage_worker(cfg, item, led, selected=None):
         entry["rerun_stage"] = stage
     if item.get("thread_ids") is not None:
         entry["thread_ids"] = item["thread_ids"]
+    entry["run_actions"] = [f"gate:approve-{name}" for name in item.get("approval_meta") or {}]
+    if item.get("signal"):
+        entry["run_actions"].append(f"gate:{item['signal'][1]}")
+    if not item.get("card") and not item["action"].startswith(("orphan-", "empty-")):
+        entry["run_actions"].append(f"label-add:factory:working-{stage}")
     if stage in ("coding", "review", "adversary"):
         # Keep each run's lower bound after the next stage takes over run_started_at.
         # A retry supersedes its own receipt, not the upstream worker's evidence.
@@ -2279,7 +2362,7 @@ def spawn_stage_worker(cfg, item, led, selected=None):
                   "stage": stage,
                   "pid": proc.pid, "run_out": out_path,
                   "attempt_pids": attempt_pids,
-                  "worktree": wt_path,
+                  "worktree": wt_path, "worktree_repo": REPO_ROOT,
                   "key": key, "spawn_repo": spawn_repo, "branch": spawn_branch,
                   "spawn_head": spawn_head or "",
                   "run_started_at": started})
@@ -2842,6 +2925,10 @@ def purge_closed(cfg, led, closed_items):
     PROBE_UNKNOWN counts as alive; duplicate/escalated/await-merge entries and any terminal
     entry with merge_sha unset stay re-findable (#13 s3)."""
     popped = []
+    # With hygiene enabled the ledger IS the durable inventory. The daily job
+    # alone retires it, after successful cleanup (including any remote retry).
+    if cfg.get("cleanup_mode") in ("dry", "apply"):
+        return popped
     for key, state in sorted(closed_items.items()):
         if state != "closed":
             continue
@@ -3037,7 +3124,9 @@ def merge_stage(cfg, item, led):
     if card.startswith("failed:"):
         return blocked(f"pr={pr} card update failed")
     entry.pop("landing")
-    led[key] = {**entry, "phase": "terminal", "lock": None, "pr": pr, "merge_sha": sha}
+    entry.pop("repair", None)
+    led[key] = {**entry, "phase": "terminal", "lock": None, "pr": pr, "merge_sha": sha,
+                "thread_ids": []}
     suffix = "; already-merged" if already_merged else ""   # retry of a partially torn-down merge
     note = f"merged pr={pr} sha={sha}; checks={checks}; card={card}{suffix}"
     log_progress({"kind": "merge", "item": key, "stage": "merge", "status": "ok",
@@ -3131,20 +3220,23 @@ def launch_pending(cfg, key, action):
     if ok:
         matches[0].pop("handoff")
         pending["spawned"].append({"key": key, "ok": True, "msg": msg})
-        path.write_text(json.dumps(pending, indent=2), encoding="utf-8")
+        factory_config.save_json(path, pending)
     return ok, msg
 
 
 def _revision_state(led):
     """Snapshot just the request records: pending-only and idle ticks can both change them."""
-    return {key: {k: v for k, v in entry.items() if k.startswith("revise_") or k in ("repair", "ready_head")}
-            for key, entry in led.items() if any(k in entry for k in ("revise_signal_id", "repair", "ready_head"))}
+    fields = ("repair", "ready_head", "spec_comment", "card_status", "collected_out")
+    return {key: {k: v for k, v in entry.items() if k.startswith("revise_") or k in fields}
+            for key, entry in led.items() if any(k in entry for k in (*fields, "revise_signal_id"))}
 
 
 def main():
     cfg, _paths = resolve_locations()
     led = load_ledger()
     revisions = _revision_state(led)
+    for key, entry in led.items():
+        collect_summary(key, entry)
     repos, errs = repo_list(cfg)
     lines = [f"REPOS {len(repos)}"] + [f"SCAN-ERROR {e}" for e in errs]
     issue_lines, work = scan_issues(cfg, repos, led)
@@ -3245,10 +3337,6 @@ def main():
                          "status": "ok", "worker": "none",
                          "note": (f"removed {ent['worktree']}" if gone
                                   else f"kept in flight {ent['worktree']}")}
-                detail = log_enrich.extract_transcript(ent.get("run_out") or "")
-                for key in log_enrich.FIELD_KEYS:               # #45 S2: the collect step keeps detail
-                    if key not in event and detail.get(key):
-                        event[key] = detail[key]
                 log_progress(event)
                 if gone:
                     led[item["key"]] = {**ent, "worktree": None}
@@ -3268,8 +3356,7 @@ def main():
             or revisions != _revision_state(led)):
         save_ledger(led)
     os.makedirs(STATE, exist_ok=True)
-    with open(os.path.join(STATE, "pending.json"), "w", encoding="utf-8") as fh:
-        json.dump(pending, fh, indent=2)
+    factory_config.save_json(os.path.join(STATE, "pending.json"), pending)
     log_progress({
         "kind": "tick",
         "repos": len(repos),
@@ -3283,14 +3370,7 @@ def cli(args):
     """Serialize the two ledger writers across processes; the OS releases on exit."""
     cfg, _ = resolve_locations()
     os.makedirs(STATE, exist_ok=True)
-    with open(Path(STATE, "scan.lock"), "a+b") as lock:
-        lock.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with factory_config.file_lock(Path(STATE, "scan.lock")):
         if args[:1] == ["--launch-pending"]:
             if len(args) != 3:
                 raise ValueError("expected --launch-pending KEY ACTION")

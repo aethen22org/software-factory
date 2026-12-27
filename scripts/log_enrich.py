@@ -29,34 +29,41 @@ ACTIONS_MAX = 40
 FIELD_KEYS = ("thought", "commands", "tools", "answers", "actions", "tool_calls")
 
 # --- redaction ---------------------------------------------------------------------------
-# Named credential shapes first, then a high-entropy sweep. A 40-char lowercase hex string is
-# left alone on purpose: that is the git sha class the pipeline records in actions/head receipts.
-_ASSIGN = re.compile(r"(?i)\b(github_pat_)?(gh_token|gh_projects_token|anthropic(_api_key)?|"
-                     r"openai(_api_key)?|api_key|token|secret|password|passwd|auth)\b\s*[:=]\s*\S+")
-_AUTH_HDR = re.compile(r"(?i)\bauthorization\b\s*[:=]\s*\S+")
-_BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{4,}")
-_PEM = re.compile(r"-----BEGIN[A-Z0-9 ]+-----[^\n]*|-----END[A-Z0-9 ]+-----")
+# Redact whole values before tokenising lists, cutting blocks or capping fields. An
+# unterminated PEM consumes the remainder; leaking a fragment is worse than omission.
+_PEM = re.compile(r"-----BEGIN [^-\r\n]+-----.*?(?:-----END [^-\r\n]+-----|\Z)", re.S | re.I)
+_AUTH_HDR = re.compile(r'''(?i)\b(?:authorization\b["']?\s*[:=]|bearer\s+)[^\r\n]*''')
+_ASSIGN = re.compile(r'''(?m)(?:^[ \t]*(?:(?:export|set)\s+)?[\w]+[ \t]*=|'''
+                     r'''\b[A-Z_][A-Z_0-9]*\s*=|(?i:\b[\w-]*(?:gh_token|gh_projects_token|'''
+                     r'''anthropic\w*|openai\w*|api[_-]?key|token|secret|password|passwd|auth)'''
+                     r'''\b["']?\s*[:=]))[^\r\n]*''')
 _PREFIXED = re.compile(r"\b(gh[pousr]_|github_pat_|oauth_|xox[baprs]-|sk-[a-z]*-?|AKIA|glpat-|AIza)"
                        r"[A-Za-z0-9_\-]{6,}")
-_LONG = re.compile(r"[A-Za-z0-9_\-]{20,}")
-_SHA = re.compile(r"[0-9a-f]{40}")
+_LONG = re.compile(r"[A-Za-z0-9_+/-]{20,}")
 
 
-def _entropy(run):
-    """A 20+ char run that is not a git sha and mixes letters with digits looks like a secret."""
-    if _SHA.fullmatch(run):
-        return False
-    letters = any(c.isalpha() for c in run)
-    digits = any(c.isdigit() for c in run)
-    return letters and digits
+def _strip_credentials(value):
+    out = str(value or "")
+    for rx in (_PEM, _AUTH_HDR, _ASSIGN, _PREFIXED):
+        out = rx.sub("<redacted>", out)
+    return out
+
+
+def _redact(value):
+    out = _strip_credentials(value)
+
+    def replace(match):
+        if (re.fullmatch(r"[0-9a-f]{40}", match[0]) and
+                re.search(r"(?:head:|commit:|@)\s*$", match.string[:match.start()], re.I)):
+            return match[0]
+        return "<redacted>"
+
+    return _LONG.sub(replace, out)
 
 
 def sanitize(text, limit):
     """Redact credentials, collapse to one line and cap. Never raises."""
-    out = str(text or "")
-    for rx in (_PEM, _AUTH_HDR, _BEARER, _PREFIXED, _ASSIGN):
-        out = rx.sub("<redacted>", out)
-    out = _LONG.sub(lambda m: "<redacted>" if _entropy(m.group(0)) else m.group(0), out)
+    out = _redact(text)
     out = re.sub(r"\s+", " ", out).strip()
     return out[:limit]
 
@@ -65,9 +72,9 @@ def _items(value):
     if value is None:
         return []
     if isinstance(value, (list, tuple)):
-        raw = [str(v) for v in value]
+        raw = _redact("\n".join(str(v) for v in value)).splitlines()
     else:
-        raw = re.split(r"[,\n]", str(value))
+        raw = re.split(r"[,\n]", _redact(value))
     return [r for r in raw if r and str(r).strip()]
 
 
@@ -112,14 +119,14 @@ def fields(thought=None, commands=None, tools=None, answers=None, actions=None, 
 # for Ns" marker, and a footer with Duration / Messages (N tool calls). run_finished() in
 # factory-scan.py reads the same tail window for the footer test.
 _SEPARATOR = re.compile(r"^\s*[─═\-]{8,}\s*$")
-_COMMAND = re.compile(r"^\s*[^\w\s]*\s*\$?\s*(.+?)\s*(?:\d+(?:\.\d+)?s)?\s*$")
+_COMMAND = re.compile(r"^\s*[^\w\s]*\s*\$\s*(.+?)(?:\s+\d+(?:\.\d+)?s)?\s*$")
 _THINK = re.compile(r"^\s*∴\s*Thought for\s+(\d+)s")
 _DURATION = re.compile(r"^\s*Duration:\s*(.+?)\s*$")
-_MESSAGES = re.compile(r"^\s*Messages:\s*(\d+)\s*\((\d+)\s*user[^)]*?(\d+)\s*tool calls?\)", re.I)
+_MESSAGES = re.compile(r"^\s*Messages:\s*(\d+)\s*\((\d+)\s*user[^)]*?(\d+)\s*tool calls?\)\s*$", re.I)
 _TOOLNAME = re.compile(r"\b(read_file|write_file|patch|search_files|terminal|execute_code|"
                        r"browser_exec|browser_vault|vision_analyze|delegate_task|skill_view|"
                        r"skill_manage|memory|web_search|web_extract|process_manage|todo_list)\s*\(")
-_REPORT = re.compile(r"^\s*(?:#{1,3}\s*)?\**\s*Factory\s+(\w+):\s*N=([0-9a-f]{7,40})")
+_REPORT = re.compile(r"^\s*(?:#{1,3}\s*)?\**\s*Factory\s+([\w-]+):\s*N=([0-9a-f]{7,40})")
 _VERDICT = re.compile(r"^\s*Factory verdict:\s*([A-Za-z0-9_-]+)\s+(\S+)")
 _FINDINGS = re.compile(r"^\s*Factory findings:\s*(.+)$")
 _HEAD = re.compile(r"^\s*Factory head:\s*([0-9a-f]{40})")
@@ -128,9 +135,9 @@ _PR_URL = re.compile(r"(?:/pull/|PR\s*#)(\d+)")
 
 def _duration_seconds(raw):
     """'9m 9s' / '1h 2m 3s' / '45s' -> float seconds; anything unparsable -> None."""
-    parts = re.findall(r"(\d+)\s*([hms])", str(raw or ""))
-    if not parts:
+    if not re.fullmatch(r"(?:\d{1,9}\s*[hms]\s*){1,3}", str(raw or "")):
         return None
+    parts = re.findall(r"(\d+)\s*([hms])", raw)
     total = 0.0
     for n, unit in parts:
         total += int(n) * {"h": 3600, "m": 60, "s": 1}[unit]
@@ -156,6 +163,51 @@ def _blocks(lines):
     return blocks
 
 
+def footer(text):
+    """Only a complete final session summary, never a marker echoed by a tool."""
+    tail = text[-2500:]
+    matches = list(re.finditer(r"(?m)^[ \t]*Resume this session(?: with)?:?[ \t]*\r?$", tail))
+    if not matches:
+        return None
+    last = matches[-1].start()
+    rows = [line.strip() for line in tail[last:].splitlines() if line.strip()
+            and not _SEPARATOR.fullmatch(line)]
+    if len(rows) < 4 or not re.fullmatch(r"Session:\s*[-.\w]+", rows[-3]):
+        return None
+    messages = _MESSAGES.fullmatch(rows[-1])
+    duration = _DURATION.fullmatch(rows[-2])
+    seconds = _duration_seconds(duration[1]) if duration else None
+    if not messages or seconds is None:
+        return None
+    return len(text) - len(tail) + last, int(messages[3]), seconds
+
+
+def _narrative(block):
+    """Public status/answer blocks only, never prompts, reasoning traces or tool output."""
+    if any(_is_tool_line(line) or _TOOLNAME.search(line) or re.match(
+            r"^\s*(?:Query:|System:|User:|Prompt:|Tool(?: output| result)?:|Output:|Result:|"
+            r"Thinking:|Reasoning:|<think>|\[tool)", line, re.I) for line in block):
+        return ""
+    return "\n".join(line for line in block if not _THINK.match(line)).strip()
+
+
+def _actions(line):
+    for op, label in re.findall(r'''--(add|remove)-label(?:=|\s+)["']?([\w:.-]+)''', line):
+        yield f"label-{op}:{label}"
+    for action in re.findall(r"\b(?:label-(?:add|remove):[\w:.-]+|gate:[\w-]+|"
+                             r"commit:[0-9a-f]{7,40}|push:[\w./-]+@[0-9a-f]{7,40}|tests:\d+/\d+)\b", line):
+        yield action
+    tested = re.search(r"\b(\d+)/(\d+) tests? passed\b", line, re.I)
+    if tested:
+        yield f"tests:{tested[1]}/{tested[2]}"
+    commit = re.match(r"^\[[^\]]+ ([0-9a-f]{7,40})\]", line)
+    if commit:
+        yield f"commit:{commit[1]}"
+    push = re.search(r"\b[0-9a-f]+\.\.([0-9a-f]{7,40})\s+\S+ -> ([\w./-]+)", line)
+    if push:
+        yield f"push:{push[2]}@{push[1]}"
+
+
 def extract_transcript(path):
     """-> dict of enrichment fields from a worker run output. Never raises."""
     if not path or not os.path.isfile(path):
@@ -165,15 +217,19 @@ def extract_transcript(path):
             text = fh.read()
     except (OSError, UnicodeError):
         return {}
-    all_lines = text.splitlines()
-    footer = any(s in line for line in all_lines for s in ("Resume this session", "Session:"))
-    # The footer is Hermes' own summary, not the agent's answer: cut it before block parsing.
-    cut = next((i for i, line in enumerate(all_lines)
-                if line.strip().startswith("Resume this session")), len(all_lines))
-    lines = all_lines[:cut]
+    end = footer(text)
+    if not end:
+        return {}
+    cut, calls, seconds = end
+    public = re.sub(r"<think>.*?(?:</think>|\Z)", "", text[:cut], flags=re.I | re.S)
+    # Strip whole credentials first. A header or assignment can itself contain
+    # action-shaped text that would lose the credential context during parsing.
+    blocks = [b for b in _blocks(_strip_credentials(public).splitlines())
+              if not any(re.match(r"^\s*(?:Query|Prompt|User|System):", s, re.I) for s in b)]
+    lines = [line for block in blocks for line in block]
 
     commands, tools, actions = [], [], []
-    if "💻" in text or re.search(r"^\s*[^\w\s]*\s*\$", text, re.M):
+    if any(_is_tool_line(line) for line in lines):
         tools.append("terminal")
     for line in lines:
         if _THINK.match(line):
@@ -185,12 +241,14 @@ def extract_transcript(path):
         for name in _TOOLNAME.findall(line):
             if name not in tools:
                 tools.append(name)
+        if "[BLOCKED:" not in line:
+            actions.extend(_actions(line))
         verdict = _VERDICT.match(line)
         if verdict:
             actions.append(f"verdict:{verdict.group(1)} {verdict.group(2)}")
         findings = _FINDINGS.match(line)
         if findings and findings.group(1).strip():
-            actions.append(f"findings:{findings.group(1).strip()[:80]}")
+            actions.append(f"findings:{findings.group(1).strip()}")
         head = _HEAD.match(line)
         if head:
             actions.append(f"head:{head.group(1)}")
@@ -201,45 +259,8 @@ def extract_transcript(path):
         if pr:
             actions.append(f"pr:{pr.group(1)}")
 
-    blocks = _blocks(lines)
-    # thought: the reasoning the worker wrote before its first tool call.
-    narr = []
-    for block in blocks:
-        if any(_is_tool_line(line) for line in block):
-            break
-        body = " ".join(l.strip() for l in block if l.strip() and not _THINK.match(l))
-        if body:
-            narr.append(body)
-    thought = " ".join(narr[:3])
-
-    # answers: the closing narrative block (the agent's own final reply).
-    answer = ""
-    for block in reversed(blocks):
-        if any(_is_tool_line(line) for line in block):
-            continue
-        body = " ".join(l.strip() for l in block if l.strip())
-        if body and not body.startswith("Query:"):
-            answer = body
-            break
-
-    out = {}
-    if thought:
-        out["thought"] = sanitize(thought, THOUGHT_LIMIT)
-    if commands:
-        out["commands"] = clean_list(commands, COMMAND_LIMIT, COMMANDS_MAX)
-    if tools:
-        out["tools"] = sorted(set(tools))[:TOOLS_MAX]
-    if answer:
-        out["answers"] = sanitize(answer, ANSWER_LIMIT)
-    if actions:
-        out["actions"] = clean_list(actions, ACTION_LIMIT, ACTIONS_MAX)
-
-    messages = next((m for m in (_MESSAGES.match(line) for line in all_lines) if m), None)
-    if messages:
-        out["tool_calls"] = int(messages.group(3))
-    dur = next((m for m in (_DURATION.match(line) for line in all_lines) if m), None)
-    secs = _duration_seconds(dur.group(1)) if dur else None
-    if secs:
-        out["duration_s"] = round(secs, 1)
-    out["finished"] = footer
+    summary = _narrative(blocks[0]) if len(blocks) > 1 else ""
+    answer = _narrative(blocks[-1]) if blocks else ""
+    out = fields(summary, commands, tools, answer, actions, calls)
+    out.update(finished=True, duration_s=seconds, tool_calls=calls)
     return out
