@@ -70,6 +70,12 @@ issue/card comment carrying its whole text, so a spec stage commits and pushes n
 coding/adversary read the spec from that comment (`spec_comment` in the ledger and prompt
 run data).
 
+**First upgrade from tracked logs/specs:** before switching branches or fast-forwarding,
+follow the [one-time migration](references/control-plane.md#one-time-untrack-migration).
+The operator must stop all writers through restore. Use the verified incoming default's
+helper, not the old checkout: `--preserve-untracked --writers-stopped` before the update,
+`--restore-untracked --writers-stopped` immediately after it. Stop on any conflict.
+
 Cleanup lives in `scripts/file_hygiene.py` and runs only from the daily review / orchestrator,
 never from the tick, so the monitor digest stays byte-stable (#23 C6). It purges job-log events
 older than `retention_days`, drops ledger and pending records for terminal items, deletes
@@ -84,6 +90,9 @@ removed. Remote-branch deletion is orchestrator work - never a stage worker's; a
 logs `blocked` and leaves both refs standing.
 
 ## Self-upgrade loop
+
+The first refresh that removes tracked logs/specs must use the migration above in place
+of the ordinary refresh below. Do not install or resume writers until restore is verified.
 
 The 9am daily job, when enabled, runs `scripts/daily-review.py` on `logs/progress.jsonl` and files at most three non-duplicate improvement issues in **software-factory**. Cite the stage, exact tracked skill path, observed counts, durations or sanitized errors, proposed edit and test. Config-only attribution is a candidate, not evidence that a skill ran. Never auto-approve, install, change jobs, push logs to default or loosen a gate.
 

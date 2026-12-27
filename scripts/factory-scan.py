@@ -488,7 +488,10 @@ def phase_from_labels(labels):
     return "untracked"
 
 
-def issue_events_actor_label(repo, num, want_label, gate_owner):
+_UNREAD = object()  # None is an actual failed read; never retry it within the same decision.
+
+
+def issue_events_actor_label(repo, num, want_label, gate_owner, comments=_UNREAD):
     """Was `want_label` applied by the gate owner AND is nothing bot-written at or after it?
 
     Actor alone is not evidence (#7): every pipeline write uses the gate owner's token, so a
@@ -525,8 +528,9 @@ def issue_events_actor_label(repo, num, want_label, gate_owner):
             best = (actor, at, ev.get("created_at") or ev.get("updated_at"))
     if best is None:
         return None
-    ok, comments = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
-    if not ok or not isinstance(comments, list):
+    if comments is _UNREAD:
+        comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
+    if not isinstance(comments, list) or not all(isinstance(c, dict) for c in comments):
         return None                                    # cannot order -> cannot trust
     bot_latest = _latest_bot_comment(comments)
     if bot_latest is not None and bot_latest >= best[1]:
@@ -903,17 +907,17 @@ def scan_issues(cfg, repos, led):
             # or exact comments. approval_meta records who approved what for the tick's log line.
             approved = {}
             approval_meta = {}
+            # The forge guard, command, report and rerun must all see the same rows.
+            comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
             for stage, lab in cfg.get("approve_labels", {}).items():
                 # An approve-* label is not owner evidence while THIS stage still holds its own
                 # lock: the in-flight worker owns the gate owner's token and may label before
                 # posting its bot comment, so there is nothing to order against yet (#7 F2).
                 if lab in labels and f"factory:working-{stage}" not in labels:
-                    rec = issue_events_actor_label(repo, num, lab, gate_owner)
+                    rec = issue_events_actor_label(repo, num, lab, gate_owner, comments)
                     if rec:
                         approved[stage] = True
                         approval_meta[stage] = rec
-            # Use one snapshot for the owner command and its possible delivery report.
-            comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
             sig = gate_comment(repo, num, gate_owner, approve, cfg.get("revise_prefix", ""),
                                cfg.get("rerun_prefix", ""), comments=comments or [])
 
@@ -924,9 +928,11 @@ def scan_issues(cfg, repos, led):
             snapshot = {}
             # The worker normally releases its own lock. Bind the latest valid
             # artifact from this same snapshot even if no collect action ran.
-            if phase == "await-spec-approval" and entry.get("stage") == "spec":
-                proof = _bind_spec(repo, num, entry, comments)
-                if entry.get("spec_local") and proof is not True:
+            if phase == "await-spec-approval" and (entry.get("stage") == "spec" or entry.get("spec_local")):
+                approval = approval_meta.get("spec")
+                before = _utc(approval.get("ts")) if isinstance(approval, dict) else None
+                proof = _bind_spec(repo, num, entry, comments, gate_owner, before=before)
+                if entry.get("spec_local") and (proof is not True or not before):
                     approved.pop("spec", None)
                     approval_meta.pop("spec", None)
                 led[key] = entry
@@ -1053,7 +1059,7 @@ def scan_issues(cfg, repos, led):
                 continue
 
             if sig and sig[0].startswith("revise:"):
-                revision = _revision_gate(repo, num, phase, action, labels, entry, sig, comments)
+                revision = _revision_gate(repo, num, phase, action, labels, entry, sig, comments, gate_owner)
                 if "revise_signal_id" in entry:
                     led[key] = entry
                 if revision:
@@ -1088,7 +1094,7 @@ def scan_issues(cfg, repos, led):
                                       "worker": "none",
                                       "note": f"rerun {sig[1]} vs merge approval {actor}"})
                         led[key] = entry
-                    elif rerun_consumed(cfg, repo, num, _rstage, labels, entry, sig[1]):
+                    elif rerun_consumed(cfg, repo, num, _rstage, labels, entry, sig[1], comments):
                         # The forced attempt already delivered: drop the stale scope so the phase
                         # action below spawns clean work, not the old split.
                         if not entry.get("revise_owns_scope"):
@@ -1098,6 +1104,7 @@ def scan_issues(cfg, repos, led):
                         action = f"rerun-{_rstage}"
                         entry.pop("revise_owns_scope", None)
                         entry["scope"] = _scope.strip()
+                        entry.pop("rerun_proof", None)
                         entry["rerun_signal_id"] = sig[1]
                         # Record the attempt this signal drives. spawn_stage_worker() writes the
                         # same next_attempt() into <stage>_attempt later in the tick, so the two
@@ -1602,7 +1609,20 @@ def _future_start(repo, num, stage, raw, started):
     return True
 
 
-def _bind_spec(repo, num, entry, comments, gate_owner=None):
+def _draft_matches(worktree, num, body):
+    """Compare all pasted text (excluding the envelope), not a URL or word count."""
+    try:
+        draft = Path(worktree, "docs", "specs", f"issue-{num}.md")
+        if draft.resolve() != draft.absolute() or not draft.is_file():
+            return False
+        text = draft.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError, RuntimeError):
+        return False
+    payload = body.strip()[:-len(BOT_MARKER)].partition("\n")[2].strip()
+    return bool(text) and payload.replace("\r\n", "\n") == text
+
+
+def _bind_spec(repo, num, entry, comments, gate_owner, *, before=None):
     """True/False/None: a fresh, addressable, complete local-spec report/miss/bad read.
 
     #45 review-2 F20: the bot marker is not an identity check. Only a comment authored by
@@ -1618,18 +1638,23 @@ def _bind_spec(repo, num, entry, comments, gate_owner=None):
         if not _revision_report(row["body"], "spec", num, local=True):
             continue
         user = row.get("user")
-        if not isinstance(user, dict) or not same_login(user.get("login"),
-                                                        gate_owner or "aethen22"):
+        if (not isinstance(user, dict) or not isinstance(user.get("login"), str)
+                or not user["login"] or not same_login(user["login"], gate_owner)):
             continue                                   # another account, or no author at all
         created = _utc(row.get("created_at"))
         cid = row.get("id")
-        if _utc(row.get("updated_at")) not in (None, created):
-            continue                                   # edited after posting: body no longer proven
         if not created or created > now or not cid:
             return None
+        if created < started:
+            continue
+        if (before and created >= before) or ("updated_at" in row and _utc(row["updated_at"]) != created):
+            return False  # never silently approve an older copy after a later edit
         if created >= started and (not best or created >= best[0]):
-            best = created, cid
+            best = created, cid, row["body"]
     if not best:
+        return False
+    if entry.get("spec_local") and entry.get("worktree") and not _draft_matches(
+            entry["worktree"], num, best[2]):
         return False
     entry["spec_comment"] = f"{repo}#{num}#issuecomment-{best[1]}"
     return True
@@ -1716,6 +1741,17 @@ def _revision_report(body, stage, num, *, local=False):
                          flags=re.I | re.S)
         if len(re.findall(r"\w+", payload)) < 25:
             return False
+        if local:
+            # Local reports never fall through to the permissive legacy path/title
+            # grammar. Both sections must contain prose, not just Markdown links.
+            if (not re.fullmatch(rf"Spec #{num} (?:delivered|revised)", text.splitlines()[0].strip(), re.I)
+                    or body.splitlines()[-1].strip() != BOT_MARKER):
+                return False
+            sections = re.split(r"(?im)^##[ \t]+(scope|acceptance criteria)[ \t]*\r?$", payload)
+            return (len(sections) == 5 and sections[1].lower() == "scope"
+                    and sections[3].lower() == "acceptance criteria"
+                    and all(len(re.findall(r"\w+", part.split("\n## ")[0])) >= 5
+                            for part in (sections[2], sections[4])))
         paths = re.findall(r"docs/specs/issue-(\d+)\.md\b", title)
         if paths and str(num) not in paths:
             return False
@@ -2070,7 +2106,7 @@ def _revision_gate(repo, num, phase, action, labels, entry, sig, comments, owner
                      revise_attempt=next_attempt(entry, waiting) if action == "none" else None,
                      revise_consumed=False, revise_prior_start=entry.get("run_started_at"))
     elif (stage_attempt(entry, waiting) >= target
-          and revise_delivered(repo, num, waiting, labels, entry, comments) is True):
+          and revise_delivered(repo, num, waiting, labels, entry, comments, owner) is True):
         # Also retire a delivered request when an approval wins on this very tick.
         entry["revise_consumed"] = True
         entry.pop("revise_notes", None)
@@ -2103,7 +2139,7 @@ def _revision_for_prompt(item, entry, stage, attempt):
     return ""
 
 
-def rerun_delivered(cfg, repo, num, stage, labels, entry):
+def rerun_delivered(cfg, repo, num, stage, labels, entry, comments=_UNREAD):
     """Strict delivery probe for rerun consumption -> True / False / None.
 
     `stage_delivered()` is deliberately fail-open: a gh hiccup must never respawn a finished
@@ -2123,19 +2159,19 @@ def rerun_delivered(cfg, repo, num, stage, labels, entry):
         stored = entry.get("rerun_proof")
         if (entry.get("rerun_signal_id") and isinstance(stored, dict)
                 and stored.get("kind") == "comment"
+                and stored.get("signal_id") == entry["rerun_signal_id"] and stored.get("stage") == stage
                 and stored.get("attempt") == entry.get("rerun_attempt")
-                and str(entry.get("spec_comment", "")).endswith(
-                    "#issuecomment-" + str(stored.get("comment_id")))):
+                and stored.get("comment_id")
+                and entry.get("spec_comment") == f"{repo}#{num}#issuecomment-{stored['comment_id']}"):
             # #45 review-2 F23: the signal is bound to its verified artifact, not to a
             # clock a later stage overwrites.
             return True
         started = _utc(entry.get("run_started_at"))
         if started is None:
             return None      # no lower bound -> delivery unverifiable, never consumed
-        ok, comments = gh_json_pages(
-            ["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments",
-             "--jq", '[.[] | select(.body | contains("<!-- factory-bot -->"))]'])
-        if not ok or not isinstance(comments, list):
+        if comments is _UNREAD:
+            comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
+        if not isinstance(comments, list):
             return None
         proof = _bind_spec(repo, num, entry, comments, cfg.get("gate_owner", "aethen22"))
         if entry.get("spec_local") or proof is True:
@@ -2158,14 +2194,14 @@ def rerun_delivered(cfg, repo, num, stage, labels, entry):
     return None
 
 
-def rerun_consumed(cfg, repo, num, stage, labels, entry, signal_id):
+def rerun_consumed(cfg, repo, num, stage, labels, entry, signal_id, comments=_UNREAD):
     """Did THIS rerun comment drive an attempt that actually delivered?
 
     A rerun signal is spent only when all three hold: the ledger records the same comment id
     (a newer comment is a fresh request, not a stale one), the attempt the signal drove ran
     (`stage_attempt >= rerun_attempt`), and the artifact is positively observed on GitHub.
     Anything else keeps the signal live so the forced attempt still happens."""
-    if entry.get("rerun_signal_id") != signal_id:
+    if entry.get("rerun_signal_id") != signal_id or entry.get("rerun_stage", stage) != stage:
         return False
     rec = entry.get("rerun_attempt")
     if rec is None:
@@ -2176,7 +2212,12 @@ def rerun_consumed(cfg, repo, num, stage, labels, entry, signal_id):
         return False
     if stage_attempt(entry, stage) < rec:
         return False
-    return rerun_delivered(cfg, repo, num, stage, labels, entry) is True
+    if rerun_delivered(cfg, repo, num, stage, labels, entry, comments) is not True:
+        return False
+    # A worker normally releases its own lock, bypassing both collect paths.
+    if stage == "spec" and entry.get("stage") == stage:
+        _capture_rerun_proof(entry, stage, repo, num, labels)
+    return True
 
 
 def _capture_rerun_proof(entry, stage, repo, num, labels):
@@ -2184,13 +2225,15 @@ def _capture_rerun_proof(entry, stage, repo, num, labels):
     consumption still holds after a downstream stage overwrites run_started_at."""
     signal = entry.get("rerun_signal_id")
     attempt = entry.get("rerun_attempt")
-    if not signal or type(attempt) is not int or attempt <= 0 or stage_attempt(entry, stage) != attempt:
+    if (not signal or entry.get("rerun_stage", stage) != stage or type(attempt) is not int
+            or attempt <= 0 or stage_attempt(entry, stage) < attempt):
         return
     if stage == "spec":
         comment = str(entry.get("spec_comment") or "")
         prefix = f"{repo}#{num}#issuecomment-"
         if comment.startswith(prefix) and comment != prefix:
-            entry["rerun_proof"] = {"kind": "comment", "attempt": attempt,
+            entry["rerun_proof"] = {"kind": "comment", "attempt": attempt, "stage": stage,
+                                    "signal_id": signal,
                                     "comment_id": comment[len(prefix):]}
     elif stage == "coding" and entry.get("branch"):
         entry["rerun_proof"] = {"kind": "branch", "attempt": attempt, "branch": entry["branch"]}
@@ -3238,7 +3281,8 @@ def _handoff_current(cfg, item, led):
     comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
     if comments is None:
         return False
-    sig = gate_comment(repo, num, cfg.get("gate_owner", "aethen22"), cfg.get("approve_comments", {}),
+    owner = cfg.get("gate_owner", "aethen22")
+    sig = gate_comment(repo, num, owner, cfg.get("approve_comments", {}),
                        cfg.get("revise_prefix", ""), cfg.get("rerun_prefix", ""), comments=comments)
     if sig and sig[0].startswith("revise:") and item["phase"] == "review":
         sig = None  # match the scan's suppression of out-of-phase revision instructions
@@ -3247,7 +3291,8 @@ def _handoff_current(cfg, item, led):
     if action.startswith("revise-"):
         return (sig and sig[0].startswith("revise:") and f"factory:approve-{stage}" not in labels
                 and sig[1] == entry.get("revise_signal_id") and sig[0].split(":", 2)[2] == entry.get("revise_notes")
-                and _revision_gate(repo, num, item["phase"], "none", labels, dict(entry), sig, comments) == stage)
+                and _revision_gate(repo, num, item["phase"], "none", labels, dict(entry), sig,
+                                   comments, owner) == stage)
     snapshot = {}
     ok, pr, merged = pr_for_issue(cfg, repo, num, entry, snapshot, with_reviews=True)
     return (ok and not merged and item["phase"] == "review" and pr == item.get("pr")
@@ -3276,7 +3321,7 @@ def launch_pending(cfg, key, action):
 
 def _revision_state(led):
     """Snapshot just the request records: pending-only and idle ticks can both change them."""
-    fields = ("repair", "ready_head", "spec_comment", "card_status", "collected_out")
+    fields = ("repair", "ready_head", "spec_comment", "rerun_proof", "card_status", "collected_out")
     return {key: {k: v for k, v in entry.items() if k.startswith("revise_") or k in fields}
             for key, entry in led.items() if any(k in entry for k in (*fields, "revise_signal_id"))}
 
@@ -3396,6 +3441,13 @@ def main():
 
 def cli(args):
     """Serialize the two ledger writers across processes; the OS releases on exit."""
+    if args[:1] == ["--verify-spec"]:
+        # Offline, read-only worker check. stdin is the body read back from GitHub.
+        if len(args) != 2 or not re.fullmatch(r"[1-9]\d*", args[1]):
+            return 1
+        body = sys.stdin.buffer.read().decode("utf-8")
+        return 0 if (_revision_report(body, "spec", args[1], local=True)
+                     and _draft_matches(Path.cwd(), args[1], body)) else 1
     cfg, _ = resolve_locations()
     os.makedirs(STATE, exist_ok=True)
     with factory_config.file_lock(Path(STATE, "scan.lock")):
@@ -3413,6 +3465,9 @@ if __name__ == "__main__":
     try:
         sys.exit(cli(sys.argv[1:]))
     except Exception as e:                                # noqa: BLE001
+        if sys.argv[1:2] == ["--verify-spec"]:
+            print("SPEC-VERIFY-FAILED", file=sys.stderr)
+            sys.exit(1)
         if sys.argv[1:2] == ["--launch-pending"]:
             print(f"HANDOFF-FAILED {e}", file=sys.stderr)
             sys.exit(1)

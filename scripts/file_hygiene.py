@@ -329,6 +329,17 @@ def plan(loc, cfg, apply=False):
         for key in sorted(led):
             try:
                 prepared[key] = _prepare(loc, cfg, key, led, pending)
+            except resources.Quarantined as exc:
+                # Recovery is a separate, restore-only pass. Never adopt an
+                # occupied slot as a deletion candidate, even after a crash.
+                if apply:
+                    with factory_config.file_lock(Path(loc["state"], "scan.lock")):
+                        if led != _read(loc["ledger"]) or pending != _read(pending_path):
+                            raise Blocked("scan state changed during recovery")
+                        eligible(key, led[key], led, pending)
+                        resources.recover_clone(loc, split_key(key)[0])
+                        lines.append(f"cleanup restored {key} interrupted quarantine; retry next run")
+                failed(key, exc)
             except (Keep, OSError, TypeError, ValueError) as exc:
                 failed(key, exc)
         if not prepared:

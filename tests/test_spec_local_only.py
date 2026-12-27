@@ -5,9 +5,12 @@ Run from the repo root: python -m unittest discover -s tests
 """
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest import mock
 
 try:
@@ -22,8 +25,8 @@ BOT = "<!-- factory-bot -->"
 OWNER = {"login": "Aethen22"}          # F20: proof needs the configured pipeline author
 FOREIGN = {"login": "Someoneelse"}
 # F16: the comment carries the pasted spec, so a report body must be substantive (>25 words).
-PAYLOAD = ("Scope: the pipeline logs every stage, keeps the job log and the specs local-only, "
-           "and purges retained runs after the configured days. Tests cover dry and apply, "
+PAYLOAD = ("## Scope\nThe pipeline logs every stage, keeps the job log and the specs local-only, "
+           "and purges retained runs after the configured days.\n## Acceptance criteria\nTests cover dry and apply, "
            "refusal, retention, the enriched worker line and the daily cleanup gates.")
 
 
@@ -70,7 +73,7 @@ class ReviseProofTest(unittest.TestCase):
         entry = {"stage": "spec", "run_started_at": iso(1), "branch": "factory-software-factory-45",
                  "spec_local": True, "revise_signal_id": "c1"}
         comments = [{"id": "c2", "created_at": iso(0.5), "user": OWNER,
-                     "body": f"Spec #{NUM} revised per owner notes\n{PAYLOAD}\n{BOT}"}]
+                     "body": f"Spec #{NUM} revised\n{PAYLOAD}\n{BOT}"}]
         self.assertTrue(scan.revise_delivered(REPO, NUM, "spec", [], entry, comments))
 
     def test_a_foreign_authors_matching_report_is_not_proof(self):
@@ -78,7 +81,7 @@ class ReviseProofTest(unittest.TestCase):
         entry = {"stage": "spec", "run_started_at": iso(1), "branch": "b", "spec_local": True,
                  "revise_signal_id": "c1"}
         comments = [{"id": "c2", "created_at": iso(0.5), "user": FOREIGN,
-                     "body": f"Spec #{NUM} revised per owner notes\n{PAYLOAD}\n{BOT}"}]
+                     "body": f"Spec #{NUM} revised\n{PAYLOAD}\n{BOT}"}]
         self.assertFalse(scan.revise_delivered(REPO, NUM, "spec", [], entry, comments))
         coding = {"stage": "coding", "run_started_at": iso(1), "branch": "b"}
         self.assertFalse(scan.revise_delivered(REPO, NUM, "coding", [], coding, comments))
@@ -109,6 +112,8 @@ class DeliveryRecordsTheArtifactTest(unittest.TestCase):
     def test_collection_revision_and_rerun_require_the_same_fresh_report(self):
         entry = {"stage": "spec", "run_started_at": iso(1), "spec_local": True}
         for heading in ("Spec #45 question", "Spec #45 failed", "Spec #4 delivered",
+                        "Spec #45 discussion", "Spec delivered", "Spec #45 revised later",
+                        "[Read the spec](docs/specs/issue-45.md)",
                         "Factory coding: unrelated", "Spec ready", "Spec #45 delivered?"):
             rows = [{"id": 1, "created_at": iso(.5), "user": OWNER,
                      "body": f"{heading}\n{PAYLOAD}\n{BOT}"},
@@ -125,13 +130,34 @@ class DeliveryRecordsTheArtifactTest(unittest.TestCase):
             self.assertFalse(scan.stage_delivered({}, REPO, NUM, "spec", [], entry))
             self.assertIsNone(scan.rerun_delivered({}, REPO, NUM, "spec", [], entry))
 
+    def test_link_prose_and_incomplete_readback_fail_all_local_proofs(self):
+        with tempfile.TemporaryDirectory() as tree:
+            draft = Path(tree, "docs/specs/issue-45.md")
+            draft.parent.mkdir(parents=True)
+            draft.write_text(PAYLOAD + "\nFinal decision: retain all active work.\n", encoding="utf-8")
+            entry = {"stage": "spec", "run_started_at": iso(1), "spec_local": True, "worktree": tree}
+            pointer = ("Read the full specification and acceptance tests in the document at "
+                       "https://example.org/spec and follow that link to find the full details, "
+                       "behavior and boundaries that are not pasted in this comment.")
+            for payload, expected in ((pointer, False), (PAYLOAD, False),
+                                      (draft.read_text(encoding="utf-8"), True)):
+                body = f"Spec #45 delivered\n\n{payload}\n{BOT}\n"
+                rows = [{"body": body, "id": 77, "created_at": iso(.5), "user": OWNER}]
+                with mock.patch.object(scan, "_api_rows", return_value=rows):
+                    self.assertIs(scan.stage_delivered({}, REPO, NUM, "spec", [], entry), expected)
+                    self.assertIs(scan.revise_delivered(REPO, NUM, "spec", [], entry, rows), expected)
+                    self.assertIs(scan.rerun_delivered({}, REPO, NUM, "spec", [], entry), expected)
+                result = subprocess.run([sys.executable, scan.__file__, "--verify-spec", "45"], cwd=tree,
+                                        input=body.replace("\n", "\r\n").encode(), capture_output=True)
+                self.assertEqual(result.returncode, 0 if expected else 1, result.stderr)
+
     def test_spec_comment_id_is_stored_for_the_next_stage(self):
         entry = {"run_started_at": iso(1), "spec_local": True}
         comments = [{"id": "IC_122", "created_at": iso(0.8), "user": OWNER,
                      "body": f"Spec #{NUM} delivered\n{PAYLOAD}\n{BOT}"},
                     {"id": "IC_123", "created_at": iso(0.5), "user": OWNER,
                      "body": f"Spec #{NUM} revised\nTest the new scope against "
-                             f"docs/specs/issue-12.md. {PAYLOAD}\n{BOT}"},
+                             f"docs/specs/issue-12.md.\n{PAYLOAD}\n{BOT}"},
                     {"id": "IC_124", "created_at": iso(0.1), "user": OWNER,
                      "body": f"Spec #{NUM} question\nA later unrelated comment\n{BOT}"},
                     {"id": "IC_125", "created_at": iso(0.05), "user": FOREIGN,   # F20: skipped

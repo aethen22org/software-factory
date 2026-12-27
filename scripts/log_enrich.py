@@ -44,11 +44,13 @@ _ASSIGN_OP = (r'''(?:^[ \t]*(?:(?:export|set)\s+)?[\w]+[ \t]*=|'''
 # A quoted value is ONE value even across newlines. A terminated quote pair consumes only
 # the value; an unterminated quote consumes the remainder - a leaked second line is worse
 # than omission.
-_ASSIGN_QUOTED = re.compile(_ASSIGN_OP + r'''(?:"[^"]*"|'[^']*'|["'].*)''', re.S | re.M)
+_ASSIGN_QUOTED = re.compile(
+    _ASSIGN_OP + r'''[ \t]*(?:"(?:[^"\\]|\\.)*(?:"|\\?\Z)|'(?:[^'\\]|\\.)*(?:'|\\?\Z))''',
+    re.S | re.M)
 # YAML-style block scalars (token: | / token: >) continue on every indented line below.
 _ASSIGN_BLOCK = re.compile(_ASSIGN_OP + r'''[ \t]*[|>][^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*''', re.M)
 # Line form, plus backslash continuations (GH_TOKEN=abc\<newline>def is one value).
-_ASSIGN = re.compile(_ASSIGN_OP + r'''[^\r\n]*(?:\\\r?\n[^\r\n]*)*''', re.M)
+_ASSIGN = re.compile(_ASSIGN_OP + r'''(?:[^\r\n]*\\[ \t]*\r?\n)*[^\r\n]*''', re.M)
 _PREFIXED = re.compile(r"\b(gh[pousr]_|github_pat_|oauth_|xox[baprs]-|sk-[a-z]*-?|AKIA|glpat-|AIza)"
                        r"[A-Za-z0-9_\-]{6,}")
 _LONG = re.compile(r"[A-Za-z0-9_+/-]{20,}")
@@ -69,8 +71,8 @@ def _redact(value):
         if re.fullmatch(r"[0-9a-f]{40}", match[0]):
             if re.search(r"(?:head:|commit:|@)\s*$", before, re.I):
                 return match[0]
-        elif (re.match(r"^push:", before) or re.search(r"@$", before)) and \
-                re.fullmatch(r"[A-Za-z][A-Za-z0-9._/-]*", match[0]):
+        elif before == "push:" and re.fullmatch(
+                r"push:factory-[\w.-]+-\d+(?:@[0-9a-f]{7,40})?", match.string):
             # push:<branch>(@<sha>): the branch name is verified Git identity, not a secret.
             return match[0]
         return "<redacted>"
@@ -228,28 +230,33 @@ def _narrative(block):
     return "\n".join(line for line in block if not _THINK.match(line)).strip()
 
 
-def _actions(line):
-    """Observed side effects. Only ever called on tool lines (#45 review-2 F15): prose,
-    even a sentence shaped like a command, is not evidence that anything ran."""
-    for op, label in re.findall(r'''--(add|remove)-label(?:=|\s+)["']?([\w:.-]+)''', line):
-        yield f"label-{op}:{label}"
-    for action in re.findall(r"\b(?:label-(?:add|remove):[\w:.-]+|gate:[\w-]+|"
-                             r"commit:[0-9a-f]{7,40}|push:[\w./-]+@[0-9a-f]{7,40}|tests:\d+/\d+)\b", line):
-        yield action
-    tested = re.search(r"\b(\d+)/(\d+) tests? passed\b", line, re.I)
-    if tested:
-        yield f"tests:{tested[1]}/{tested[2]}"
-    commit = re.match(r"^\[[^\]]+ ([0-9a-f]{7,40})\]", line)
-    if commit:
-        yield f"commit:{commit[1]}"
-    push = re.search(r"\b[0-9a-f]+\.\.([0-9a-f]{7,40})\s+\S+ -> ([\w./-]+)", line)
-    if push:
-        yield f"push:{push[2]}@{push[1]}"
-    if not push:
-        cmd = re.search(r"\bgit\s+push\b\s+\S+\s+(?:refs/heads/)?([\w][\w./-]*)", line)
-        if cmd:
-            # A real push command names the branch; a branch is verified Git identity.
-            yield f"push:{cmd[1]}"
+def _result_actions(block):
+    """Pair a command with its own result, never with prose or the next tool.
+    Labels and gates come from the scanner's confirmed writes/reads, not shell flags."""
+    command, output = "", []
+    for line in [*block, "$ end"]:
+        cmd = _COMMAND.match(line)
+        if not cmd:
+            output.append(line.strip())
+            continue
+        result = "\n".join(output)
+        if not re.search(r"(?im)\[rejected\]|\[remote rejected\]|\[blocked:|^(?:fatal:|error:|FAILED\b)", result):
+            if re.match(r"git (?:-C \S+ )?commit\b", command):
+                commit = re.search(r"(?m)^\[[^\]\n]+ ([0-9a-f]{7,40})\]", result)
+                if commit:
+                    yield f"commit:{commit[1]}"
+            elif re.match(r"git (?:-C \S+ )?push\b", command):
+                for push in re.finditer(r"(?m)^[0-9a-f]+\.\.([0-9a-f]{7,40})\s+\S+ -> ([\w./-]+)$", result):
+                    yield f"push:{push[2]}@{push[1]}"
+            elif re.match(r"(?:(?:python[\d.]*|py) -m (?:unittest|pytest)|pytest|npm test)\b", command):
+                tested = re.search(r"(?im)^(\d+)/(\d+) tests? passed\b", result)
+                ran = re.search(r"(?m)^Ran (\d{1,9}) tests? in [\d.]+s\s+OK(?: \(skipped=(\d{1,9})\))?$", result)
+                if tested:
+                    yield f"tests:{tested[1]}/{tested[2]}"
+                elif ran:
+                    yield f"tests:{int(ran[1]) - int(ran[2] or 0)}/{ran[1]}"
+        command = "" if "[BLOCKED:" in line or "✗" in line else cmd[1].strip()
+        output = []
 
 
 def extract_transcript(path):
@@ -272,7 +279,8 @@ def extract_transcript(path):
               if not any(re.match(r"^\s*(?:Query|Prompt|User|System):", s, re.I) for s in b)]
     lines = [line for block in blocks for line in block]
 
-    commands, tools, actions = [], [], []
+    commands, tools = [], []
+    actions = [action for block in blocks for action in _result_actions(block)]
     if any(_is_tool_line(line) for line in lines):
         tools.append("terminal")
     for line in lines:
@@ -282,8 +290,7 @@ def extract_transcript(path):
             cmd = _COMMAND.match(line)
             if cmd and cmd.group(1).strip():
                 commands.append(cmd.group(1).strip())
-            if "[BLOCKED:" not in line:
-                actions.extend(_actions(line))
+            continue  # attempts are not evidence of a write, even if they contain report text
         for name in _TOOLNAME.findall(line):
             if name not in tools:
                 tools.append(name)

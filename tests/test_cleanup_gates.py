@@ -144,6 +144,8 @@ def offline(pid_state="dead", *, labels=("factory:done",), pulls=None, issues=No
             return subprocess.CompletedProcess(args, 1, "", "denied")
         if "get-url" in args:
             return subprocess.CompletedProcess(args, 0, (push_url or origin) if "--push" in args else origin)
+        if "fetch" in args:
+            assert args[args.index("--") + 1].endswith("origin-item.git"), args
         if "ls-remote" in args or "push" in args:
             root = args[args.index("-C") + 1]
             assert real(["git", "-C", root, "remote", "get-url", "origin"], capture_output=True,
@@ -306,16 +308,29 @@ class CleanupGateTest(unittest.TestCase):
         git(adv, "push", "-q", "origin", "main:main")
         return git(adv, "rev-parse", "HEAD")
 
+    def metadata(self):
+        root = Path(self.clone, ".git")
+        return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    def test_preview_never_creates_an_absent_tracking_ref(self):
+        self.advance_origin()
+        git(self.clone, "update-ref", "-d", "refs/remotes/origin/main")
+        before = self.metadata()
+        result = run_plan(self.l, False)
+        self.assertEqual(result["counts"]["clones_removed"], 1, result)
+        self.assertEqual(before, self.metadata())
+
     def test_remote_only_default_tip_is_proved_without_mutating_the_checkout(self):
         """F22: ls-remote names origin's tip but never puts that commit in the item clone, so
-        ancestry used to fail closed and a merged item was kept forever. The preview fetches
-        objects and restores every remote-tracking ref, so the checkout ends as it started."""
+        ancestry used to fail closed. Only a disposable bare repo receives remote objects."""
         tip = self.advance_origin()
         probe = subprocess.run(["git", "-C", self.clone, "cat-file", "-e", tip + "^{commit}"],
                                capture_output=True)
         self.assertNotEqual(probe.returncode, 0)      # the exact remote object is unreadable
         refs_before = git(self.clone, "for-each-ref", "--format=%(refname) %(objectname)")
+        before = self.metadata()
         dry = run_plan(self.l, False)
+        self.assertEqual(before, self.metadata())  # includes reflogs, objects and FETCH_HEAD
         self.assertEqual(dry["counts"]["clones_removed"], 1, dry["lines"])   # ancestry proved
         self.assertEqual(dry["counts"]["blocked"], 0, dry["lines"])
         self.assertEqual(git(self.clone, "for-each-ref", "--format=%(refname) %(objectname)"),
@@ -361,6 +376,64 @@ class CleanupGateTest(unittest.TestCase):
         self.assertTrue(os.path.isdir(self.clone), result["lines"])
         self.assertIn(f"cleanup keep {ITEM} worktrees appeared during cleanup", result["lines"])
         self.assertEqual(result["counts"]["clones_removed"], 0)
+
+    def test_final_open_items_read_cannot_hide_a_clean_unpushed_commit(self):
+        calls = []
+
+        def lookup(repo):
+            calls.append(repo)
+            if len(calls) == 2:
+                git(self.clone, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                    "commit", "-q", "--allow-empty", "-m", "private work")
+            return False
+
+        with offline(), mock.patch.object(hygiene.resources, "repo_open_items", lookup):
+            result = hygiene.plan(self.l, CFG, apply=True)
+        self.assertEqual(calls, [ITEM, ITEM])
+        self.assertEqual(result["counts"]["clones_removed"], 0, result)
+        self.assertEqual(git(self.clone, "rev-list", "--count", "origin/main..HEAD"), "1")
+        self.assertIn(KEY, hygiene._read(self.l["ledger"]))
+
+    def test_new_ref_in_quarantine_restores_clone(self):
+        check = hygiene.resources._clone_state
+
+        def interleave(path, *args):
+            if path.name == "checkout":
+                git(path, "branch", "new-local-ref", "HEAD")
+            return check(path, *args)
+
+        with offline(), mock.patch.object(hygiene.resources, "_clone_state", interleave):
+            result = hygiene.plan(self.l, CFG, apply=True)
+        self.assertEqual(result["counts"]["clones_removed"], 0, result)
+        self.assertIn("new-local-ref", git(self.clone, "branch", "--list"))
+        self.assertIn(KEY, hygiene._read(self.l["ledger"]))
+
+    def test_existing_quarantine_is_never_owned_by_name(self):
+        slot = Path(self.clone + ".quarantine")
+        slot.mkdir()
+        note = slot / "unrelated.txt"
+        note.write_bytes(b"not ours")
+        for apply in (False, True):
+            result = run_plan(self.l, apply)
+            self.assertEqual(result["counts"]["blocked"], 1, result)
+            self.assertEqual(result["counts"]["ledger_purged"], 0)
+            self.assertTrue(Path(self.clone).exists() and Path(self.wt).exists())
+            self.assertEqual(note.read_bytes(), b"not ours")
+
+    def test_interrupted_move_recovers_only_the_recorded_clone(self):
+        with offline(), mock.patch.object(hygiene.resources.shutil, "rmtree", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                hygiene.plan(self.l, CFG, apply=True)
+        moved = Path(self.clone + ".quarantine", "checkout")
+        self.assertTrue(moved.is_dir())
+        (moved / "local.txt").write_bytes(b"after move")
+        run_plan(self.l, False)
+        self.assertTrue(moved.is_dir())
+        result = run_plan(self.l, True)
+        self.assertEqual(result["counts"]["clones_removed"], 0)
+        self.assertEqual(Path(self.clone, "local.txt").read_bytes(), b"after move")
+        self.assertIn(KEY, hygiene._read(self.l["ledger"]))
+        self.assertFalse(moved.parent.exists())
 
     def test_quarantine_is_reversible_when_the_delete_fails(self):
         """F19: disposal renames the clone aside, revalidates it there, and puts it back if the

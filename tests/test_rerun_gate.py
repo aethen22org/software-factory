@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 from tests.test_worker_lifecycle import CFG, KEY, REPO, _StubSubprocess, issue_item
@@ -37,8 +38,8 @@ BRANCH = "factory-software-factory-1"
 MERGE_EVENT = [{"event": "labeled", "label": {"name": "factory:approve-merge"},
                 "actor": {"login": "Aethen22"}, "created_at": "2026-12-24T09:00:00Z"}]
 # #45 review-2 F16: the comment IS the spec artifact, so a delivered report pastes it.
-SPEC_PAYLOAD = ("Scope: daily cleanup stays in dry mode, every stage logs once with measured "
-                "seconds, the job log and specs stay local-only, and each report binds the "
+SPEC_PAYLOAD = ("## Scope\nDaily cleanup stays in dry mode, every stage logs once with measured "
+                "seconds, the job log and specs stay local-only.\n## Acceptance criteria\nEach report binds the "
                 "pasted specification to its own comment id and attempt.")
 
 
@@ -236,7 +237,8 @@ class RerunGateTest(unittest.TestCase):
                "spec_comment": f"{REPO}#1#issuecomment-77",
                "run_started_at": "2026-12-24T12:00:00+00:00"}
         scan._capture_rerun_proof(led, "spec", REPO, 1, [])
-        self.assertEqual(led["rerun_proof"], {"kind": "comment", "attempt": 2, "comment_id": "77"})
+        self.assertEqual(led["rerun_proof"], {"kind": "comment", "attempt": 2, "comment_id": "77",
+                                             "signal_id": "C1", "stage": "spec"})
         self.stub_gh(comments=[{"user": {"login": "Aethen22"}, "created_at": "2026-12-24T11:00:00Z",
                                  "body": f"Spec #1 delivered\n{SPEC_PAYLOAD}\n<!-- factory-bot -->"}])
         # A coding run moves the clock past the spec report: the clock path alone would say False.
@@ -311,10 +313,6 @@ class RevisionGateTest(unittest.TestCase):
     START = "2026-12-25T22:50:00Z"
     FRESH = "2026-12-25T23:01:40Z"
     NOTES = "Keep A: B\nSecond line: Still Mixed Case"
-    # #45 F16: the comment IS the artifact, so a delivered spec report pastes the spec.
-    SPEC_PAYLOAD = ("Scope: daily cleanup stays in dry mode, every stage logs once with measured "
-                    "seconds, the job log and specs stay local-only, and each report binds the "
-                    "pasted specification to its own comment id and attempt.")
     WAIT = {"spec": "factory:spec-approval", "triage": "factory:awaiting-approval"}
 
     def setUp(self):
@@ -364,7 +362,7 @@ class RevisionGateTest(unittest.TestCase):
         """F16/F20: a spec report must carry the pasted artifact and a pipeline author. A
         caller proving rejection passes payload='' for a pointer or status-only body."""
         if payload is None:
-            body = f"{text}\n{self.SPEC_PAYLOAD}" if re.match(r"(?i)\s*#*\s*.*\bspec\b", text) else text
+            body = f"{text}\n{SPEC_PAYLOAD}" if re.match(r"(?i)\s*#*\s*.*\bspec\b", text) else text
         else:
             body = f"{text}\n{payload}"
         return {"id": 8078539687, "user": {"login": "Aethen22"},
@@ -427,6 +425,81 @@ class RevisionGateTest(unittest.TestCase):
         cmd = self.children[-1][0][0]
         with open(cmd[cmd.index("--query-file") + 1], encoding="utf-8") as fh:
             return fh.read()
+
+    def test_approval_and_binding_share_a_single_snapshot_and_configured_author(self):
+        self.cfg["gate_owner"] = "FactoryOwner"
+        self.entry.update(stage="spec", run_started_at=self.START, spec_local=True)
+        self.labels.append(scan.APPROVE_SPEC)
+        self.pages[self.EVENTS] = [{"event": "labeled", "label": {"name": scan.APPROVE_SPEC},
+                                    "actor": {"login": "factoryowner"}, "created_at": "2026-12-25T23:05:00Z"}]
+        report = self.report("Spec #35 delivered")
+        self.pages[self.COMMENTS] = [report]
+        self.check_action("none")
+        self.assertNotIn("spec_comment", self.entry)
+        approved = dict(report, id=77, user={"login": "FactoryOWNER"})
+        later = dict(approved, id=78, created_at="2026-12-25T23:06:00Z")
+        self.pages[self.COMMENTS] = [approved]
+        self.calls.clear()
+
+        def changing(args, timeout=60):
+            if args[3] == self.COMMENTS and self.COMMENTS in self.calls:
+                return True, [approved, later]
+            return self.gh(args, timeout)
+
+        with patch.object(scan, "run", changing):
+            self.check_action("approve-spec->coding")
+        self.assertEqual(self.calls.count(self.COMMENTS), 1)
+        self.assertEqual(self.entry["spec_comment"], self.KEY + "#issuecomment-77")
+        self.pages[self.COMMENTS] = [approved, later]
+        self.check_action("none")
+        self.pages[self.COMMENTS] = [dict(approved, updated_at=later["created_at"])]
+        self.check_action("none")
+
+    def test_revision_and_pending_revalidation_use_configured_owner(self):
+        self.cfg["gate_owner"] = "FactoryOwner"
+        self.command["user"] = {"login": "factoryowner"}
+        self.launch()
+        self.entry["spec_local"] = True
+        report = self.report("Spec #35 revised")
+        self.pages[self.COMMENTS].append(report)
+        pending = self.check_action("revise-spec")  # default account is not proof
+        pending["handoff"] = 3
+        report["user"] = {"login": "FACTORYOWNER"}
+
+        def gh(args, timeout=60):
+            if args == ["gh", "api", self.ISSUES + "/35"]:
+                return True, {**issue_item(35, self.labels), "state": "open"}
+            return self.gh(args, timeout)
+
+        with patch.object(scan, "run", gh):
+            self.assertFalse(scan._handoff_current(self.cfg, pending, self.led))
+        self.check_action("none")
+        self.assertTrue(self.entry["revise_consumed"])
+
+    def test_released_rerun_persists_on_idle_tick_and_survives_coding_spawn(self):
+        self.command["body"] = "factory: rerun spec"
+        self.pages[self.COMMENTS].append(dict(self.report("Spec #35 revised"), id=77))
+        self.entry.update(stage="spec", spec_attempt=2, spec_local=True, lock=None,
+                          run_started_at=self.START, rerun_signal_id=self.command["id"],
+                          rerun_stage="spec", rerun_attempt=2, spec_comment=self.KEY + "#issuecomment-77")
+        scan.save_ledger(self.led)
+        self.assertEqual(self.tick()[1], [])
+        saved = scan.load_ledger()[self.KEY]
+        self.assertEqual(saved["rerun_proof"], {"signal_id": self.command["id"], "stage": "spec",
+                                               "attempt": 2, "kind": "comment", "comment_id": "77"})
+        self.labels.append(scan.APPROVE_SPEC)
+        self.pages[self.EVENTS] = [{"event": "labeled", "label": {"name": scan.APPROVE_SPEC},
+                                    "actor": {"login": "Aethen22"}, "created_at": "2026-12-25T23:05:00Z"}]
+        with patch.object(scan, "add_label", return_value=(True, "")), \
+             patch.object(scan, "prune_consumed", return_value=(True, "")):
+            scan.main()
+        saved = scan.load_ledger()[self.KEY]
+        self.assertEqual(saved["stage"], "coding")
+        self.assertNotEqual(saved["run_started_at"], self.START)
+        self.labels = ["factory:coding"]
+        scan.main()
+        self.assertEqual(len(self.children), 1)
+        self.assertEqual(scan.load_ledger()[self.KEY]["spec_attempt"], 2)
 
     def test_command_grammar_and_newest_valid_owner_signal(self):
         def parse(prefix="factory: revise"):
@@ -643,6 +716,9 @@ class RevisionGateTest(unittest.TestCase):
         self.labels = [self.WAIT["spec"], scan.APPROVE_SPEC]
         self.entry.update(run_started_at=self.START, lock=None)
         self.pages[self.COMMENTS].append(self.report("Spec #35 revised\nFull spec and acceptance criteria"))
+        draft = Path(self.entry["worktree"], "docs/specs/issue-35.md")
+        draft.parent.mkdir(parents=True, exist_ok=True)
+        draft.write_text("Full spec and acceptance criteria\n" + SPEC_PAYLOAD, encoding="utf-8")
         approved = {"actor": "Aethen22", "ts": "2026-12-25T23:05:00Z"}
         self.pages[self.EVENTS] = [{"event": "labeled", "label": {"name": scan.APPROVE_SPEC},
                                     "actor": {"login": approved["actor"]}, "created_at": approved["ts"]}]
@@ -724,6 +800,9 @@ class RevisionGateTest(unittest.TestCase):
         self.launch()                             # the run the delivery report must follow
         self.entry.update(spec_local=True, spec_comment="stale")
         self.pages[self.COMMENTS].append(self.report("Spec #35 revised\nScope, plan and tests"))
+        draft = Path(self.entry["worktree"], "docs/specs/issue-35.md")
+        draft.parent.mkdir(parents=True, exist_ok=True)
+        draft.write_text("Scope, plan and tests\n" + SPEC_PAYLOAD, encoding="utf-8")
         self.check_action("none")
         self.assertTrue(self.entry["revise_consumed"])
         self.assertEqual(self.entry["spec_comment"], f"{REPO}#35#issuecomment-8078539687")

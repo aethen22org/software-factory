@@ -178,7 +178,7 @@ class PrecedenceTest(unittest.TestCase):
         self.stub_gh([issue_item(1, BUILD + ["factory:approve-merge"])],
                      events=[{"event": "labeled", "label": {"name": "factory:approve-merge"},
                               "actor": {"login": "SomeoneElse"}}])
-        scan.issue_events_actor_label = lambda repo, num, want, owner: False
+        scan.issue_events_actor_label = lambda repo, num, want, owner, comments: False
         lines, work = scan.scan_issues(CFG_M, [REPO], {})
         self.assertEqual(lines, [f"{KEY} await-merge none"])
         self.assertEqual(work, [])

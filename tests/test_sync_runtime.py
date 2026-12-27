@@ -650,7 +650,7 @@ class UntrackMigrationTest(unittest.TestCase):
         return other
 
     def run_step(self, checkout, flag):
-        p = subprocess.run([sys.executable, SYNC_SCRIPT, flag],
+        p = subprocess.run([sys.executable, SYNC_SCRIPT, flag, "--writers-stopped"],
                            env=sync_env(checkout, self.tmp), capture_output=True)
         self.assertEqual(p.returncode, 0, dec(p.stderr))
         return dec(p.stdout)
@@ -707,6 +707,77 @@ class UntrackMigrationTest(unittest.TestCase):
         self.assertIn("kept-newer logs/progress.jsonl", out)
         self.assertEqual(Path(other, "logs", "progress.jsonl").read_text(encoding="utf-8"),
                          "written after the update\n")
+
+    def test_forward_slash_root_and_only_manifest_members_are_restored(self):
+        other = Path(self.second_checkout()).as_posix()
+        self.run_step(other, "--preserve-untracked")
+        home = Path(other, "state", "untrack-migration")
+        for rel in ("operator-note.txt", "logs/other.jsonl"):
+            (home / rel).write_bytes(b"not a saved file")
+        git(other, "checkout", "-q", self.head)
+        self.assertIn("restored=2", self.run_step(other, "--restore-untracked"))
+        for rel in ("operator-note.txt", "logs/other.jsonl"):
+            self.assertEqual((home / rel).read_bytes(), b"not a saved file")
+            self.assertFalse(Path(other, rel).exists())
+
+    def test_required_writer_stop_and_late_legacy_append(self):
+        other = self.second_checkout()
+        log = Path(other, "logs/progress.jsonl")
+        p = subprocess.run([sys.executable, SYNC_SCRIPT, "--preserve-untracked"],
+                           env=sync_env(other, self.tmp), capture_output=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("writers-stopped", dec(p.stderr))
+        rename = Path.rename
+
+        def append_before_move(path, destination):
+            if path == log:
+                # Legacy writer ignores progress.lock; it writes after inventory.
+                with log.open("ab") as fh:
+                    fh.write(b"last legacy row\n")
+            return rename(path, destination)
+
+        before = log.read_bytes()
+        with mock.patch.object(Path, "rename", append_before_move):
+            sync_mod.preserve_untracked(other, "main")
+        git(other, "checkout", "-q", self.head)
+        self.run_step(other, "--restore-untracked")
+        self.assertEqual(log.read_bytes(), before + b"last legacy row\n")
+
+    def test_interrupted_preserve_retries_without_replacing_saved_history(self):
+        other = self.second_checkout(appended=True)
+        log = Path(other, "logs/progress.jsonl")
+        before = log.read_bytes()
+        save = sync_mod.factory_config.save_json
+
+        def interrupted(path, data):
+            if not log.exists():
+                raise OSError("interrupted before checkpoint")
+            save(path, data)
+
+        with mock.patch.object(sync_mod.factory_config, "save_json", interrupted), self.assertRaises(OSError):
+            sync_mod.preserve_untracked(other, "main")
+        self.run_step(other, "--preserve-untracked")
+        sync_mod.factory_config.append_progress(log, "new writer\n")
+        with self.assertRaisesRegex(sync_mod.SyncRefusedError, "writer recreated"):
+            sync_mod.preserve_untracked(other, "main")
+        self.assertEqual(Path(other, "state/untrack-migration/logs/progress.jsonl").read_bytes(), before)
+        self.assertEqual(log.read_text(encoding="utf-8"), "new writer\n")
+
+    def test_tampering_or_redirection_on_backup_side_refuses_restore(self):
+        other = self.second_checkout()
+        self.run_step(other, "--preserve-untracked")
+        git(other, "checkout", "-q", self.head)
+        saved = Path(other, "state/untrack-migration/docs/specs/issue-9.md")
+        link = Path(other, "operator-copy")
+        os.link(saved, link)
+        with self.assertRaisesRegex(sync_mod.SyncRefusedError, "redirected"):
+            sync_mod.restore_untracked(other, "main")
+        link.unlink()
+        saved.write_bytes(b"substituted")
+        with self.assertRaisesRegex(sync_mod.SyncRefusedError, "checksum"):
+            sync_mod.restore_untracked(other, "main")
+        self.assertFalse(Path(other, "docs/specs/issue-9.md").exists())
+        self.assertTrue(saved.exists())
 
     def test_a_stage_worker_cannot_run_the_migration(self):
         """Orchestrator-only, like --ping: a worker never rearranges a checkout it may not update."""

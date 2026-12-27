@@ -398,9 +398,9 @@ class LifecycleTest(unittest.TestCase):
 
     # S4 makes the comment the artifact, so the body must carry the pasted spec itself
     # (#45 review-2 F16): a link or a status sentence is not delivery evidence.
-    SPEC_BODY = ("The item untracks logs and specs, enriches the job log with sanitized "
+    SPEC_BODY = ("## Scope\nThe item untracks logs and specs, enriches the job log with sanitized "
                  "commands and actions, moves retention and disposal into the daily review "
-                 "only, and proves every spec from the comment rather than a remote path.")
+                 "only.\n## Acceptance criteria\nProve every spec from the comment rather than a remote path.")
 
     def test_spec_deliverable_is_a_bot_comment_after_the_run(self):
         led = {KEY: self.entry(stage="spec", lock="factory:working-spec", phase="spec-in-flight",

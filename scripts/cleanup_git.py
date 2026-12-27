@@ -9,6 +9,8 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -19,6 +21,10 @@ class Keep(Exception):
 
 class Blocked(Keep):
     """A check or write failed. The daily event must report a blocked outcome."""
+
+
+class Quarantined(Blocked):
+    """Never dispose of an existing quarantine. Only its journal can authorize recovery."""
 
 
 def run(args):
@@ -82,7 +88,8 @@ def direct(path):
 
 
 def git(root, *args):
-    return run(["git", "--no-optional-locks", "-C", os.fspath(root), *args])
+    return run(["git", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+                "-C", os.fspath(root), *args])
 
 
 def verify_origin(root, repo):
@@ -96,10 +103,21 @@ def verify_origin(root, repo):
             raise Blocked("origin mismatch")
 
 
-def clone_root(loc, repo):
+def _clone_path(loc, repo):
     if not re.fullmatch(r"[\w-]+/[\w.-]+", repo) or repo.split("/")[1] in (".", ".."):
         raise Blocked("invalid item repository")
-    root = direct(Path(loc["local_root"], repo.split("/")[1]))
+    return direct(Path(loc["local_root"], repo.split("/")[1]))
+
+
+def _reservation(loc, root):
+    return (direct(root.with_name(root.name + ".quarantine")),
+            direct(Path(loc["state"], "clone-quarantine-" + root.name + ".json")))
+
+
+def clone_root(loc, repo):
+    root = _clone_path(loc, repo)
+    if any(p.exists() for p in _reservation(loc, root)):
+        raise Quarantined("occupied clone quarantine")
     verify_origin(root, repo)
     return root
 
@@ -212,45 +230,24 @@ def _has_object(root, oid):
     return True
 
 
-def _remote_tracking(root):
-    """Hard remote-tracking refs and their OIDs (symrefs follow, so they are left alone)."""
-    out = []
-    for line in git(root, "for-each-ref",
-                    "--format=%(refname) %(symref) %(objectname)", "refs/remotes/").splitlines():
-        fields = line.split()
-        if len(fields) == 2:
-            out.append((fields[0], _oid(fields[1])))
-    return out
-
-
-def ensure_base(root, default, base):
-    """Prove ancestry against origin's EXACT default tip (#45 review-2 F22).
-
-    ls-remote names the commit but never puts it in this clone: after a server-side rebase
-    merge-base fails closed, so a merged item is kept forever. Fetching a branch head also
-    refreshes origin's remote-tracking refs, so their OIDs are captured first and restored
-    afterwards - the checkout ends exactly as it started, and --no-write-fetch-head leaves no
-    FETCH_HEAD. Fails closed when the exact remote object still cannot be proved.
-    """
+@contextmanager
+def ancestry_repo(root, default, base):
+    """A server-side landing may be missing locally. Never fetch into a user's clone:
+    even resetting the old tracking tip would change objects, reflogs and concurrent refs."""
     base = _oid(base)
     if _has_object(root, base):
-        return base
-    if not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", str(default)) or ".." in str(default):
+        yield root
+        return
+    if not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", default) or ".." in default:
         raise Blocked("invalid remote default for ancestry fetch")
-    tracking = _remote_tracking(root)
-    try:
-        git(root, "fetch", "--no-write-fetch-head", "-q", "--no-tags", "origin",
-            "refs/heads/" + str(default))
-    except Blocked as exc:
-        raise Blocked("remote default commit unavailable") from exc
-    for name, oid in tracking:
-        try:
-            git(root, "update-ref", name, oid)
-        except Blocked:
-            pass                              # best-effort restore; the objects are what we need
-    if not _has_object(root, base):
-        raise Blocked("remote default commit unavailable")
-    return base
+    url = git(root, "ls-remote", "--get-url", "origin")
+    with tempfile.TemporaryDirectory(prefix="factory-ancestry-") as evidence:
+        git(evidence, "init", "--bare", "-q")
+        git(evidence, "fetch", "--no-tags", "--no-write-fetch-head", "-q", "--", url,
+            f"refs/heads/{default}:refs/heads/evidence")
+        if git(evidence, "rev-parse", "refs/heads/evidence^{commit}") != base:
+            raise Blocked("remote default changed")
+        yield evidence
 
 
 def _local(root, ref):
@@ -278,12 +275,13 @@ def branch_plan(root, repo, branch, entry, wt, scan):
     default, base, remote = _remote(root, ref)
     if branch == default:
         raise Keep("default branch")
-    # F22: ancestry must be proved against the exact remote tip, not a name we cannot resolve.
-    base = ensure_base(root, default, base)
     local = _local(root, ref)
     merged = pr_evidence(repo, branch, entry.get("pr"), default, scan)
-    for oid in {remote, local} - {None, merged}:
-        git(root, "merge-base", "--is-ancestor", oid, base)
+    tips = {remote, local} - {None, merged}
+    if tips:
+        with ancestry_repo(root, default, base) as evidence:
+            for oid in tips:
+                git(evidence, "merge-base", "--is-ancestor", oid, base)
     for path, checked in _worktrees(root):
         if checked == ref and (not wt or path != canonical(wt)):
             raise Keep("branch checked out elsewhere")
@@ -322,65 +320,94 @@ def _retry_readonly(func, path, exc):
     func(path)
 
 
-def remove_clone(loc, repo, root, base, removed, apply, default=""):
-    """A clean checkout can still contain unpushed refs, stashes or linked worktrees.
+def _identity(path):
+    info = direct(path).stat()
+    if not info.st_ino or not stat.S_ISDIR(info.st_mode):
+        raise Blocked("directory identity unavailable")
+    return [info.st_dev, info.st_ino]
 
-    #45 review-2 F19: the paginated GitHub lookup is slow and unheld, so a local edit made
-    while it runs must never be disposed of. Every decision is re-read after the slow reads,
-    immediately before disposal, and disposal is a reversible quarantine rename: the clone is
-    moved aside, revalidated there, and only then deleted. Anything that changed keeps the
-    clone (or puts it back) and reports a retryable outcome.
-    """
-    control = direct(loc["repo_root"])
-    if root == control or root in control.parents or control in root.parents:
-        return 0
+
+def _clone_state(root, repo, evidence, base, skipped, removed_refs):
+    """All checks are local, including after the last remote read and after rename."""
     verify_origin(root, repo)
-    skipped = {canonical(wt) for wt, _ in removed if wt} if not apply else set()
-    if any(path != canonical(root) and path not in skipped for path, _ in _worktrees(root)):
-        raise Keep("other registered worktrees")
-    if git(root, "status", "--porcelain", "--ignored", "--untracked-files=all"):
-        raise Keep("dirty clone")
-    if repo_open_items(repo):
-        raise Keep("open factory items")
-    base = ensure_base(root, default, base) if default else _oid(base)
-    # Re-read after the slow lookups: identity, worktrees, clean status, refs, ancestry.
-    verify_origin(root, repo)
-    # The item's own worktree is already this plan's disposal (dry keeps it on disk), so only
-    # a worktree that appeared for someone else blocks the clone.
     if any(path != canonical(root) and path not in skipped for path, _ in _worktrees(root)):
         raise Keep("worktrees appeared during cleanup")
-    if git(root, "status", "--porcelain", "--ignored", "--untracked-files=all"):
-        raise Keep("clone changed during cleanup")
-    git(root, "merge-base", "--is-ancestor", "HEAD", base)
-    removed_refs = {ref for _, ref in removed} if not apply else set()
-    for line in git(root, "for-each-ref", "--format=%(refname) %(objectname)").splitlines():
+    head = _oid(git(root, "rev-parse", "HEAD"))
+    refs = git(root, "for-each-ref", "--format=%(refname) %(objectname)")
+    tips = {head}
+    for line in refs.splitlines():
         ref, _, oid = line.partition(" ")
         if ref in removed_refs or ref.startswith("refs/remotes/origin/"):
             continue
         if not ref.startswith("refs/heads/"):
             raise Keep("other local refs")
-        git(root, "merge-base", "--is-ancestor", _oid(oid), base)
-    if repo_open_items(repo):
-        raise Keep("open factory items appeared during cleanup")
-    if apply:
-        quarantine = direct(root.with_name(root.name + ".quarantine"))
-        if quarantine.exists():
-            # A previous disposal died mid-delete; finish it before touching the clone.
-            shutil.rmtree(quarantine, onerror=_retry_readonly)
-            if quarantine.exists():
-                raise Blocked("quarantine remains")
-        os.replace(root, quarantine)
+        tips.add(_oid(oid))
+    for tip in tips:
+        git(evidence, "merge-base", "--is-ancestor", tip, base)
+    if git(root, "status", "--porcelain", "--ignored", "--untracked-files=all"):
+        raise Keep("clone changed during cleanup")
+    return _identity(root), _identity(root / ".git"), head, refs
+
+
+def _receipt(repo, slot, clone):
+    return {"repo": repo, "slot": _identity(slot), "clone": _identity(clone),
+            "git": _identity(clone / ".git")}
+
+
+def recover_clone(loc, repo):
+    """Under scan.lock, restore an interrupted move only. Never sweep a sibling by name."""
+    root = _clone_path(loc, repo)
+    slot, journal = _reservation(loc, root)
+    moved = direct(slot / "checkout")
+    if (root.exists() or not journal.is_file() or not moved.is_dir()
+            or json.loads(journal.read_text(encoding="utf-8")) != _receipt(repo, slot, moved)):
+        raise Blocked("occupied or unverifiable clone quarantine")
+    verify_origin(moved, repo)
+    if os.path.lexists(root):
+        raise Blocked("clone destination occupied")
+    moved.rename(root)
+    slot.rmdir()  # only when empty
+    journal.unlink()
+
+
+def remove_clone(loc, repo, root, base, removed, apply, default=""):
+    control = direct(loc["repo_root"])
+    if root == control or root in control.parents or control in root.parents:
+        return 0
+    if root != clone_root(loc, repo):
+        raise Blocked("unexpected clone path")
+    skipped = {canonical(wt) for wt, _ in removed if wt} if not apply else set()
+    removed_refs = {ref for _, ref in removed} if not apply else set()
+    with ancestry_repo(root, default, base) as evidence:
+        def check(path):
+            source = path if evidence == root else evidence
+            return _clone_state(path, repo, source, base, skipped, removed_refs)
+
+        initial = check(root)
+        for _ in range(2):
+            if repo_open_items(repo):
+                raise Keep("open factory items")
+            if check(root) != initial:
+                raise Keep("clone changed during cleanup")
+        if not apply:
+            return 1
+        slot, journal = _reservation(loc, root)
+        slot.mkdir(mode=0o700)  # exclusive reservation; a collision is NEVER ours to delete
+        moved = slot / "checkout"
+        with journal.open("x", encoding="utf-8") as fh:
+            json.dump(_receipt(repo, slot, root), fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        root.rename(moved)
         try:
-            verify_origin(quarantine, repo)
-            if git(quarantine, "status", "--porcelain", "--ignored", "--untracked-files=all"):
+            if check(moved) != initial or os.path.lexists(root):
                 raise Keep("clone changed during quarantine")
-            shutil.rmtree(quarantine, onerror=_retry_readonly)
-        except (Keep, Blocked, OSError):
-            if not root.exists() and quarantine.exists():
-                os.replace(quarantine, root)   # reversible: restore the clone untouched
+            shutil.rmtree(moved, onerror=_retry_readonly)
+            if moved.exists() or os.path.lexists(root):
+                raise Blocked("clone remains")
+        except (Keep, OSError):
+            recover_clone(loc, repo)
             raise
-        if quarantine.exists():
-            raise Blocked("clone remains")
-        if root.exists():
-            raise Blocked("clone moved back unexpectedly")
+        slot.rmdir()
+        journal.unlink()
     return 1

@@ -273,6 +273,39 @@ Ignore inventory: `state/`, `runs/`, `logs/`, `docs/specs/`, `*.tmp`, `__pycache
 --check` reports nothing for them — no `STRAY-RUNTIME`, `MISSING-IN-DEFAULT` or `LOCAL-REF`,
 because drift is judged against tracked blobs only.
 
+### One-time untrack migration
+
+Post-merge orchestrator only, before **any** checkout or fast-forward that removes tracked
+logs or specs. Untracking in the PR checkout does not preserve a second checkout's files.
+
+1. Arrange a maintenance window with the owner. Stop dispatch, daily review and every other
+   writer, drain all workers, and verify none remain. Keep them stopped until the restore
+   and checks below finish. Old writers ignore the new locks. `--writers-stopped` is an
+   operator attestation, not a way to stop a running job. Do not proceed if uncertain.
+2. From the existing control plane on its default branch, `git fetch origin`. Verify the
+   same-repo `git ls-remote --symref origin HEAD` branch and full OID against the confirmed
+   landing and `git rev-parse origin/<default>`. Require `git merge-base --is-ancestor HEAD
+   <oid>`, no staged changes, and no unrelated edits. Stop on any mismatch; do not reset.
+3. The old checkout lacks the flags. Disable line-ending conversion for this export only:
+   `git -c core.autocrlf=false archive --format=zip --output=<scratch>/upgrade.zip <oid> scripts`,
+   then `python -m zipfile -e
+   <scratch>/upgrade.zip <scratch>/incoming` into a fresh private directory outside `runs/`
+   and the checkout. Compare `git hash-object --no-filters <scratch>/incoming/scripts/<file>`
+   against `git rev-parse <oid>:scripts/<file>` for `sync-runtime.py`, `factory_config.py`
+   and `runtime_surface.py`. Never execute code from a PR checkout or an unverified export.
+4. With `FACTORY_REPO` and `FACTORY_CONFIG` pointing at the original checkout and its config,
+   run `FACTORY_ORCHESTRATOR=1 python <scratch>/incoming/scripts/sync-runtime.py
+   --preserve-untracked --writers-stopped`. Check the saved paths, count and incoming OID.
+   Only then fast-forward that checkout with `git merge --ff-only <oid>` and verify HEAD.
+   Run the same verified helper with `--restore-untracked --writers-stopped` instead. Confirm
+   restored counts, local history and specs, and that `git ls-files logs/ docs/specs/` is empty.
+5. On interruption keep `state/untrack-migration/` intact. Retry preserve at the original
+   HEAD or restore at the recorded incoming HEAD. Never overwrite the snapshot. If a writer
+   recreated a file, stop and reconcile both copies with the owner, including any `kept-newer`
+   report. Only after verification run the usual merged-default install/check and resume writers.
+
+### Daily operation
+
 Job-log schema (`scripts/factory-log.py`, one JSON object per line). Core keys: `ts`, `kind`
 (`tick | stage | worker-summary | spawn | prune | proposal | sync | merge | drift | cleanup`), `item`, `stage`,
 `status`, `duration_s`, `worker`, `error`, `note`, `attempt`, `approved_by`, `approved_at`.
@@ -286,6 +319,8 @@ report with `--thought/--commands/--tools/--answer/--actions/--tool-calls`; the 
 the same fields from `runs/<key>-<stage>-<n>.out` via `--transcript` or
 `factory-scan.log_progress(event, transcript=...)`. A complete trailing session summary
 produces a `worker-summary` independent of worktree disposal. Only `stage` counts in health.
+Commands record attempts. Git and test actions require matching result lines; gate and label
+actions come from the scanner. Separate repeated values with commas; escape literal commas as `\,`.
 
 Config keys: `retention_days` (default 1 — job-log events past the daily review window are
 purged) and `cleanup_mode` (`dry` reports counts and writes nothing, `apply` deletes; unset or
@@ -306,8 +341,11 @@ Cleanup gates (`scripts/file_hygiene.py`, daily/orchestrator path only):
   `runs/wt-<safe>` via Git, never an arbitrary directory. Check its spec against the index
   and HEAD; never guess a same-number control-plane path.
 - clone: exact fetch and push origin, clean status, no unmerged work, other worktrees, active
-  ledger peers or paginated open factory items. Never remove the control plane.
+  ledger peers or paginated open factory items. Never remove the control plane. Recheck after
+  remote reads and in an exclusively reserved quarantine. A journaled interrupted move can
+  only be restored, never swept by name. A foreign or ambiguous slot requires owner inspection.
 - branches: verify PR identity, review evidence, remote default and each tip independently.
+  Prove missing default commits in an isolated bare repository, not by changing tracking refs.
   Use the checked remote OID as a deletion lease and compare-and-delete the local ref.
   A refused push logs `blocked`, keeps both refs, clone and retry record, and is never rerouted.
 - one `kind=cleanup` job-log event per run carrying the counts
@@ -321,4 +359,8 @@ naming a different one; the #38 F1 negation guard stays. The commit-on-`docs/spe
 kept only for legacy entries (`entry.spec_local` unset, set by `worker_prompt()` for a spec run).
 `worker_prompt()` puts the local file path in `spec` only when it exists in the worktree and
 always sets `spec_comment`. Collection, revision, rerun and direct approval bind the newest
-fresh, item-bound report with a substantive body; a mere status line is never a local spec.
+fresh, item-bound report by the configured pipeline author. Local reports require the exact
+numbered heading, `## Scope` and `## Acceptance criteria` sections, and the complete draft.
+Verify the posted body with `factory-scan.py --verify-spec <n>` before releasing the spec lock.
+Order the approval and artifact on the same snapshot. Retain the verified comment ID with
+the rerun signal, stage and attempt so a downstream clock cannot spend the request twice.

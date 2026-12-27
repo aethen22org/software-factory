@@ -144,11 +144,11 @@ class ExtractTest(unittest.TestCase):
         key = "aethen22org/software-factory#45"
         entry = {"stage": "coding", "coding_attempt": 1, "lock": None, "run_out": self.out,
                  "run_actions": ["gate:approve-spec", "label-add:factory:working-coding"]}
-        # F15: write evidence belongs on TOOL lines. A prose sentence shaped like a command
-        # is not proof that anything ran.
+        # F15: each action is supported by a separate result, not command text.
         sep = "────────────────────────────────────────"
-        tool_lines = (f"💻 $ git commit -m fix  commit:{SHA}  1.1s\n{sep}\n"
-                      f"💻 $ git push origin abc1234..{SHA} main -> topic  13/13 tests passed\n{sep}\n")
+        tool_lines = (f"💻 $ git commit -m fix  1.1s\n[main {SHA}] fix\n{sep}\n"
+                      f"💻 $ git push origin main:topic\n   abc1234..{SHA} main -> topic\n{sep}\n"
+                      f"💻 $ python -m unittest\nRan 13 tests in 0.1s\n\nOK\n{sep}\n")
         Path(self.out).write_text(TRANSCRIPT.replace("Factory findings:",
                                                      tool_lines + "Factory findings:"), encoding="utf-8")
         with mock.patch.multiple(scan, resolve_locations=lambda: ({}, {}), STATE=self.tmp,
@@ -183,11 +183,24 @@ class ExtractTest(unittest.TestCase):
         branch = "factory-software-factory-45"
         text = TRANSCRIPT.replace("PR #46 opened and all suites pass. Ready for review.",
                                   "────────────────────────────────────────\n"
-                                  f"💻 $ git push origin {branch}  1.4s\n")
+                                  f"💻 $ git push origin {branch}  1.4s\n"
+                                  f"  abc1234..3456789  HEAD -> {branch}\n")
         Path(self.out).write_text(text, encoding="utf-8")
         detail = enrich.extract_transcript(self.out)
-        self.assertIn(f"push:{branch}", detail["actions"])
-        self.assertIn(f"push:{branch}", json.dumps(detail))
+        self.assertIn(f"push:{branch}@3456789", detail["actions"])
+
+    def test_commands_are_attempts_not_confirmed_results(self):
+        block = ("$ echo gh issue edit 45 --add-label draft\ngh issue edit 45 --add-label draft\n"
+                 "$ echo git push\nabc1234..bbbbbbb  main -> fake\n"
+                 "$ git push origin topic\n ! [rejected] topic -> topic\n"
+                 "$ git commit -m 'commit:abcdef0'\nnothing to commit\n"
+                 "$ python -m pytest\n13/13 tests passed\n")
+        Path(self.out).write_text(TRANSCRIPT.replace("Factory coding:", block + "Factory coding:"),
+                                  encoding="utf-8")
+        data = enrich.extract_transcript(self.out)
+        self.assertIn("git push origin topic", data["commands"])
+        self.assertIn("tests:13/13", data["actions"])
+        self.assertFalse(any(a.startswith(("label-", "push:", "commit:")) for a in data["actions"]))
 
     def test_quoted_and_block_assignments_are_redacted_whole(self):
         """F13: a quoted or block-scalar assignment is ONE value across newlines, so the
@@ -274,6 +287,19 @@ class LogEventTest(unittest.TestCase):
             self.assertIn("<redacted>", event)
             for value in ("harmless-sample", "SYNTHETIC", "short value", "sample-value", "abcdefghi", "123456789012345678901"):
                 self.assertNotIn(value, event)
+
+    def test_short_multiline_tails_never_reach_serialized_events(self):
+        transcript = Path(self.tmp, "multiline.out")
+        sample = ("GH_TOKEN=abc\\\nmid\\\ntail-one\n"
+                  'GH_TOKEN =  "start\\"quoted\ntail-two"\n'
+                  "export GH_TOKEN= 'start\ntail-three'\n"
+                  'GH_TOKEN = "incomplete\ntail-four')
+        transcript.write_text(TRANSCRIPT.replace("Ready for review.", "\n" + sample), encoding="utf-8")
+        for args in (["--answer", sample, "--actions", sample, "--commands", sample],
+                     ["--transcript", str(transcript)]):
+            blob = json.dumps(log_line(self.env, args))
+            self.assertIn("<redacted>", blob)
+            self.assertNotIn("tail-", blob)
 
     def test_self_report_adds_the_new_fields(self):
         event = log_line(self.env, ["--item", "Aethen22/x#1", "--stage", "coding",
