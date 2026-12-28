@@ -6,6 +6,8 @@ description: Use when classifying a factory issue or draft card.
 # Triage
 
 For GitHub reads, use gh --jq or --template, or read a saved file with file tools.
+For local JSON in the worktree use `read_file` or `search_files`. Leave the ledger
+and pending queue to the scanner. The assignment already identifies your attempt.
 Unattended runs block inline Python flags, pipes to Python and temporary parsing
 scripts. Keep redirected output in a worktree-relative path.
 

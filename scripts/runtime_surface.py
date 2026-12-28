@@ -145,10 +145,12 @@ def _job_value(key, value, repo_root):
         value = normalize_prompt(value, repo_root)
         if key == "prompt":
             return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+        return factory_config.directory_path(value)
     return value
 
 
 def assert_cron_job(declared, jobs_json, repo_root="", artifact=None):
+    repo_root = factory_config.directory_path(repo_root)
     job = declared.get("job", declared)
     name = job.get("name")
     artifact = artifact or (DAILY if name == "software-factory-daily-review" else TICK)

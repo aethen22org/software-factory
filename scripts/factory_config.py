@@ -19,12 +19,15 @@ acceptance, in every module: a config must declare owners or gate_owner.
 Stdlib only: yaml is not guaranteed in the interpreter that runs cron scripts.
 """
 import json
+import ntpath
 import os
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
 MARKER_NAME = "factory-config.yaml"
+# Only these locations are always directories. Arbitrary sync destinations can be files.
+DIRECTORY_KEYS = ("repo_root", "hermes_home", "state", "runs", "runtime_scripts")
 
 # Only these per-item Markdown files belong to _post_comment and daily cleanup.
 COMMENT_SUFFIXES = ("merge-evidence", "forge-ping", "review-turns-ping")
@@ -143,6 +146,12 @@ def default_hermes_home():
     return os.path.join(os.path.expanduser("~"), ".local", "share", "hermes")
 
 
+def directory_path(value):
+    """Trim directory separators without resolving '..' or turning C:/ into drive-relative C:."""
+    drive, tail = ntpath.splitdrive(str(value))
+    return drive + (tail.rstrip("/\\") or tail[:1])
+
+
 def _expand(value, resolved):
     """Fill {key} placeholders from already-resolved keys; an unknown placeholder is an error."""
     out = str(value)
@@ -150,7 +159,11 @@ def _expand(value, resolved):
         if "{" not in out:
             break
         for key, val in resolved.items():
-            out = out.replace("{" + key + "}", str(val))
+            token, path = "{" + key + "}", str(val)
+            # A filesystem root already supplies the separator for a child path.
+            if path.endswith(("/", "\\")):
+                out = out.replace(token + "/", path).replace(token + "\\", path)
+            out = out.replace(token, path)
     if "{" in out:
         raise ValueError(f"unresolved placeholder in config paths: {out}")
     return out
@@ -293,3 +306,19 @@ def find_config(script_file=None):
         if is_factory_config(cfg):
             return cand, cfg
     raise FileNotFoundError("factory config not found: " + "; ".join(tried))
+
+
+def progress_path(script_file):
+    """Resolve the same local log for the stage writer and the daily reader."""
+    _, cfg = find_config(script_file)
+    paths = cfg.get("paths") or {}
+    if not isinstance(paths, dict):
+        paths = {}
+    derived = derived_repo_root(script_file)
+    resolved = {"local_root": directory_path(cfg.get("local_root") or derived)}
+    root = os.environ.get("FACTORY_REPO") or _expand(paths.get("repo_root") or "", resolved) or derived
+    resolved["repo_root"] = directory_path(root)
+    resolved["config"] = (os.environ.get("FACTORY_CONFIG") or _expand(paths.get("config") or "", resolved)
+                          or os.path.join(resolved["repo_root"], "config.yaml"))
+    return (os.environ.get("FACTORY_PROGRESS") or _expand(paths.get("progress") or "", resolved)
+            or os.path.join(resolved["repo_root"], "logs", "progress.jsonl"))

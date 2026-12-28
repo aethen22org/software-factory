@@ -101,6 +101,18 @@ class RuntimeSurfaceTest(unittest.TestCase):
         self.assertNotEqual(surface.assert_cron_job({"job": job}, {"jobs": [dict(
             job, prompt="divide x//2 by x/2")]}, "C:/repo"), [])
 
+    def test_trailing_repo_separators_do_not_create_prompt_or_workdir_drift(self):
+        job = {"name": "tick", "prompt": "Run in {repo_root}.", "workdir": "{repo_root}", "enabled": True}
+        live = dict(job, prompt="Run in C:/repo.", workdir=r"C:\repo", enabled=False)
+        for suffix in ("/", "\\"):
+            result = surface.assert_cron_job(job, [live], "C:/repo" + suffix)
+            self.assertEqual(result, [f"ASSERT-DRIFT {surface.TICK} enabled expected=true live=false"])
+        live.update(enabled=True, workdir="C:/repo///")
+        self.assertEqual(surface.assert_cron_job(job, [live], "C:/repo"), [])
+        live.update(workdir="C:/other/")
+        self.assertEqual(surface.assert_cron_job(job, [live], "C:/repo"),
+                         [f"ASSERT-DRIFT {surface.TICK} workdir mismatch"])
+
     def _audit(self, tmp):
         targets = {key: str(Path(tmp, path)) for key, path in surface.LIVE_STORES.items()}
         targets.update(hermes_home=tmp, repo_root="/repo", assert_surface=[

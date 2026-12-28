@@ -76,13 +76,15 @@ def _resolve_paths(cfg):
     derived_root = _derived_repo_root()
     block = cfg.get("paths")
     block = block if isinstance(block, dict) else {}
-    resolved = {"local_root": cfg.get("local_root") or derived_root}
+    resolved = {"local_root": factory_config.directory_path(cfg.get("local_root") or derived_root)}
 
     def pick(key, default):
         value = block.get(key) or ""          # empty in config = use the derived default
         if value:
             value = _expand(value, resolved)
         chosen = os.environ.get(_ENV_OVERRIDE.get(key, "")) or value or default
+        if key in factory_config.DIRECTORY_KEYS:
+            chosen = factory_config.directory_path(chosen)
         resolved[key] = chosen
         return chosen
 
@@ -2171,22 +2173,29 @@ def _revision_for_prompt(item, entry, stage, attempt):
     return ""
 
 
-def _triage_baseline(comments, worker, num, signal_id):
-    """Pick only a worker proposal preceding this command in the issue's comment stream."""
-    if not signal_id:
+def _triage_baseline(comments, worker, num, signal_id=None, *, approved_at=None):
+    """Find a verified proposal preceding the revision command or triage approval."""
+    if not signal_id and not approved_at:
         return None
     baseline = None
     for row in comments or []:
         if not isinstance(row, dict):
             continue
-        if row.get("id") == signal_id:
+        if signal_id and row.get("id") == signal_id:
             return baseline
+        if approved_at:
+            created = _utc(row.get("created_at"))
+            if not created or created >= approved_at:
+                continue
+            # Never substitute an older proposal if the latest one was edited or incomplete.
+            if str(row.get("body", "")).rstrip().endswith(BOT_MARKER):
+                baseline = None
         if (isinstance(row.get("user"), dict) and same_login(row["user"].get("login"), worker)
                 and type(row.get("id")) is int and row["id"] > 0 and row.get("created_at")
                 and row.get("updated_at", row.get("created_at")) == row.get("created_at")
                 and _triage_proposal(row.get("body"), num)):
             baseline = row["id"]
-    return None
+    return baseline if approved_at else None
 
 
 def rerun_delivered(cfg, repo, num, stage, labels, entry, comments=_UNREAD):
@@ -2384,12 +2393,17 @@ def worker_prompt(template, cfg, item, entry, stage, attempt, worktree):
     guidance = ""
     if repo:
         comments = _UNREAD
-        if stage == "triage" and (revision or scope):
+        approval = (item.get("approval_meta") or {}).get("triage") or {}
+        approved_at = _utc(approval.get("ts")) if item["action"] == "approve-triage->spec" else None
+        if approved_at or (stage == "triage" and (revision or scope)):
             comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
-            signal = entry.get("revise_signal_id" if revision else "rerun_signal_id")
-            prior = _triage_baseline(comments, factory_config.worker_login(cfg), num, signal)
+            signal = None if approved_at else entry.get("revise_signal_id" if revision else "rerun_signal_id")
+            prior = _triage_baseline(comments, factory_config.worker_login(cfg), num, signal,
+                                     approved_at=approved_at)
             if prior:
                 context["triage_comment"] = f"{repo}#{num}#issuecomment-{prior}"
+                if approved_at:
+                    context["triage_approval"] = approval
         guidance = latest_owner_comment(repo, num, operator_check(cfg), comments=comments,
                                         revise_prefix=cfg.get("revise_prefix", "factory: revise"),
                                         rerun_prefix=cfg.get("rerun_prefix", "factory: rerun"))

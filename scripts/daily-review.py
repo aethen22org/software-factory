@@ -41,46 +41,11 @@ DRIFT_PREFIXES = DECISION_PREFIXES + ("USER-CONFIG", "DRIFT", "MARKER-DRIFT", "M
                                      "DESTINATION-PROTECTED", "SURFACE-EMPTY")
 
 
-def _derived_repo_root():
-    """Repo root from where this script lives: dirname(dirname(realpath(__file__)))."""
-    return factory_config.derived_repo_root(__file__)
-
-
-def _expand(value, resolved):
-    """Fill {key} placeholders from already-resolved keys; an unknown placeholder is an error."""
-    return factory_config._expand(value, resolved)
-
-
-def parse_config(path):
-    """Stdlib-only YAML subset (see factory_config.parse_config); module alias for callers."""
-    return factory_config.parse_config(path)
+parse_config = factory_config.parse_config
 
 
 def resolve_progress():
-    """FACTORY_PROGRESS -> config paths.progress -> {repo_root}/logs/progress.jsonl.
-
-    Acceptance is the shared rule: only a config declaring owners/gate_owner counts, so the
-    daily review reads the repo's job log, never Hermes' home. daily-report.json stays derived
-    from dirname(progress).
-    """
-    derived_root = _derived_repo_root()
-    _config_path, cfg = factory_config.find_config(__file__)
-    block = cfg.get("paths")
-    block = block if isinstance(block, dict) else {}
-    resolved = {"local_root": cfg.get("local_root") or derived_root}
-    repo_value = block.get("repo_root") or ""
-    if repo_value:
-        repo_value = _expand(repo_value, resolved)
-    repo_root = os.environ.get("FACTORY_REPO") or repo_value or derived_root
-    resolved["repo_root"] = repo_root
-    cfg_value = block.get("config") or ""
-    if cfg_value:
-        cfg_value = _expand(cfg_value, resolved)
-    resolved["config"] = os.environ.get("FACTORY_CONFIG") or cfg_value or os.path.join(repo_root, "config.yaml")
-    progress_value = block.get("progress") or ""
-    if progress_value:
-        progress_value = _expand(progress_value, resolved)
-    return os.environ.get("FACTORY_PROGRESS") or progress_value or os.path.join(repo_root, "logs", "progress.jsonl")
+    return factory_config.progress_path(__file__)
 
 
 def run(args, timeout=60):

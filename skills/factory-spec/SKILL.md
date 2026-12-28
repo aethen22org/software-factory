@@ -6,6 +6,8 @@ description: Use when writing or revising an approved factory spec.
 # Specification
 
 For GitHub reads, use gh --jq or --template, or read a saved file with file tools.
+For local JSON in the worktree use `read_file` or `search_files`. Leave the ledger
+and pending queue to the scanner. The assignment already identifies your attempt.
 Unattended runs block inline Python flags, pipes to Python and temporary parsing
 scripts. Keep redirected output in a worktree-relative path.
 
@@ -13,11 +15,17 @@ Drafts and revisions use Strata only. An operator may separately request a
 read-only Astra critique with `--critique-spec <n>` before coding. Suggestions
 are input to a normal revision and cannot approve the spec.
 
-Inputs: assigned issue, approved triage JSON, issue branch, current repo and any
-revision notes. Locate the approved proposal in the issue history. If the approval,
-target or scope is unclear, stop and log the missing evidence rather than invent it.
+Read the assigned issue and approved proposal once. When the run data includes
+`triage_comment` and `triage_approval`, fetch that comment by numeric ID with
+`gh api repos/<repo>/issues/comments/<id>`. Verify the issue, worker author,
+final bot marker, unedited body and timestamp before approval. Otherwise use one
+paginated read of the issue history to identify the approved input. Reuse the
+same response for all fields. If approval, target or scope is unclear, stop
+and log the missing evidence.
 
-1. Inspect the target code, tests and conventions. Use the assigned issue branch,
+1. Inspect the target code, tests and conventions. Cite the approved triage comment
+   ID for established environment and tool facts. Check only new requirements or
+   facts that may have changed. Apply any revision notes. Use the assigned issue branch,
    creating it from the refreshed default only if it does not exist. Preserve prior work.
 2. Write `docs/specs/issue-<n>.md` locally (#45 S4: specs are local-only, gitignored and
    never committed): link triage, define behavior, boundaries, failure handling and

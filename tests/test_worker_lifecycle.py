@@ -108,6 +108,12 @@ class WorkerSkillsTest(unittest.TestCase):
                 body = Path(argv[3]).read_text(encoding="utf-8")
                 self.assertIn("--worker strata" if local else "--worker codex", body)
                 self.assertIn("gh --jq", body)
+                self.assertIn("For local JSON inside the worktree", body)
+                self.assertIn("read_file", body)
+                self.assertIn("search_files", body)
+                self.assertIn("Never parse local JSON in a shell", body)
+                self.assertIn("state/ledger.json and state/pending.json", body)
+                self.assertIn("Do not fetch or edit those files", body)
                 for phrase in ("describes YOU", "<!-- factory-bot -->", "factory:approve-*", "factory:abort",
                                "Never add factory:ready-to-merge", "Never remove factory:review", "No live sync",
                                "execute_code is blocked", "Never push to a default branch", "--attempt 1",
@@ -116,6 +122,31 @@ class WorkerSkillsTest(unittest.TestCase):
                 if item.get("prompt"):
                     self.assertIn(json.dumps(item["prompt"]), body)
                     self.assertIn('"thread_ids": [41, 52]', body)
+
+    def test_spec_prompt_points_to_verified_input_and_never_reuses_a_previous_pid(self):
+        approval = {"actor": "operator", "ts": "2026-12-28T00:09:42Z"}
+        item = dict(self.item, action="approve-triage->spec", approval_meta={"triage": approval})
+        data = {"type": "enhancement", "complexity": "high", "repo_action": "modify_existing",
+                "target_repo": REPO, "scope": "Quality gates", "files_touched": ["scan.py"],
+                "test_plan": ["Check coverage"], "risks": ["New dependencies"]}
+        proposal = {"id": 123, "created_at": "2026-12-28T00:07:54Z", "user": {"login": "Aethen22"},
+                    "body": "## Triage proposal\n```json\n" + json.dumps(data) + "\n```\n" + scan.BOT_MARKER}
+        later = dict(proposal, id=124, created_at=approval["ts"])
+        led = {KEY: {"stage": "triage", "pid": 55555}}
+        with patch.object(scan, "_api_rows", return_value=[proposal, later]) as read, \
+                patch.object(scan, "probe_pid", return_value=(scan.PROBE_DEAD, "finished")):
+            ok, msg = scan.spawn_stage_worker(CFG, item, led)
+        self.assertTrue(ok, msg)
+        read.assert_called_once_with(f"repos/{REPO}/issues/1/comments")
+        body = Path(self.calls[-1][0][0][3]).read_text(encoding="utf-8")
+        context = json.loads(body.split("Run data: ")[1].splitlines()[0])
+        self.assertEqual(context["triage_comment"], KEY + "#issuecomment-123")
+        self.assertEqual(context["triage_approval"], approval)
+        self.assertNotIn("55555", body)
+        for invalid in (dict(proposal, user={"login": "other"}), dict(proposal, updated_at=approval["ts"]),
+                        dict(proposal, body="## Triage proposal\n" + scan.BOT_MARKER)):
+            self.assertIsNone(scan._triage_baseline([proposal, invalid], "aethen22", 1,
+                                                    approved_at=scan._utc(approval["ts"])))
 
     def test_critique_only_reads_one_draft_and_prints_suggestions(self):
         import hashlib

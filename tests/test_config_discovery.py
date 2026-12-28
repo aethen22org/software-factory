@@ -230,6 +230,58 @@ class MarkerWinsTest(env_clean):
 
 
 class EnvPrecedenceTest(env_clean):
+    def test_trailing_separators_are_trimmed_before_expanding_children(self):
+        sync = self.load("sync_paths", SYNC_SCRIPT)
+        cfg = {"local_root": "C:/src///", "paths": {
+            "repo_root": "{local_root}/repo/", "state": "{repo_root}/state/",
+            "runs": "{repo_root}/runs", "hermes_home": "D:/profile\\",
+            "runtime_scripts": "{hermes_home}/scripts/"}}
+        paths = sync.resolve_locations(cfg)
+        self.assertEqual(paths["local_root"], "C:/src")
+        self.assertEqual(paths["repo_root"], "C:/src/repo")
+        self.assertEqual(paths["state"], "C:/src/repo/state")
+        self.assertEqual(paths["destinations"]["scripts"], "D:/profile/scripts")
+        for suffix in ("/", "\\", "/\\/"):
+            os.environ["FACTORY_REPO"] = "D:/work" + suffix
+            os.environ["HERMES_HOME"] = "D:/home" + suffix
+            paths = sync.resolve_locations(cfg)
+            self.assertEqual(paths["repo_root"], "D:/work")
+            self.assertEqual(paths["runs"], "D:/work/runs")
+            self.assertEqual(paths["hermes_home"], "D:/home")
+            self.assertEqual(paths["runtime_scripts"], "D:/home/scripts")
+
+    def test_filesystem_roots_and_untrusted_path_components_survive_expansion(self):
+        sync = self.load("sync_path_roots", SYNC_SCRIPT)
+        os.environ["HERMES_HOME"] = "D:/profile"
+        for root in ("/", "C:/", "D:\\", "\\\\host\\share\\"):
+            os.environ["FACTORY_REPO"] = root
+            paths = sync.resolve_locations({"paths": {"state": "{repo_root}/state"}})
+            self.assertEqual(paths["repo_root"], root)
+            self.assertEqual(paths["state"], root + "state")
+        paths = sync.resolve_locations({"paths": {"runtime_scripts": "{hermes_home}/../outside/",
+                                                  "template": "{hermes_home}/sample.txt/",
+                                                  "progress": "{hermes_home}/progress.jsonl/"},
+                                        "sync_surface": {"sample.txt": "template"}})
+        self.assertTrue(paths["runtime_scripts"].endswith("/../outside"))
+        self.assertEqual(paths["destinations"]["sample.txt"], "D:/profile/sample.txt/")
+        self.assertEqual(paths["progress"], "D:/profile/progress.jsonl/")
+
+    def test_scanner_log_and_daily_review_use_the_same_trimmed_paths(self):
+        os.environ["FACTORY_CONFIG"] = path = os.path.join(self.tmp, "config.yaml")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(factory_cfg("C:/src///", "repo/"))
+        scan = self.load("scan_trimmed", SCAN_SCRIPT)
+        log = self.load("log_trimmed", LOG_SCRIPT)
+        review = self.load("review_trimmed", REVIEW_SCRIPT)
+        for override, expected in ((None, "C:/src/repo"), ("D:/work\\", "D:/work")):
+            if override:
+                os.environ["FACTORY_REPO"] = override
+            paths = scan._resolve_paths(scan.parse_config(path))
+            self.assertEqual(paths["repo_root"], expected)
+            self.assertEqual(paths["state"], expected + "/state")
+            for progress in (paths["progress"], log.resolve_progress(), review.resolve_progress()):
+                self.assertEqual(progress, expected + "/logs/progress.jsonl")
+
     def test_surface_paths_expand_from_overrides_and_runtime_marker(self):
         rt = self.copy_scripts(os.path.join(self.tmp, "hermes", "scripts"))
         with open(os.path.join(self.tmp, "hermes", "config.yaml"), "w", encoding="utf-8") as fh:
