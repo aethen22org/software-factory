@@ -27,7 +27,7 @@ non-default HEAD.
 
 Ownership (#27, #35): refuse unsafe mappings and unmerged content before copying. Unmapped
 owner files and live assertion drift are report-only. The orchestrator's --ping asks about
-those decisions in one bot-marked comment and appends one kind=drift line per path. A clean
+those decisions in one bot-marked comment and appends one kind=drift line per group. A clean
 runtime gets no comment. --dry-run previews only. No operation edits the live stores.
 """
 import hashlib
@@ -828,7 +828,7 @@ def sync(check_only=False):
     if _canonical(os.path.join(paths["runtime_scripts"], factory_config.MARKER_NAME)) not in blocked:
         marker = _sync_marker(config_blob, paths["runtime_scripts"], check_only)
     return {"changed": changed, "missing_in_default": sorted(missing),
-            "stray_runtime": stray, "user_config": sorted(user), "user_paths": user,
+            "stray_runtime": stray, "user_config": _user_groups(user, surface), "user_paths": user,
             "assertions": assertions, "protected": protected, "empty": empty,
             "sha": sha, "default": default, "head": head,
             "refused": refused, "local_ref": local_ref, "marker": marker,
@@ -884,10 +884,29 @@ def _runtime_file(full):
         return f"present (unreadable: {type(e).__name__})"
 
 
+def _user_groups(paths, surface):
+    """Group a runtime-only subtree once. Loose files in a shared install directory stand alone."""
+    groups = {}
+    for path in sorted(paths):
+        prefix = _dest_prefix(path, surface)
+        root = prefix + "/" + path[len(prefix) + 1:].split("/", 1)[0]
+        groups.setdefault(root, []).append(path)
+    return groups
+
+
+def _user_label(root, paths):
+    if len(paths) == 1:
+        return paths[0]
+    return f"{root} files={len(paths)} example={paths[0]}"
+
+
 def _decisions(result):
-    """One safe summary per path for both the issue and the job log. Drop values here."""
-    states = {path: (f"absent from {result['default']}", _runtime_file(full))
-              for path, full in result["user_paths"].items()}
+    """One safe summary per user subtree or assertion. Never include live values."""
+    states = {}
+    for root, paths in result["user_config"].items():
+        live = (_runtime_file(result["user_paths"][paths[0]]) if len(paths) == 1
+                else f"present ({len(paths)} files)")
+        states[root] = (f"absent from {result['default']}", live)
     for line in result["assertions"]:
         code, path = line.split()[:2]
         repo = "absent from" if code == "ASSERT-MISSING" else "declared in"
@@ -896,23 +915,24 @@ def _decisions(result):
 
 
 def ping_report(item, result, dest_of):
-    """Owner-facing drift report (#27 §3): every user-owned runtime file, the decision needed.
+    """Owner-facing drift report (#27 §3): one line per user subtree or assertion.
 
     Sorted by path, no timestamps, and the last line is the bot marker — comments are posted
     with the owner's own token, so without the marker a comment quoting a gate phrase would
     read as the owner's approval.
     """
     states = _decisions(result)
-    lines = [f"Runtime drift needs your decision for {item}. Nothing was copied.", ""]
-    for path in result["user_config"]:
-        repo, live = states[path]
-        lines.append(f"USER-CONFIG {path} - repo: {repo}; runtime: {live}")
-    if result["user_config"]:
-        lines.append("Decide per file: keep-runtime (leave it) or adopt-repo "
+    groups = result["user_config"]
+    lines = [f"Runtime drift for {item}. Nothing was copied.", ""]
+    for root, paths in groups.items():
+        repo, live = states[root]
+        lines.append(f"USER-CONFIG {_user_label(root, paths)} - repo: {repo}; runtime: {live}")
+    if groups:
+        lines.append("Optional per group: keep-runtime (leave it) or adopt-repo "
                      "(review a commit making the repo own it).")
     if result["assertions"]:
         lines.extend(["", "ASSERTION DRIFT"])
-        for path in sorted(set(states) - set(result["user_config"])):
+        for path in sorted(states.keys() - groups.keys()):
             repo, live = states[path]
             lines.append(f"{path} - repo: {repo}; runtime: {live}")
         lines.append("Decide per definition: adopt-live (review a sanitized repo change) "
@@ -922,12 +942,13 @@ def ping_report(item, result, dest_of):
 
 
 def log_drift(item, result, dest_of, progress):
-    """One kind=drift line per surfaced user-owned file, appended sorted by file so repeat
-    runs stay comparable (#27 §3). Returns how many lines were written."""
+    """Keep all relative names on a single row so the daily report can list every file."""
     rows = []
+    groups = result["user_config"]
     for path, (repo, live) in sorted(_decisions(result).items()):
         rows.append({"ts": datetime.now(timezone.utc).isoformat(), "kind": "drift",
                      "item": item, "file": path,
+                     **({"user_paths": groups[path]} if path in groups else {}),
                      "repo_state": repo, "runtime_state": live,
                      "decision": "pending"})
     if rows:
@@ -996,7 +1017,7 @@ def main():
         for line in lines:
             print(line)
         return
-    check = "--check" in args or "--dry-run" in args
+    check = "--check" in args or "--dry-run" in args or "--user-paths" in args
     item = _opt(args, "--ping")
     # --ping reports and asks: it runs the check path so no runtime content is ever written.
     result = sync(check or item is not None)
@@ -1009,9 +1030,9 @@ def main():
                                    "the control-plane checkout. Workers never ping, not even "
                                    "with --dry-run (#35 F2)")
         dest_of = result["destinations"]
-        files = sorted(result["user_config"])
+        groups = result["user_config"]
         dry = "--dry-run" in args
-        if not files and not result["assertions"]:
+        if not groups and not result["assertions"]:
             print(f"drift-pinged item={item} user_config=0 comment=none")
             return
         body = ping_report(item, result, dest_of)
@@ -1024,7 +1045,7 @@ def main():
             _validate_progress(result)
             post_ping(item, body)
             log_drift(item, result, dest_of, result["progress"])
-        print(f"drift-pinged item={item} user_config={len(files)}"
+        print(f"drift-pinged item={item} user_config={len(groups)}"
               + (" dry-run=yes drift_rows=0" if dry else ""))
         return
     if check:
@@ -1038,8 +1059,12 @@ def main():
             print(f"MISSING-IN-DEFAULT {rel}")
         for rel in result["stray_runtime"]:
             print(f"STRAY-RUNTIME {rel}")
-        for rel in result["user_config"]:
-            print(f"USER-CONFIG {rel}")   # informational: user-owned, never written, never blocks
+        groups = result["user_config"]
+        for root, paths in groups.items():
+            print(f"USER-CONFIG {_user_label(root, paths)}")
+        if groups and "--user-paths" in args:
+            # Private child-process output for the daily audit. Never parse formatted labels.
+            print("USER-PATHS " + json.dumps(groups, sort_keys=True))
         if result["local_ref"]:
             print(f"LOCAL-REF {result['default']} has no remote counterpart: sync would refuse")
         if result["unverifiable"]:

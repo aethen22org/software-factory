@@ -69,7 +69,10 @@ A worker's own ledger record describes its current assignment. Only the scanner
 uses it to suppress competing launches. The scanner accepts a complete Hermes
 summary at the end of the output. Quoted strings such as `Session:` do not count.
 
-- Triage must leave the approval label.
+- Triage must leave the approval label. A scoped revision or rerun receives the previous
+  verified proposal comment when available. Start the replacement with `## Triage proposal`
+  and include the complete JSON object. The scanner can then recognize the revision
+  even when the approval label was already present.
 - A spec requires a complete, unedited worker comment matching the local draft.
   Coding receives the approved comment reference.
 - Coding must open the expected branch's PR. Review handoffs must match the

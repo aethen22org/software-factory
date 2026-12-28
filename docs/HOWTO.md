@@ -89,7 +89,7 @@ Config discovery accepts only a factory config — one that declares `owners` or
 
 `DRIFT` lists bytes sync can repair. `MISSING-IN-DEFAULT`, `STRAY-RUNTIME` and `DESTINATION-PROTECTED` block writes. `SURFACE-EMPTY` means a prefix matched nothing. For `USER-CONFIG`, choose `keep-runtime` or `adopt-repo`; sync never overwrites it. For `ASSERT-DRIFT`, `ASSERT-MISSING` or `ASSERT-TARGET-MISSING`, choose `adopt-live` (review a sanitized repo change) or `change-runtime` (owner changes the setting or job). Neither type of decision blocks an install.
 
-Each of the five [worker skills](WORKER-LIFECYCLE.md) has its own installation destination. Only the orchestrator runs `--ping <repo#issue>`: one bot-marked comment and a drift row per path, nothing for zero decisions. Workers never run live assertions or `--ping`, even with `--dry-run` (preview only). The daily audit prints `declared_surface install=10 assert=3` and `drift pending_owner_decisions`, counting each path once across live and recent logged findings, latest answer wins.
+Each of the five [worker skills](WORKER-LIFECYCLE.md) has its own installation destination. Only the orchestrator runs `--ping <repo#issue>`. It posts one bot-marked comment and logs one row per assertion or user-owned directory. A clean audit posts nothing. Workers never run live assertions or `--ping`, even with `--dry-run` (preview only). The daily audit prints `declared_surface install=10 assert=3`. Only unanswered assertions count toward `drift pending_owner_decisions`. User-owned directories and files have separate counts, and the JSON report retains every path.
 
 ## 3. Tag taxonomy
 

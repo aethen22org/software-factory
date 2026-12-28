@@ -52,15 +52,16 @@ that resolves to nothing is a refusal naming the key, before any copy.
 | `DESTINATION-PROTECTED` | unsafe root, redirected target or colliding file | yes, before copying |
 | `SURFACE-EMPTY` | declared prefix has no merged blob | report the broken declaration |
 | `ASSERT-DRIFT` / `ASSERT-MISSING` / `ASSERT-TARGET-MISSING` | live mismatch / absent definition / unreadable live store | never |
-| `USER-CONFIG <path>` | owner's own file under a destination (hand-made, other skills' dirs, caches/legacy) | never — reported only, never written |
+| `USER-CONFIG <path>` | owner file or directory under a destination, with a count and example for grouped files | never — reported only, never written |
 | `MARKER-DRIFT` / `MARKER-MISSING` | the generated `factory-config.yaml` marker | never (diagnosis only) |
 
 When drift touches user-owned content or live assertions, the orchestrator
 runs `sync-runtime.py --ping <repo#issue>`, which posts one bot-marked comment (`<!-- factory-bot
--->` as the last line) naming each file, its repo state, its runtime state, and the decision
-needed — `keep-runtime` or `adopt-repo` for owner files, `adopt-live` (review a sanitized
-change) or `change-runtime` (owner action) for assertions. It appends one `kind=drift` line
-per path to `logs/progress.jsonl`. With zero decisions `--ping` posts nothing and prints
+-->` as the last line). Each assertion requires `adopt-live` (review a sanitized change)
+or `change-runtime` (owner action). User files under the same first directory below an
+install destination share one informational row. Loose files stand alone. The owner
+can answer a group with `keep-runtime` or `adopt-repo`. Each assertion or user group
+gets one `kind=drift` line in `logs/progress.jsonl`. With no findings `--ping` posts nothing and prints
 `comment=none`. `--dry-run` prints the report without posting and appends no drift rows.
 Workers never run `--ping` — not even with `--dry-run` — and never write a user-owned
 path: a worker's drift report lands on the item it is working as owner noise, on top of the
@@ -79,8 +80,10 @@ The scanner verifies each skill against origin's merged default at launch. Only 
 
 `daily-review.py` runs `--check` in a child, prints `declared_surface install=10 assert=3`
 and the diagnostics above. `daily-report.json` counts `drift.pending_user_decisions` once
-per path across live findings and in-window drift rows, honoring the latest answer. An
-audit failure is visible, not fatal.
+per unanswered assertion across live findings and in-window drift rows. The latest answer
+wins. `user_config_roots` and `user_config_paths` count unanswered groups and their files.
+`drift.files` retains every relative path, including answered groups. A failed audit is
+reported and the review continues.
 
 Secret hygiene (#27 `5): `.env` and any `.env.*` are gitignored, `!.env.example` keeps the
 committed template tracked, and the template carries variable names plus placeholder values only

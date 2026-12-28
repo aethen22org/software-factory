@@ -614,6 +614,50 @@ class RevisionGateTest(unittest.TestCase):
         self.check_action("none")
         self.assertTrue(self.entry["revise_consumed"])
 
+    def test_scoped_triage_reuses_the_proposal_and_does_not_repeat_a_delivered_revision(self):
+        self.labels = [self.WAIT["triage"]]
+        self.command["body"] = "factory: revise triage: Also cover Go and Terraform"
+        data = {"type": "enhancement", "complexity": "high", "repo_action": "modify_existing",
+                "target_repo": REPO, "scope": "Quality gates", "files_touched": ["scan.py"],
+                "test_plan": ["Check coverage"], "risks": ["New dependencies"]}
+        block = "```json\n" + json.dumps(data) + "\n```"
+        original = self.report("## Triage proposal — #35 Code quality and security gates",
+                               self.OLD, block)
+        original["id"] = 70
+        comments = self.pages[self.COMMENTS] = [
+            original, dict(original, id=71, user={"login": "foreign"}),
+            dict(original, id=72, updated_at=self.FRESH),
+            dict(original, id=73, body=original["body"].replace(scan.BOT_MARKER, "")),
+            dict(original, id=74, body=original["body"].replace("#35", "#36")),
+            dict(original, id=75, body=original["body"].replace('"risks"', '"other"')),
+            self.command]
+        item = self.check_action("revise-triage")
+        self.calls.clear()
+        prompt = self.prompt(item)
+        self.assertIn(self.KEY + "#issuecomment-70", prompt)
+        self.assertEqual(prompt.count("Also cover Go and Terraform"), 1)
+        self.assertEqual(self.calls.count(self.COMMENTS), 1)
+        self.entry["run_started_at"] = self.START
+        revised = self.report("## Triage proposal (revision 2) — #35 Code quality and security gates",
+                              self.FRESH, block)
+        comments.append(dict(revised, id=80, user={"login": "other"}))
+        comments.append(dict(revised, id=81, updated_at="2026-12-25T23:05:00Z"))
+        comments.append(dict(revised, id=82, body=revised["body"].replace(block, "```json\n{}\n```")))
+        comments.append(dict(revised, id=83, body=revised["body"].replace(block, "```json\n{\n```")))
+        comments.append(dict(revised, id=84, body=revised["body"].replace('["New dependencies"]', 'null')))
+        self.check_action("revise-triage")
+        comments.append(revised)
+        self.check_action("none")
+        self.assertTrue(self.entry["revise_consumed"])
+
+        comments.append(dict(self.command, id=99, body="factory: rerun triage: Check the Go version"))
+        prompt = self.prompt(self.check_action("rerun-triage"))
+        self.assertIn(self.KEY + "#issuecomment-8078539687", prompt)
+        self.assertEqual(prompt.count("Check the Go version"), 1)
+        self.assertNotIn("Also cover Go and Terraform", prompt)
+        comments.append(dict(self.command, id=100, body="factory: rerun triage"))
+        self.assertNotIn("triage_comment", self.prompt(self.check_action("rerun-triage")))
+
     def test_commit_only_proves_the_filtered_branch_and_file(self):
         self.launch()
         commit = {"sha": "9bff81cbef727d8a62fee5815d590537c081d225",

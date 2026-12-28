@@ -1150,7 +1150,8 @@ class HermesSurfaceTest(unittest.TestCase):
             self.assertTrue(body.endswith("<!-- factory-bot -->"))
             self.assertNotIn("private", body + self.progress.read_text())
             rows = [json.loads(row) for row in self.progress.read_text().splitlines()]
-            self.assertEqual([r["file"] for r in rows], [self.definitions[2], "skills/strata-first/scripts/notes.md"])
+            self.assertEqual([r["file"] for r in rows], [self.definitions[2], "skills/strata-first/scripts"])
+            self.assertEqual(rows[1]["user_paths"], ["skills/strata-first/scripts/notes.md"])
             self.assertTrue(all(r["kind"] == "drift" and r["decision"] == "pending" for r in rows))
             self.assertEqual(owner.read_bytes(), b"private")
             owner.unlink()
@@ -1441,7 +1442,7 @@ class DriftPingTest(unittest.TestCase):
         self.assertIn("absent from origin/main", out)
         self.assertIn("present (", out)                            # runtime state, size only
 
-    def test_ping_appends_one_kind_drift_line_per_file(self):
+    def test_ping_appends_one_kind_drift_line_per_root(self):
         """A real ping logs; the row format is pinned in-process so no gh is ever invoked."""
         old_env = dict(os.environ)
         env = sync_env(self.repo, self.tmp)
@@ -1460,10 +1461,27 @@ class DriftPingTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["kind"], "drift")
         self.assertEqual(rows[0]["item"], f"{REPO}#27")
-        self.assertEqual(rows[0]["file"], "scripts/hooks/myhook.py")
+        self.assertEqual(rows[0]["file"], "scripts/hooks")
+        self.assertEqual(rows[0]["user_paths"], ["scripts/hooks/myhook.py"])
         self.assertEqual(rows[0]["decision"], "pending")
         self.assertEqual(rows[0]["repo_state"], "absent from origin/main")
         self.assertTrue(rows[0]["runtime_state"].startswith("present ("))
+
+    def test_grouped_ping_and_log_use_the_same_roots(self):
+        Path(self.rt, "hooks/other.js").write_text("private content")
+        env = sync_env(self.repo, self.tmp)
+        with mock.patch.dict(os.environ, env), mock.patch.object(sync_mod, "post_ping") as post, \
+                mock.patch.object(sys, "argv", [SYNC_SCRIPT, "--ping", REPO + "#55"]):
+            sync_mod.main()
+        body = post.call_args.args[1]
+        self.assertTrue(body.endswith("\n<!-- factory-bot -->"))
+        self.assertEqual(body.count("USER-CONFIG "), 1)
+        self.assertIn("USER-CONFIG scripts/hooks files=2 example=scripts/hooks/myhook.py", body)
+        log = Path(env["FACTORY_PROGRESS"]).read_text()
+        self.assertNotIn("private content", body + log)
+        [row] = [json.loads(line) for line in log.splitlines()]
+        self.assertEqual(row["file"], "scripts/hooks")
+        self.assertEqual(row["user_paths"], ["scripts/hooks/myhook.py", "scripts/hooks/other.js"])
 
     def test_dry_run_appends_no_drift_rows(self):
         """#29 F1: --dry-run previews the report and is side-effect-free on the job log, so a

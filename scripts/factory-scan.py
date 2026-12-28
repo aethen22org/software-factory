@@ -195,13 +195,8 @@ TRANSITION_SPAWNS = ("start-triage", "kickoff->triage", "approve-triage->spec",
                      "approve-spec->coding", "adversary-delivered->recheck-review")
 
 PROBE_ALIVE, PROBE_DEAD, PROBE_UNKNOWN = "alive", "dead", "unknown"
-# winnt.h defines STILL_ACTIVE as 259: GetExitCodeProcess returns it for a RUNNING process,
-# and 259 is also a legitimate exit code, so it never decides a verdict on its own.
-STILL_ACTIVE_RUNNING = 259
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-PROCESS_SYNCHRONIZE = 0x0010
-WAIT_OBJECT_0, WAIT_TIMEOUT, WAIT_FAILED = 0, 258, 0xFFFFFFFF
-ERROR_INVALID_PARAMETER, ERROR_ACCESS_DENIED = 87, 5
+ERROR_INVALID_PARAMETER = 87
 
 _LIVENESS_CHANGED = []   # keys whose pid_state changed this tick (stderr + ledger only)
 _REWRITE_CHANGED = set()  # persist a refusal even if the escalation write fails
@@ -585,13 +580,14 @@ def _rerun_command(body, prefix):
 
 
 def latest_owner_comment(repo, num, operators, limit=1200, revise_prefix="factory: revise",
-                         rerun_prefix=""):
+                         rerun_prefix="", comments=_UNREAD):
     """Newest comment from an operator that is not pipeline-authored. Context only,
     never a command -- plain prose like 'resolve risks' is guidance for the worker.
     Revision and rerun commands are skipped: #38 F2, a spent rerun's scope text would
     otherwise leak verbatim into the next worker's prompt after that scope was cleared."""
-    data = _api_rows(f"repos/{repo}/issues/{num}/comments")
-    for c in reversed(data or []):
+    if comments is _UNREAD:
+        comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
+    for c in reversed(comments or []):
         if not _operator_comment(c, operators):
             continue
         body = c["body"]
@@ -643,97 +639,51 @@ def gate_comment(repo, num, operators, approve_comments, revise_prefix, rerun_pr
     return None
 
 
-def probe_pid(pid):
-    """Platform-safe liveness check -> (state, reason). Sends no signal, kills nothing.
+def _windows_pid_state(pid):
+    """Wait on the process itself. Even exit code 259 is unambiguous once signaled."""
+    import _winapi as win
 
-    Hard rule: a probe FAILURE is never PROBE_DEAD. Only an explicit not-found
-    (win32 error 87, POSIX ESRCH) or an explicit terminated state counts as dead;
-    everything else is PROBE_UNKNOWN, which holds the lock indefinitely. On Windows the verdict comes from
-    WaitForSingleObject on a PROCESS_SYNCHRONIZE handle whenever one can be obtained:
-    WAIT_TIMEOUT = running, WAIT_OBJECT_0 = terminated. When the wait fails (observed
-    WAIT_FAILED winerr 5 on this host for QUERY_LIMITED|SYNCHRONIZE AND for SYNCHRONIZE
-    alone) GetExitCodeProcess is the only evidence left, and exit code 259 - winnt.h
-    STILL_ACTIVE, which is also a legitimate exit code - is PROBE_UNKNOWN, never
-    PROBE_ALIVE; any other code it returns is an explicit terminated state. The scan
-    collects a finished run via run_finished() when the verdict is UNKNOWN. An exit
-    code is never read as a positive alive verdict.
-    """
+    try:
+        try:
+            handle = win.OpenProcess(win.SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        except PermissionError:
+            # Exit-code diagnostics are optional. A wait-only handle suffices.
+            handle = win.OpenProcess(win.SYNCHRONIZE, False, pid)
+    except OSError as exc:
+        if exc.winerror == ERROR_INVALID_PARAMETER:
+            return PROBE_DEAD, "no such process"
+        return PROBE_UNKNOWN, f"OpenProcess failed: winerr {exc.winerror}"
+
+    try:
+        wait = win.WaitForSingleObject(handle, 0)
+        if wait == win.WAIT_TIMEOUT:
+            return PROBE_ALIVE, "wait timeout"
+        if wait != win.WAIT_OBJECT_0:
+            return PROBE_UNKNOWN, f"unexpected wait result {wait}"
+        try:
+            return PROBE_DEAD, f"exited code {win.GetExitCodeProcess(handle)}"
+        except OSError:
+            return PROBE_DEAD, "process signaled"
+    finally:
+        win.CloseHandle(handle)
+
+
+def probe_pid(pid):
+    """Only explicit absence or termination releases a worker. Probe failures keep its lock."""
+    if type(pid) not in (str, int):
+        return PROBE_UNKNOWN, "malformed pid"
     try:
         pid = int(pid)
-    except (TypeError, ValueError):
+    except ValueError:
         return PROBE_UNKNOWN, "malformed pid"
-    if pid <= 0:
-        return PROBE_UNKNOWN, "non-positive pid"
+    if not 0 < pid <= 0xFFFFFFFF:
+        return PROBE_UNKNOWN, "pid out of range"
 
     if sys.platform.startswith("win"):
-        import ctypes                                    # stdlib; POSIX runs never touch kernel32
-        from ctypes import wintypes                      # DWORD / BOOL / HANDLE
         try:
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            k32.OpenProcess.restype = wintypes.HANDLE
-            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-            k32.WaitForSingleObject.restype = wintypes.DWORD
-            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-            k32.GetExitCodeProcess.restype = wintypes.BOOL
-            k32.CloseHandle.argtypes = [wintypes.HANDLE]
-            k32.CloseHandle.restype = wintypes.BOOL
-            handle = k32.OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, False, pid)
-        except Exception as e:                           # noqa: BLE001
-            return PROBE_UNKNOWN, f"{type(e).__name__}"
-        # Invalid handle == NULL (0) or INVALID_HANDLE_VALUE (-1); ctypes returns None for
-        # NULL, so both shapes are checked before the handle is ever waited on.
-        if handle is None or handle in (0, -1):
-            err = ctypes.get_last_error()
-            if err == ERROR_INVALID_PARAMETER:
-                return PROBE_DEAD, "no such process"
-            return PROBE_UNKNOWN, f"OpenProcess failed: winerr {err}"
-        def verdict(hnd, wait):
-            """Wait-state verdict; the first item is None when the wait gave no evidence."""
-            werr = ctypes.get_last_error()          # read BEFORE GetExitCodeProcess clobbers it
-            if wait == WAIT_TIMEOUT:
-                return PROBE_ALIVE, "wait timeout"
-            if wait == WAIT_OBJECT_0:
-                code = wintypes.DWORD()
-                if k32.GetExitCodeProcess(hnd, ctypes.byref(code)):
-                    return PROBE_DEAD, f"exited code {code.value}"
-                return PROBE_UNKNOWN, "exit code unreadable"
-            return None, f"WaitForSingleObject failed: winerr {werr}"
-
-        try:
-            v = verdict(handle, k32.WaitForSingleObject(handle, 0))
-            if v[0] is not None:
-                return v
-            # The combined mask can still lack SYNCHRONIZE, so ask for SYNCHRONIZE alone.
-            alt = k32.OpenProcess(PROCESS_SYNCHRONIZE, False, pid)
-            if alt is not None and alt not in (0, -1):
-                try:
-                    v2 = verdict(alt, k32.WaitForSingleObject(alt, 0))
-                    if v2[0] is not None:
-                        return v2
-                finally:
-                    try:
-                        k32.CloseHandle(alt)
-                    except Exception:                    # noqa: BLE001
-                        pass
-            # No wait-state available: exit code is the only evidence, and 259 is ambiguous
-            # (running process AND a legitimate exit code) -> UNKNOWN, never alive. Any other
-            # code GetExitCodeProcess returns is an explicit terminated state. An API failure
-            # here is UNKNOWN, never dead.
-            code = wintypes.DWORD()
-            if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                if code.value == STILL_ACTIVE_RUNNING:
-                    return PROBE_UNKNOWN, f"{v[1]}, exit code 259 ambiguous (running or exited-259)"
-                return PROBE_DEAD, f"exited code {code.value}"
-            return PROBE_UNKNOWN, v[1]
-        except Exception as e:                           # noqa: BLE001
-            return PROBE_UNKNOWN, f"{type(e).__name__}"
-        finally:
-            try:
-                k32.CloseHandle(handle)
-            except Exception:                            # noqa: BLE001
-                pass
+            return _windows_pid_state(pid)
+        except (ImportError, AttributeError, OSError, OverflowError) as exc:
+            return PROBE_UNKNOWN, f"process probe failed: {exc}"
 
     try:
         os.kill(pid, 0)                                  # POSIX-only, and errno 0 never signals
@@ -1702,6 +1652,28 @@ def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=Non
     return True
 
 
+def _triage_proposal(body, num):
+    """A proposal heading alone cannot prove delivery or supply a revision baseline."""
+    if not isinstance(body, str) or not _parsable_report(body):
+        return False
+    title = body.strip().splitlines()[0].lstrip("# *_").lower()
+    if not re.fullmatch(rf"triage proposal(?: \(revision \d+\))?(?: (?:[-–—] )?#{num}\b.*)?", title):
+        return False
+    block = re.search(r"(?ims)^```json[ \t]*\r?\n(.*?)^```[ \t]*\r?$", body)
+    if not block:
+        return False
+    try:
+        data = json.loads(block[1])
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(data, dict)
+            and all(isinstance(data.get(key), str) and data[key].strip()
+                    for key in ("type", "complexity", "repo_action", "target_repo", "scope"))
+            and isinstance(data.get("files_touched"), list)
+            and isinstance(data.get("risks"), list)
+            and isinstance(data.get("test_plan"), (str, list)) and bool(data["test_plan"]))
+
+
 def _revision_report(body, stage, num, *, local=False):
     """Recognise a stage heading or spec link, not mentions in another worker's report."""
     body = body.strip()
@@ -1711,6 +1683,9 @@ def _revision_report(body, stage, num, *, local=False):
     if not text or BOT_MARKER in text or body.splitlines()[-1].lstrip().startswith(">"):
         return False
     title = text.splitlines()[0].lstrip("# *_").replace("**", "").lower()
+    if stage == "triage" and re.match(r"triage proposal\b", title):
+        # An issue title after the number can itself contain words like "no" or "failed".
+        return _triage_proposal(body, num)
     if re.search(r"\b(ping|blocked|failed|pending|unavailable)\b", title):
         return False
     # #38 F1: negation or in-progress wording is not delivery proof. "Spec revision started;
@@ -2071,8 +2046,10 @@ def _revision_dates(repo, num, stage, labels, entry, comments, owner="aethen22")
     for c in comments or []:
         if not isinstance(c, dict) or not isinstance(c.get("body"), str):
             yield None
-        elif not same_login((c.get("user") or {}).get("login"), owner):
+        elif not isinstance(c.get("user"), dict) or not same_login(c["user"].get("login"), owner):
             continue                               # foreign or missing author: no proof
+        elif stage == "triage" and c.get("updated_at", c.get("created_at")) != c.get("created_at"):
+            continue
         elif _revision_report(c["body"], stage, num):
             yield c.get("created_at")  # an edit cannot freshen a pre-run comment
 
@@ -2192,6 +2169,24 @@ def _revision_for_prompt(item, entry, stage, attempt):
             and entry.get("stage") == stage and target < attempt):
         return entry.get("revise_notes", "")
     return ""
+
+
+def _triage_baseline(comments, worker, num, signal_id):
+    """Pick only a worker proposal preceding this command in the issue's comment stream."""
+    if not signal_id:
+        return None
+    baseline = None
+    for row in comments or []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("id") == signal_id:
+            return baseline
+        if (isinstance(row.get("user"), dict) and same_login(row["user"].get("login"), worker)
+                and type(row.get("id")) is int and row["id"] > 0 and row.get("created_at")
+                and row.get("updated_at", row.get("created_at")) == row.get("created_at")
+                and _triage_proposal(row.get("body"), num)):
+            baseline = row["id"]
+    return None
 
 
 def rerun_delivered(cfg, repo, num, stage, labels, entry, comments=_UNREAD):
@@ -2377,9 +2372,6 @@ def worker_route(cfg, stage):
 def worker_prompt(template, cfg, item, entry, stage, attempt, worktree):
     """Substitute data once. Only the shared, byte-verified skill supplies instructions."""
     repo, num = item.get("repo"), item.get("number")
-    guidance = latest_owner_comment(repo, num, operator_check(cfg),
-                                    revise_prefix=cfg.get("revise_prefix", "factory: revise"),
-                                    rerun_prefix=cfg.get("rerun_prefix", "factory: rerun")) if repo else ""
     revision = _revision_for_prompt(item, entry, stage, attempt)
     retry = item["action"] in (f"orphan-{stage}->respawn", f"empty-{stage}->respawn")
     scope = ""
@@ -2389,7 +2381,18 @@ def worker_prompt(template, cfg, item, entry, stage, attempt, worktree):
         scope = (entry.get("scope") or "").strip()
     context = {k: item.get(k) or entry.get(k) for k in
                ("project", "card", "branch", "pr", "head", "approved_scope", "artifacts", "repair")}
+    guidance = ""
     if repo:
+        comments = _UNREAD
+        if stage == "triage" and (revision or scope):
+            comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
+            signal = entry.get("revise_signal_id" if revision else "rerun_signal_id")
+            prior = _triage_baseline(comments, factory_config.worker_login(cfg), num, signal)
+            if prior:
+                context["triage_comment"] = f"{repo}#{num}#issuecomment-{prior}"
+        guidance = latest_owner_comment(repo, num, operator_check(cfg), comments=comments,
+                                        revise_prefix=cfg.get("revise_prefix", "factory: revise"),
+                                        rerun_prefix=cfg.get("rerun_prefix", "factory: rerun"))
         context["branch"] = context["branch"] or f"factory-{repo.split('/')[-1]}-{num}"
         # #45 S4: specs never live in the remote repo. Point at the local file only when it is
         # actually there, and always name the comment that carries the whole spec text.
@@ -2505,6 +2508,7 @@ def spawn_stage_worker(cfg, item, led, selected=None):
     # All prior processes were confirmed dead before launch. Keeping their
     # PIDs forever would eventually block a retry on an unrelated reused PID.
     entry.pop("windows_pids", None)
+    entry.pop("pid_state", None)  # log the new PID's first verdict, even if it matches the last
     if (item.get("action") == f"rerun-{stage}" and entry.get("revise_stage") == stage
             and not entry.get("revise_consumed")):
         # A successful forced run supersedes the revision's clock. Its retries belong to

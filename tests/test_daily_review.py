@@ -73,7 +73,7 @@ class DriftAuditReportTest(unittest.TestCase):
         self.assertIn("drift audit DRIFT none", out)
         self.assertIn("drift pending_owner_decisions=0 files=0", out)
         self.assertEqual(report(self.tmp, env)["drift"],
-                         {"pending_user_decisions": 0, "files": []})
+                         {"pending_user_decisions": 0, "user_config_roots": 0, "user_config_paths": 0, "files": []})
 
     def test_user_config_lines_are_surfaced_and_counted(self):
         os.makedirs(os.path.join(self.rt, "hooks"), exist_ok=True)
@@ -89,9 +89,9 @@ class DriftAuditReportTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, dec(p.stderr))
         out = dec(p.stdout)
         self.assertIn("USER-CONFIG scripts/hooks/myhook.py", out)      # --check lines echoed
-        self.assertIn("drift pending_owner_decisions=1 files=1", out)
+        self.assertIn("drift pending_owner_decisions=0 files=1 user_config_roots=1 user_config_paths=1", out)
         d = report(self.tmp, env)["drift"]
-        self.assertEqual(d["pending_user_decisions"], 1)
+        self.assertEqual(d["pending_user_decisions"], 0)
         self.assertEqual(d["files"], ["scripts/hooks/myhook.py"])
 
     def test_an_answered_decision_stops_counting_as_pending(self):
@@ -195,7 +195,7 @@ class LiveDecisionTest(unittest.TestCase):
         self.assertIn("ASSERT-TARGET-MISSING runtime/cron-tick.yaml", out)
         self.assertIn("ASSERT-MISSING runtime/cron-daily-review.yaml", out)
         self.assertIn("drift pending_owner_decisions=3 files=3", out)
-        self.assertEqual(drift, {"pending_user_decisions": 3, "files": [
+        self.assertEqual(drift, {"pending_user_decisions": 3, "user_config_roots": 0, "user_config_paths": 0, "files": [
             "runtime/cron-daily-review.yaml", "runtime/cron-tick.yaml", "runtime/hermes-config.fragment.yaml"]})
         (self.home / "cron").mkdir()
         (self.home / "cron/jobs.json").write_text('{"jobs":[{"name":"tick"},{"name":"daily"}]}')
@@ -204,7 +204,27 @@ class LiveDecisionTest(unittest.TestCase):
         merge_fixture(self.repo)
         out, drift = self.run_report()
         self.assertIn("drift pending_owner_decisions=0 files=0", out)
-        self.assertEqual(drift, {"pending_user_decisions": 0, "files": []})
+        self.assertEqual(drift, {"pending_user_decisions": 0, "user_config_roots": 0, "user_config_paths": 0, "files": []})
+
+    def test_owner_subtrees_are_informational_and_keep_every_path(self):
+        (self.home / "cron").mkdir()
+        (self.home / "cron/jobs.json").write_text('{"jobs":[{"name":"tick"}]}')
+        (self.home / "config.yaml").write_bytes((self.repo / "runtime/hermes-config.fragment.yaml").read_bytes())
+        paths = ["scripts/foo/a.js", "scripts/foo/sub/b b.js", "scripts/bar/c.md"]
+        for path in paths:
+            (self.home / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.home / path).write_text("private content")
+        out, drift = self.run_report()
+        self.assertEqual(out, self.run_report()[0])
+        self.assertEqual(out.count("USER-CONFIG "), 2)
+        self.assertIn("USER-CONFIG scripts/foo files=2 example=scripts/foo/a.js", out)
+        self.assertNotIn("private content", out)
+        self.assertNotIn("USER-PATHS", out)
+        self.assertEqual(drift, {"pending_user_decisions": 1, "user_config_roots": 2,
+                                 "user_config_paths": 3, "files": sorted(paths + ["runtime/cron-daily-review.yaml"])})
+        append(self.progress, {"kind": "drift", "ts": _utc(), "file": "scripts/foo", "decision": "keep-runtime"})
+        _, answered = self.run_report()
+        self.assertEqual(answered, {**drift, "user_config_roots": 1, "user_config_paths": 1})
 
     def test_counts_declarations_and_separates_install_diagnostics(self):
         out, _ = self.run_report()
@@ -315,13 +335,14 @@ class LiveDecisionTest(unittest.TestCase):
         append(self.progress, {"kind": "drift", "ts": "2020-01-01T00:00:00+00:00", "file": "old"})
         append(self.progress, {"kind": "drift", "ts": _utc(), "file": "scripts/log-only"})
         out, drift = self.run_report()
-        self.assertIn("drift pending_owner_decisions=2 files=5", out)
+        self.assertIn("drift pending_owner_decisions=1 files=5 user_config_roots=1 user_config_paths=1", out)
         self.assertNotIn("old", drift["files"])
         with mock.patch.object(self.review.subprocess, "run", side_effect=OSError("failed child")):
             out, drift = self.run_report()
         self.assertIn("drift audit failed", out)
         self.assertIn("label_bootstrap repos=", out)
-        self.assertEqual(drift["pending_user_decisions"], 1)
+        self.assertEqual(drift["pending_user_decisions"], 0)
+        self.assertEqual(drift["user_config_paths"], 1)
         self.assertIn("failed child", drift["failed"])
 
 

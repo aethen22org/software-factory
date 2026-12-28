@@ -35,8 +35,8 @@ except ImportError:                                  # a partial install reports
 
 STALL_TICKS = 6          # same item+stage seen this many ticks without moving -> chokepoint
 SLOW_SECONDS = 180       # a stage averaging above this is worth a proposal
-DECISION_PREFIXES = ("USER-CONFIG", "ASSERT-DRIFT", "ASSERT-MISSING", "ASSERT-TARGET-MISSING")
-DRIFT_PREFIXES = DECISION_PREFIXES + ("DRIFT", "MARKER-DRIFT", "MARKER-MISSING",
+DECISION_PREFIXES = ("ASSERT-DRIFT", "ASSERT-MISSING", "ASSERT-TARGET-MISSING")
+DRIFT_PREFIXES = DECISION_PREFIXES + ("USER-CONFIG", "DRIFT", "MARKER-DRIFT", "MARKER-MISSING",
                                      "MISSING-IN-DEFAULT", "STRAY-RUNTIME", "LOCAL-REF",
                                      "DESTINATION-PROTECTED", "SURFACE-EMPTY")
 
@@ -211,7 +211,7 @@ def drift_audit():
         return {"lines": [], "files": [], "failed": "drift audit failed: sync-runtime.py "
                                                     "not installed beside this script"}
     try:
-        p = subprocess.run([sys.executable, script, "--check"], capture_output=True, timeout=60,
+        p = subprocess.run([sys.executable, script, "--check", "--user-paths"], capture_output=True, timeout=60,
                            env=dict(os.environ, FACTORY_AUDIT="1"))
     except Exception as e:                                   # noqa: BLE001
         return {"lines": [], "files": [],
@@ -220,29 +220,47 @@ def drift_audit():
     err = (p.stderr or p.stdout or b"").decode("utf-8", "replace").strip()
     if p.returncode != 0:
         return {"lines": [], "files": [], "failed": f"drift audit failed: {err[:200]}"}
-    lines = sorted(l.strip() for l in out.splitlines() if l.strip()
-                   and l.split(None, 1)[0] in DRIFT_PREFIXES)
+    lines, groups = [], {}
     files = set()
-    for line in lines:
-        code, _, rest = line.partition(" ")
+    for line in out.splitlines():
+        code, _, rest = line.strip().partition(" ")
+        if code == "USER-PATHS":
+            try:
+                groups = json.loads(rest)
+            except ValueError:
+                return {"lines": [], "files": [], "failed": "drift audit failed: unreadable user paths"}
+        if code in DRIFT_PREFIXES:
+            lines.append(line.strip())
         if code in DECISION_PREFIXES and rest:
-            files.add(rest if code == "USER-CONFIG" else rest.split()[0])
-    return {"lines": lines, "files": sorted(files), "failed": ""}
+            files.add(rest.split()[0])
+    return {"lines": sorted(lines), "files": sorted(files), "user_config": groups, "failed": ""}
 
 
-def drift_summary(recent, audit):
-    """Pending owner decisions from kind=drift events in the window, plus the live audit (#27 §3).
-
-    decision == "pending" counts as awaiting the owner; an owner who answered (keep-runtime /
-    adopt-repo) stops counting. Files union the log with what --check sees right now, sorted.
-    """
-    decisions = dict.fromkeys(audit["files"], "pending")
-    # The log is append-only. A later answer supersedes earlier pings and live echoes.
+def drift_summary(recent, audit, cfg=None):
+    """Only live assertions require an owner decision. Keep user-owned groups informational."""
+    assertions = set(audit["files"])
+    definitions = dict(factory_config.assert_surface(cfg or {}))
+    groups = {root: set(paths) for root, paths in audit.get("user_config", {}).items()}
+    answers = {}
     for event in recent:
-        if event.get("kind") == "drift" and event.get("file"):
-            decisions[event["file"]] = event.get("decision") or "pending"
-    return {"pending_user_decisions": sum(d == "pending" for d in decisions.values()),
-            "files": sorted(decisions),
+        path = event.get("file")
+        if event.get("kind") != "drift" or not path:
+            continue
+        answers[path] = event.get("decision") or "pending"
+        if path in definitions or str(event.get("runtime_state")).startswith("ASSERT-"):
+            assertions.add(path)
+        elif paths := event.get("user_paths"):
+            groups.setdefault(path, set()).update(paths)
+        elif path not in assertions and path not in groups:
+            # Earlier pings recorded one row per file.
+            root = next((r for r in groups if path.startswith(r + "/")), path)
+            groups.setdefault(root, set()).add(path)
+    answered = {key for key, answer in answers.items() if answer != "pending"}
+    unresolved = [paths - answered for root, paths in groups.items() if root not in answered]
+    return {"pending_user_decisions": len(assertions - answered),
+            "user_config_roots": sum(bool(paths) for paths in unresolved),
+            "user_config_paths": sum(map(len, unresolved)),
+            "files": sorted(assertions.union(*groups.values())),
             **({"failed": audit["failed"]} if audit["failed"] else {})}
 
 
@@ -363,7 +381,7 @@ def main():
 
     # Drift audit (#27 §4): repo routines/config vs the runtime, and what the owner still owes.
     audit = drift_audit()
-    summary = drift_summary(recent, audit)
+    summary = drift_summary(recent, audit, cfg)
     print(f"declared_surface install={len(factory_config.sync_surface(cfg))} "
           f"assert={len(factory_config.assert_surface(cfg))}")
     if audit["lines"]:
@@ -371,7 +389,8 @@ def main():
     if audit["failed"]:
         print(audit["failed"])
     print(f"drift pending_owner_decisions={summary['pending_user_decisions']} "
-          f"files={len(summary['files'])}")
+          f"files={len(summary['files'])} user_config_roots={summary['user_config_roots']} "
+          f"user_config_paths={summary['user_config_paths']}")
 
     # working-label bootstrap (#28 C4): daily path only, never the tick. Fail-closed —
     # anything unreadable is reported as unknown, never as "gaps none".

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from tests import SESSION_FOOTER
 from datetime import datetime, timedelta, timezone
 
@@ -35,7 +36,9 @@ KEY = "aethen22org/software-factory#5"
 
 
 def _sleep_child():
-    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP if _IS_WIN else 0
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                            creationflags=flags)
 
 
 def _exit_child(code):
@@ -82,7 +85,7 @@ def _fake_working_spec_run(args, timeout=60):
 
 class ProbeTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="fsf-probe-")
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="fsf-probe-"))
         self.progress = os.path.join(self.tmp, "progress.jsonl")
         fs.PROGRESS = self.progress          # log_progress needs a writable path
         fs._LIVENESS_CHANGED.clear()
@@ -102,13 +105,12 @@ class ProbeTest(unittest.TestCase):
         proc = _sleep_child()
         try:
             state, reason = fs.probe_pid(proc.pid)
-            self.assertIn(state, (fs.PROBE_ALIVE, fs.PROBE_UNKNOWN))
-            self.assertNotEqual(state, fs.PROBE_DEAD)
+            self.assertEqual(state, fs.PROBE_ALIVE, reason)
             self.assertIsNone(proc.poll())            # still running: probe killed nothing
-            self.assertTrue(reason)
         finally:
             proc.terminate()
             proc.wait()
+        self.assertEqual(fs.probe_pid(proc.pid)[0], fs.PROBE_DEAD)
 
     def test_exited_pid_is_dead(self):
         proc = _exit_child(0)
@@ -116,7 +118,7 @@ class ProbeTest(unittest.TestCase):
         state, _reason = fs.probe_pid(proc.pid)
         self.assertEqual(state, fs.PROBE_DEAD)
 
-    @unittest.skipUnless(_IS_WIN, "Win32: GetExitCodeProcess ambiguity (STILL_ACTIVE == 1)")
+    @unittest.skipUnless(_IS_WIN, "Win32: exit code diagnostics")
     def test_exit_code_1_is_dead_not_alive(self):
         proc = _exit_child(1)
         proc.wait()
@@ -149,10 +151,42 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(_tasklist_pids(other), [])
 
     def test_malformed_pid_is_unknown(self):
-        for bad in ("not-a-pid", 0, -1, None):
+        for bad in ("not-a-pid", 0, -1, None, True, 1.5, 2**32):
             state, reason = fs.probe_pid(bad)
             self.assertEqual(state, fs.PROBE_UNKNOWN)
             self.assertTrue(reason)
+
+    @unittest.skipUnless(_IS_WIN, "Windows process handles")
+    def test_windows_pid_absence_and_failed_probes(self):
+        import _winapi as win
+        import ctypes
+        import file_hygiene
+
+        self.assertEqual(fs.probe_pid(0xFFFFFFFF), (fs.PROBE_DEAD, "no such process"))
+        with patch.object(win, "OpenProcess", side_effect=ctypes.WinError(5)):
+            self.assertEqual(fs.probe_pid(os.getpid())[0], fs.PROBE_UNKNOWN)
+            self.assertTrue(file_hygiene.in_flight({"pid": os.getpid()}))
+        # Error 87 means the PID is absent only when opening a process, never when waiting.
+        with patch.object(win, "WaitForSingleObject", side_effect=ctypes.WinError(87)):
+            self.assertEqual(fs.probe_pid(os.getpid())[0], fs.PROBE_UNKNOWN)
+
+    @unittest.skipUnless(_IS_WIN, "Windows process handles")
+    def test_windows_wait_only_handle_suffices(self):
+        import _winapi as win
+        import ctypes
+
+        real_open = win.OpenProcess
+
+        def wait_only(access, inherit, pid):
+            if access != win.SYNCHRONIZE:
+                raise ctypes.WinError(5)
+            return real_open(access, inherit, pid)
+
+        proc = _exit_child(259)
+        proc.wait()
+        with patch.object(win, "OpenProcess", side_effect=wait_only):
+            self.assertEqual(fs.probe_pid(os.getpid())[0], fs.PROBE_ALIVE)
+            self.assertEqual(fs.probe_pid(proc.pid)[0], fs.PROBE_DEAD)
 
     def test_scan_live_pid_is_not_orphan(self):
         proc = _sleep_child()
@@ -234,16 +268,17 @@ class ProbeTest(unittest.TestCase):
                 p.wait()
 
     @unittest.skipUnless(_IS_WIN, "Win32: exit code 259 is STILL_ACTIVE and a real exit code")
-    def test_exit_code_259_is_never_alive(self):
-        """A worker that legitimately exits 259 must not read as alive forever."""
+    def test_exit_code_259_is_dead_for_both_scan_and_cleanup(self):
+        import file_hygiene
+
         proc = _exit_child(259)
         proc.wait()
         state, reason = fs.probe_pid(proc.pid)
-        self.assertNotEqual(state, fs.PROBE_ALIVE)      # dead or unknown, never alive
-        self.assertTrue(reason)
+        self.assertEqual(state, fs.PROBE_DEAD, reason)
+        self.assertFalse(file_hygiene.in_flight({"pid": proc.pid}))
 
     def test_scan_unknown_with_footer_alone_does_not_collect(self):
-        """No wait-state verdict (this host): a footer alone is insufficient."""
+        """With no wait-state verdict, a footer alone is insufficient."""
         out = os.path.join(self.tmp, "spec-1.out")
         with open(out, "w", encoding="utf-8") as fh:
             fh.write("stage done\n\n" + SESSION_FOOTER)

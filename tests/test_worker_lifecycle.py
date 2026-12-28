@@ -413,6 +413,7 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(led[KEY]["coding_attempt"], 10001)
         self.assertEqual(led[KEY]["attempt_pids"], {"coding-10001": 4242})
         self.assertNotIn("windows_pids", led[KEY])
+        self.assertNotIn("pid_state", led[KEY])
         self.assertNotIn("--run-budget", self.popen_calls[-1][0][0])
 
     # 3. the prompt names the worker itself and carries no gate phrase
