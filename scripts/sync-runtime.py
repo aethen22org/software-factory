@@ -122,8 +122,7 @@ def resolve_locations(cfg=None):
                  or block.get(key) or defaults.get(key, ""))
         for ref in re.findall(r"\{([^{}]+)\}", str(value)):
             resolve(ref, chain + (key,))
-        value = _expand(value, paths)
-        paths[key] = factory_config.directory_path(value) if key in factory_config.DIRECTORY_KEYS else value
+        paths[key] = factory_config.location_path(key, _expand(value, paths))
 
     for key in (*defaults, *block):
         resolve(key)

@@ -235,12 +235,18 @@ class EnvPrecedenceTest(env_clean):
         cfg = {"local_root": "C:/src///", "paths": {
             "repo_root": "{local_root}/repo/", "state": "{repo_root}/state/",
             "runs": "{repo_root}/runs", "hermes_home": "D:/profile\\",
+            "skill_dir": "{hermes_home}/skills/software-factory/",
+            "spec_skill_dir": "{hermes_home}/skills/factory-spec/",
+            "factory_runtime": "{hermes_home}/runtime/software-factory/",
             "runtime_scripts": "{hermes_home}/scripts/"}}
         paths = sync.resolve_locations(cfg)
         self.assertEqual(paths["local_root"], "C:/src")
         self.assertEqual(paths["repo_root"], "C:/src/repo")
         self.assertEqual(paths["state"], "C:/src/repo/state")
         self.assertEqual(paths["destinations"]["scripts"], "D:/profile/scripts")
+        self.assertEqual(paths["destinations"]["skills/software-factory"], "D:/profile/skills/software-factory")
+        self.assertEqual(paths["spec_skill_dir"], "D:/profile/skills/factory-spec")
+        self.assertEqual(paths["factory_runtime"], "D:/profile/runtime/software-factory")
         for suffix in ("/", "\\", "/\\/"):
             os.environ["FACTORY_REPO"] = "D:/work" + suffix
             os.environ["HERMES_HOME"] = "D:/home" + suffix

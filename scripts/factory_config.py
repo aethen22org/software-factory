@@ -26,8 +26,6 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 MARKER_NAME = "factory-config.yaml"
-# Only these locations are always directories. Arbitrary sync destinations can be files.
-DIRECTORY_KEYS = ("repo_root", "hermes_home", "state", "runs", "runtime_scripts")
 
 # Only these per-item Markdown files belong to _post_comment and daily cleanup.
 COMMENT_SUFFIXES = ("merge-evidence", "forge-ping", "review-turns-ping")
@@ -150,6 +148,14 @@ def directory_path(value):
     """Trim directory separators without resolving '..' or turning C:/ into drive-relative C:."""
     drive, tail = ntpath.splitdrive(str(value))
     return drive + (tail.rstrip("/\\") or tail[:1])
+
+
+def location_path(key, value):
+    """Normalize factory directories only. A custom sync destination can be a file."""
+    if key in ("repo_root", "hermes_home", "state", "runs", "runtime_scripts", "factory_runtime",
+               "skill_dir") or key.endswith("_skill_dir"):
+        return directory_path(value)
+    return value
 
 
 def _expand(value, resolved):

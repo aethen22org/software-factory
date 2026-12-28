@@ -83,10 +83,8 @@ def _resolve_paths(cfg):
         if value:
             value = _expand(value, resolved)
         chosen = os.environ.get(_ENV_OVERRIDE.get(key, "")) or value or default
-        if key in factory_config.DIRECTORY_KEYS:
-            chosen = factory_config.directory_path(chosen)
-        resolved[key] = chosen
-        return chosen
+        resolved[key] = factory_config.location_path(key, chosen)
+        return resolved[key]
 
     repo_root = pick("repo_root", derived_root)
     hermes_home = pick("hermes_home", _default_hermes_home())
@@ -2183,17 +2181,21 @@ def _triage_baseline(comments, worker, num, signal_id=None, *, approved_at=None)
             continue
         if signal_id and row.get("id") == signal_id:
             return baseline
+        authored = isinstance(row.get("user"), dict) and same_login(row["user"].get("login"), worker)
+        edited = row.get("updated_at", row.get("created_at")) != row.get("created_at")
+        body = str(row.get("body") or "")
         if approved_at:
             created = _utc(row.get("created_at"))
-            if not created or created >= approved_at:
+            if created and created > approved_at:
                 continue
-            # Never substitute an older proposal if the latest one was edited or incomplete.
-            if str(row.get("body", "")).rstrip().endswith(BOT_MARKER):
+            # An edit can remove the marker. Ambiguous revisions require the full history.
+            proposal = body.strip().lstrip("# *_").lower().startswith("triage proposal")
+            if BOT_MARKER in body or (authored and (edited or proposal)):
                 baseline = None
-        if (isinstance(row.get("user"), dict) and same_login(row["user"].get("login"), worker)
-                and type(row.get("id")) is int and row["id"] > 0 and row.get("created_at")
-                and row.get("updated_at", row.get("created_at")) == row.get("created_at")
-                and _triage_proposal(row.get("body"), num)):
+            if not created or created == approved_at:
+                continue
+        if (authored and not edited and type(row.get("id")) is int and row["id"] > 0
+                and row.get("created_at") and _triage_proposal(body, num)):
             baseline = row["id"]
     return baseline if approved_at else None
 

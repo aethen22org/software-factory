@@ -131,7 +131,7 @@ class WorkerSkillsTest(unittest.TestCase):
                 "test_plan": ["Check coverage"], "risks": ["New dependencies"]}
         proposal = {"id": 123, "created_at": "2026-12-28T00:07:54Z", "user": {"login": "Aethen22"},
                     "body": "## Triage proposal\n```json\n" + json.dumps(data) + "\n```\n" + scan.BOT_MARKER}
-        later = dict(proposal, id=124, created_at=approval["ts"])
+        later = dict(proposal, id=124, created_at="2026-12-28T00:09:43Z")
         led = {KEY: {"stage": "triage", "pid": 55555}}
         with patch.object(scan, "_api_rows", return_value=[proposal, later]) as read, \
                 patch.object(scan, "probe_pid", return_value=(scan.PROBE_DEAD, "finished")):
@@ -144,6 +144,9 @@ class WorkerSkillsTest(unittest.TestCase):
         self.assertEqual(context["triage_approval"], approval)
         self.assertNotIn("55555", body)
         for invalid in (dict(proposal, user={"login": "other"}), dict(proposal, updated_at=approval["ts"]),
+                        dict(proposal, id=124, created_at=approval["ts"]),
+                        dict(proposal, id=124, updated_at=approval["ts"],
+                             body="## Triage proposal (revision 2)\nEdited without the marker"),
                         dict(proposal, body="## Triage proposal\n" + scan.BOT_MARKER)):
             self.assertIsNone(scan._triage_baseline([proposal, invalid], "aethen22", 1,
                                                     approved_at=scan._utc(approval["ts"])))
