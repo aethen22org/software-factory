@@ -118,7 +118,7 @@ def install(pins, base):
     os.environ['PATH'] = os.pathsep.join(map(str, paths)) + os.pathsep + os.environ['PATH']
     call(['go', 'install', 'golang.org/x/vuln/cmd/govulncheck@v' + pins['govulncheck']],
          env=dict(os.environ, GOBIN=str(paths[0])))
-    call(['tflint', '--init', '--config', str(HERE / 'quality.tflint.hcl')])
+    call(['tflint', '--init', '--config', str(Path.cwd() / '.tflint.hcl')])
     call(['py', '-3.12', '-m', 'venv', str(base / 'venv')])
     call([str(paths[-1] / 'python.exe'), '-m', 'pip', 'install', '-r', 'requirements-tools.txt'])
     rules = base / 'semgrep-rules'

@@ -1,0 +1,353 @@
+"""Sonar gate contracts and operator-only provisioning, without network or real tools (#53)."""
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from urllib.parse import parse_qs
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name):
+    path = ROOT / 'scripts' / (f'{name}.py' if '-' not in name else name)
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(path.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(path.parent))
+    return module
+
+
+sonar = load('quality_sonar')
+setup = load('tool_setup')
+config = load('factory_config')
+policy_mod = load('quality_policy')
+CFG = policy_mod.policy(config.parse_config(str(ROOT / 'config.yaml')))
+
+
+class FakeResponse:
+    def __init__(self, status, payload):
+        self.status = status
+        self.payload = payload
+
+    def read(self):
+        return json.dumps(self.payload).encode('utf-8')
+
+
+class FakeServer:
+    """Stateful stand-in for the Sonar REST surface; records every POST it receives."""
+
+    def __init__(self, gates=None, conditions=None, gate_name=None, components=None):
+        self.requests = []
+        self.gates = list(gates or [])
+        self.conditions = conditions or {}
+        # A server that refuses new conditions is how a condition mismatch is observed.
+        self.frozen = False
+        self.gate_name = gate_name
+        self.components = list(components or [])
+        self.task = {'id': 'T1', 'componentKey': 'factory-head', 'status': 'SUCCESS', 'analysisId': 'A1'}
+        self.status = {'projectStatus': {'status': 'OK', 'conditions': [], 'ignoredConditions': None}}
+
+    def connection(self, host, port=None, timeout=None):
+        return FakeConnection(self, host, port)
+
+
+class FakeConnection:
+    def __init__(self, state, host, port):
+        self.state, self.host, self.port = state, host, port
+        self.response = None
+
+    def request(self, method, path, body=None, headers=None):
+        route = path.split('/api/')[1].split('?')[0]
+        self.state.requests.append((route, body or ''))
+        if route == 'system/status':
+            self.response = FakeResponse(200, {'status': 'UP'})
+        elif route == 'users/change_password':
+            self.response = FakeResponse(200, {})
+        elif route == 'user_tokens/generate':
+            self.response = FakeResponse(200, {'token': 'tok'})
+        elif route == 'projects/search':
+            self.response = FakeResponse(200, {'components': self.state.components})
+        elif route == 'projects/create':
+            self.state.components.append({'key': 'factory-head'})
+            self.response = FakeResponse(200, {})
+        elif route == 'qualityprofiles/add_project':
+            self.response = FakeResponse(200, {})
+        elif route == 'qualitygates/list':
+            self.response = FakeResponse(200, {'qualitygates': [{'name': g} for g in self.state.gates]})
+        elif route == 'qualitygates/create':
+            self.state.gates.append(params(body)['name'])
+            self.response = FakeResponse(200, {'qualityGate': {'name': self.state.gates[-1]}})
+        elif route == 'qualitygates/create_condition':
+            row = params(body)
+            if not self.state.frozen:
+                self.state.conditions[row['metric']] = (row['op'], float(row['error']))
+            self.response = FakeResponse(200, {})
+        elif route == 'qualitygates/show':
+            self.response = FakeResponse(200, {'conditions': [
+                {'metric': m, 'op': op, 'error': err} for m, (op, err) in sorted(self.state.conditions.items())]})
+        elif route == 'qualitygates/select':
+            self.state.gate_name = self.state.gates[-1]
+            self.response = FakeResponse(200, {})
+        elif route == 'qualitygates/get_by_project':
+            self.response = FakeResponse(200, {'qualityGate': {'name': self.state.gate_name}})
+        elif route == 'ce/task':
+            self.response = FakeResponse(200, {'task': self.state.task})
+        elif route == 'qualitygates/project_status':
+            self.response = FakeResponse(200, self.state.status)
+        else:
+            self.response = FakeResponse(404, {'errors': [{'msg': 'unsupported route'}]})
+
+    def getresponse(self):
+        return self.response
+
+    def close(self):
+        pass
+
+
+def params(body):
+    return {key: value[0] for key, value in parse_qs(body, keep_blank_values=True).items()}
+
+
+class SonarGateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='factory-sonar53-')
+
+    def server(self, state):
+        """Server plus the transport patch: callers must use it inside `with patch:`."""
+        return mock.patch.object(sonar.http.client, 'HTTPConnection', state.connection)
+
+    def test_conditions_name_every_metric(self):
+        rules = sonar.conditions(CFG, True)
+        self.assertEqual(rules['violations'], ('GT', 0))
+        self.assertEqual(rules['new_violations'], ('GT', 0))
+        self.assertEqual(rules['duplicated_lines_density'], ('GT', 3))
+        self.assertEqual(rules['coverage'], ('LT', CFG['coverage_min']))
+        self.assertEqual(rules['new_coverage'], ('LT', CFG['new_code_coverage_min']))
+        for quality in ('security', 'reliability', 'maintainability'):
+            self.assertEqual(rules[f'software_quality_{quality}_rating'], ('GT', 1))
+            self.assertEqual(rules[f'new_software_quality_{quality}_rating'], ('GT', 1))
+        iac = sonar.conditions(CFG, False)
+        self.assertNotIn('coverage', iac)
+        self.assertEqual(set(iac) - {'coverage', 'new_coverage'}, set(rules) - {'coverage', 'new_coverage'})
+
+    def test_wait_and_unavailable(self):
+        with mock.patch.object(sonar.http.client, 'HTTPConnection', FakeServer().connection), \
+                mock.patch.object(sonar.time, 'sleep'):
+            sonar.Server('http://127.0.0.1:9000', '').wait()
+
+        def down(host, port=None, timeout=None):
+            return mock.Mock(**{'getresponse.return_value': FakeResponse(503, {}), 'close': lambda: None})
+
+        with mock.patch.object(sonar.http.client, 'HTTPConnection', down), \
+                mock.patch.object(sonar.time, 'sleep'):
+            with self.assertRaisesRegex(RuntimeError, 'unavailable'):
+                sonar.Server('http://127.0.0.1:9000', '').wait()
+
+    def test_bootstrap_only_for_ci_localhost(self):
+        with mock.patch.object(sonar.http.client, 'HTTPConnection', FakeServer().connection):
+            with self.assertRaisesRegex(RuntimeError, 'credentials unavailable'):
+                sonar.Server('http://127.0.0.1:9000', '').bootstrap()
+            with mock.patch.dict(__import__('os').environ, {'SONAR_BOOTSTRAP_PASSWORD': 'old',
+                                                            'GITHUB_ACTIONS': 'false'}):
+                with self.assertRaisesRegex(RuntimeError, 'credentials unavailable'):
+                    sonar.Server('http://127.0.0.1:9000', '').bootstrap()
+            with mock.patch.dict(__import__('os').environ, {'SONAR_BOOTSTRAP_PASSWORD': 'old',
+                                                            'GITHUB_ACTIONS': 'true'}):
+                with self.assertRaisesRegex(RuntimeError, 'credentials unavailable'):
+                    sonar.Server('https://sonar.example.test', '').bootstrap()
+
+    def test_ci_bootstrap_and_gate_configuration(self):
+        state = FakeServer(components=[{'key': 'factory-head'}])
+        with mock.patch.dict(__import__('os').environ, {'SONAR_BOOTSTRAP_PASSWORD': 'old',
+                                                        'GITHUB_ACTIONS': 'true'}):
+            with self.server(state):
+                server = sonar.Server('http://127.0.0.1:9000', '')
+                self.assertEqual(server.bootstrap(), 'tok')
+                rules = sonar.conditions(CFG, True)
+                server.configure('factory-head', rules, ['python', 'go', 'terraform'])
+                self.assertEqual(state.gate_name, 'Factory strict coverage')
+                self.assertEqual(state.conditions, rules)
+                self.assertIn('qualitygates/select', [route for route, _ in state.requests])
+                mismatch = FakeServer(components=[{'key': 'factory-head'}])
+                mismatch.conditions = {'violations': ('GT', 5)}
+                mismatch.frozen = True
+                with self.server(mismatch):
+                    with self.assertRaisesRegex(RuntimeError, 'condition mismatch'):
+                        sonar.Server('http://127.0.0.1:9000', 'tok').configure(
+                            'factory-head', sonar.conditions(CFG, True), ['python'])
+
+    def test_result_identity_and_failure(self):
+        state = FakeServer()
+        with self.server(state), mock.patch.object(sonar.time, 'sleep'):
+            server = sonar.Server('http://127.0.0.1:9000', '')
+            self.assertEqual(server.result('T1', 'factory-head'), state.status['projectStatus'])
+            state.task = {'id': 'other', 'componentKey': 'factory-head', 'status': 'SUCCESS', 'analysisId': 'A1'}
+            with self.assertRaisesRegex(RuntimeError, 'identity changed'):
+                server.result('T1', 'factory-head')
+            state.task = {'id': 'T1', 'componentKey': 'factory-head', 'status': 'FAILED'}
+            with self.assertRaisesRegex(RuntimeError, 'compute task failed'):
+                server.result('T1', 'factory-head')
+
+    def test_execute_requires_complete_evidence(self):
+        state = FakeServer()
+        server = sonar.Server('http://127.0.0.1:9000', '')
+        rules = sonar.conditions(CFG, True)
+        evaluated = [{'metricKey': key, 'status': 'OK'} for key in rules if not key.startswith('new_')]
+
+        with mock.patch.object(server, 'configure'), mock.patch.object(server, 'result'):
+            # Scanner stub writes the metadata file the caller asked for.
+            def scanner(argv, **kwargs):
+                target = Path([a for a in argv if a.startswith('-Dsonar.scanner.metadataFilePath=')][0].split('=', 1)[1])
+                target.write_text('projectKey=factory-head\nserverUrl=http://127.0.0.1:9000\nceTaskId=T1\n',
+                                  encoding='utf-8')
+                return mock.Mock(returncode=0)
+            with mock.patch.object(sonar.subprocess, 'run', scanner):
+                server.result.return_value = {'status': 'ERROR'}
+                self.assertFalse(sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
+                                               rules, ['python'], ['-Dsonar.sources=.']))
+                server.result.return_value = {'status': 'OK', 'conditions': [], 'ignoredConditions': None}
+                with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
+                    sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
+                                  rules, ['python'], ['-Dsonar.sources=.'])
+                server.result.return_value = {'status': 'OK', 'conditions': evaluated,
+                                              'ignoredConditions': ['new_coverage']}
+                with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
+                    sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
+                                  rules, ['python'], ['-Dsonar.sources=.'])
+                server.result.return_value = {'status': 'OK', 'conditions': evaluated,
+                                              'ignoredConditions': None}
+                self.assertTrue(sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
+                                              rules, ['python'], ['-Dsonar.sources=.']))
+
+    def test_scanner_identity_must_match(self):
+        server = sonar.Server('http://127.0.0.1:9000', '')
+        with mock.patch.object(server, 'configure'), mock.patch.object(server, 'result'):
+            def scanner(argv, **kwargs):
+                target = Path([a for a in argv if a.startswith('-Dsonar.scanner.metadataFilePath=')][0].split('=', 1)[1])
+                target.write_text('projectKey=other\nserverUrl=http://127.0.0.1:9000\nceTaskId=T1\n', encoding='utf-8')
+                return mock.Mock(returncode=0)
+            with mock.patch.object(sonar.subprocess, 'run', scanner):
+                with self.assertRaisesRegex(RuntimeError, 'scanner identity changed'):
+                    sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
+                                  sonar.conditions(CFG, True), ['python'], ['-Dsonar.sources=.'])
+
+    def test_analyze_missing_token_blocks(self):
+        q = dict(CFG, sonar_url='http://127.0.0.1:9000', sonar_token_env='SONAR_TOKEN')
+        with mock.patch.object(sonar, 'Server') as stub, mock.patch.object(sonar.time, 'sleep'):
+            stub.return_value.wait = lambda: None
+            with mock.patch.dict(__import__('os').environ, {'SONAR_TOKEN': ''}, clear=False):
+                with self.assertRaisesRegex(RuntimeError, 'missing Sonar token'):
+                    sonar.analyze(Path(self.tmp), 'head', q, ['python'], smoke=False)
+
+
+class ProvisioningTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='factory-tools53-'))
+
+    def pins(self):
+        return {'coverage': '7.18.1', 'bandit': '1.9.4', 'trivy': '0.77.0', 'tflint': '0.66.0'}
+
+    def test_inventory_is_deterministic_and_reports_gaps(self):
+        def probe(name, pin, base):
+            if name == 'coverage':
+                return True
+            if name == 'bandit':
+                raise FileNotFoundError
+            if name == 'trivy':
+                return False
+            raise OSError('docker daemon absent')
+        with mock.patch.object(setup, 'probe', probe):
+            first = setup.inventory(self.pins(), self.tmp)
+            second = setup.inventory(self.pins(), self.tmp)
+        written = (self.tmp / 'toolset.json').read_bytes()
+        self.assertEqual(sorted(first), sorted(second))
+        self.assertEqual(set(first), {'bandit', 'trivy', 'tflint'})
+        rows = json.loads(written)
+        self.assertEqual(rows['coverage'], {'expected': '7.18.1', 'status': 'ok'})
+        self.assertEqual(rows['bandit']['status'], 'missing')
+        self.assertEqual(rows['trivy']['status'], 'mismatch')
+        self.assertEqual(rows['tflint']['status'], 'unavailable')
+        with mock.patch.object(setup, 'probe', probe):
+            setup.inventory(self.pins(), self.tmp)
+        self.assertEqual((self.tmp / 'toolset.json').read_bytes(), written)
+
+    def test_operator_refuses_workers_and_worktrees(self):
+        primary = self.tmp / 'checkout'
+        (primary / 'scripts').mkdir(parents=True)
+        (primary / '.git').mkdir()
+
+        def check(cwd, env, tty=True):
+            with mock.patch.object(Path, 'cwd', return_value=cwd), \
+                    mock.patch.object(sys.stdin, 'isatty', lambda: tty), \
+                    mock.patch.object(sys.stdout, 'isatty', lambda: tty), \
+                    mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(setup, 'HERE', primary / 'scripts'):
+                return setup.operator()
+
+        self.assertTrue(check(primary, {}))
+        self.assertFalse(check(primary, {}, tty=False))
+        for env in ({'FACTORY_STAGE_WORKER': '1'}, {'FACTORY_DAILY': '1'}, {'FACTORY_AUDIT': '1'},
+                    {'FACTORY_ORCHESTRATOR': '1'}, {'CI': 'true'}, {'HERMES_SESSION_ID': 'x'}):
+            self.assertFalse(check(primary, env), env)
+        self.assertFalse(check(primary / 'runs' / 'wt-aethen22org-software-factory-53', {}))
+        self.assertFalse(check(self.tmp / 'other', {}))
+
+    def test_install_never_runs_without_operator(self):
+        with mock.patch.object(setup, 'operator', lambda: False), mock.patch.object(setup, 'call') as call:
+            with self.assertRaises(PermissionError):
+                setup.install(self.pins(), self.tmp / 'tools')
+            with mock.patch.object(setup, 'operator', lambda: True), \
+                    mock.patch.object(setup, 'input', lambda prompt: 'no'):
+                with self.assertRaises(PermissionError):
+                    setup.install(self.pins(), self.tmp / 'tools')
+        call.assert_not_called()
+
+    def test_fetch_requires_the_pinned_digest(self):
+        def curl(argv, **kwargs):
+            Path(str(argv[argv.index('--output') + 1])).write_bytes(b'not the pinned archive')
+            return mock.Mock(returncode=0)
+        with mock.patch.object(setup, 'call', curl):
+            with self.assertRaisesRegex(ValueError, 'archive mismatch'):
+                setup.fetch('tflint', '0.66.0', self.tmp, self.tmp)
+
+    def test_check_exit_codes(self):
+        with mock.patch.object(Path, 'cwd', return_value=self.tmp), \
+                mock.patch.object(setup, 'probe', lambda name, pin, base: True), \
+                mock.patch.object(sys, 'argv', [str(ROOT / 'scripts' / 'tool_setup.py'), '--check']):
+            self.assertEqual(setup.main(), 0)
+        with mock.patch.object(Path, 'cwd', return_value=self.tmp), \
+                mock.patch.object(setup, 'probe', lambda name, pin, base: False), \
+                mock.patch.object(sys, 'argv', [str(ROOT / 'scripts' / 'tool_setup.py'), '--check']):
+            self.assertEqual(setup.main(), 1)
+
+
+class PolicyDocumentTest(unittest.TestCase):
+    """Criterion 14: the policy doc is the registry, and the install doc pins match config."""
+
+    def test_policy_doc_parses_as_an_empty_exception_registry(self):
+        exceptions = load('quality_exceptions')
+        text = (ROOT / 'docs' / 'QUALITY-GATES.md').read_text(encoding='utf-8')
+        self.assertEqual(exceptions.registry(text), {})
+
+    def test_install_doc_names_only_pinned_versions(self):
+        doc = (ROOT / 'docs' / 'TOOLSET-INSTALL.md').read_text(encoding='utf-8')
+        pins = CFG['tool_versions']
+        table = {}
+        for line in doc.splitlines():
+            cells = [cell.strip() for cell in line.split('|')]
+            if len(cells) == 4 and cells[1] in pins:
+                table[cells[1]] = cells[2]
+        self.assertEqual(table, pins)
+        for key, pin in pins.items():
+            self.assertIn(pin, doc)
+
+
+if __name__ == '__main__':
+    unittest.main()
