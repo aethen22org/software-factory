@@ -16,6 +16,13 @@ blocked rather than reporting a clean review.
 
 1. Compare the changes to each acceptance criterion. Inspect failure and regression
    paths and reproduce findings with focused tests where possible. Do not edit code.
+   Verify the worker's unedited, bot-marked `Factory quality: ok` issue receipt for
+   the exact reviewed head. Compare all tracked languages and changed paths against
+   policy, check coverage (including Go), SCA and SAST, Terraform tflint with AWS,
+   Checkov and Trivy config/plan results, exception scope and expiry, and a passing
+   head-specific `sonar` job for CI evidence. Raise stable finding `QUALITY53` on
+   the affected file for missing, stale, incomplete or failing evidence. On recheck
+   retain that ID until verified; never treat a quality report as approval.
 2. For `review`, give each distinct finding a stable `Factory findings: <id> <path>:<line>`
    in the report, with consequence, evidence and suggested fix. Use `Factory findings:`
    alone if clean. Do not rely on inline writes. For `review-recheck`, re-list the

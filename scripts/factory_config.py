@@ -235,7 +235,10 @@ def parse_config_text(text):
                 i += 1
             value = "\n".join(block).rstrip("\n") + ("" if value.startswith("|-") else "\n")
         else:
-            value = _scalar(value) if value and not value.startswith("#") else None
+            try:
+                value = _scalar(value) if value and not value.startswith("#") else None
+            except ValueError as exc:
+                raise ValueError(f"{key}: {exc}") from exc
         tokens.append((indent, key.strip(), value))
 
     root = {}

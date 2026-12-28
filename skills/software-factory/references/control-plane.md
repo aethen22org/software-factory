@@ -78,7 +78,7 @@ The scanner verifies each skill against origin's merged default at launch. Only 
 `factory-scan.py --launch-pending '<key>' '<action>'` for an outstanding handoff in
 `state/pending.json`; never relaunch `spawned` items or compose a prompt in cron.
 
-`daily-review.py` runs `--check` in a child, prints `declared_surface install=10 assert=3`
+`daily-review.py` runs `--check` in a child, prints `declared_surface install=15 assert=3`
 and the diagnostics above. `daily-report.json` counts `drift.pending_user_decisions` once
 per unanswered assertion across live findings and in-window drift rows. The latest answer
 wins. `user_config_roots` and `user_config_paths` count unanswered groups and their files.

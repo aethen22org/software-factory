@@ -1,0 +1,6 @@
+# Independent of the stdlib-only factory runtime. Install only in the tools venv.
+coverage==7.18.1
+bandit==1.9.4
+pip-audit==2.10.1
+checkov==3.4.18
+semgrep==1.190.0

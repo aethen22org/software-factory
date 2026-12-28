@@ -23,7 +23,16 @@ wrong checkout or unexpected local changes: preserve work and report blocked.
    Commit only intended paths. Push the non-default `factory-<repo>-<issue>`
    branch normally. Verify the remote head, open or update one PR against the
    verified base with `Closes #<n>` and include commands, results and remaining risks.
-3. On success post an issue receipt. The first two lines must be exactly
+3. Before declaring success, run the trusted factory `python scripts/quality_gate.py
+   --repo-path <target> --head <full pushed oid> --key <repo#issue> --attempt <attempt>`
+   for every detected language, never `--only`. Use the approved factory config, not
+   a product's config. Wait for the head's `sonar` job if CI provides analysis.
+   Post the generated `Factory quality: <status> N=<oid>` issue comment unchanged,
+   including `Factory head`, languages, coverage, tools, exceptions, commands, risks
+   and the final bot marker. Read back the exact comment ID, author, timestamps and
+   body; recheck the remote head. A failed, blocked, missing or unverifiable report
+   means failed delivery. Do not advance, install tools or reuse an earlier head.
+4. On success post a separate issue receipt. The first two lines must be exactly
    `Factory coding: N=<full pushed oid>` and `Attempt <attempt>: PR #<number>`.
    Include the PR URL, test evidence and final bot marker. Verify the PR and report,
    set `factory:review` and release only your working lock. If tests, publication or

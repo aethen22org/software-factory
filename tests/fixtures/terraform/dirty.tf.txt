@@ -1,0 +1,14 @@
+# Negative canary only. Never apply.
+resource "aws_security_group" "wide" {
+  name = "quality-negative"
+  ingress {
+    protocol    = "tcp"
+    from_port   = 22
+    to_port     = 22
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_s3_bucket" "unencrypted" {
+  bucket = "quality-negative-no-encryption"
+}

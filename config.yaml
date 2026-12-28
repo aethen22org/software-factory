@@ -27,6 +27,11 @@ paths:
   strata_skill_dir: "{hermes_home}/skills/strata-first"
   factory_runtime: "{hermes_home}/runtime/software-factory"
   factory_env_example: "{factory_runtime}/.env.example"
+  quality_policy: "{factory_runtime}/docs/QUALITY-GATES.md"
+  quality_install: "{factory_runtime}/docs/TOOLSET-INSTALL.md"
+  quality_requirements: "{factory_runtime}/requirements-tools.txt"
+  sonar_project: "{factory_runtime}/sonar-project.properties"
+  sonar_compose: "{factory_runtime}/docker/sonarqube.yml"
   live_config:     "{hermes_home}/config.yaml"
   live_jobs:       "{hermes_home}/cron/jobs.json"
   runs:            "{repo_root}/runs"
@@ -53,9 +58,14 @@ sync_surface:
   skills/strata-first: strata_skill_dir
   runtime: factory_runtime
   .env.example: factory_env_example
+  docs/QUALITY-GATES.md: quality_policy
+  docs/TOOLSET-INSTALL.md: quality_install
+  requirements-tools.txt: quality_requirements
+  sonar-project.properties: sonar_project
+  docker/sonarqube.yml: sonar_compose
 
 # Installed definitions also describe read-only live checks, not job or config updates.
-# Daily: declared_surface install=10 assert=3; SURFACE-EMPTY flags unmatched prefixes.
+# Daily: declared_surface install=15 assert=3; SURFACE-EMPTY flags unmatched prefixes.
 # ASSERT-DRIFT / ASSERT-MISSING / ASSERT-TARGET-MISSING: adopt-live or change-runtime.
 # Count pending decisions once per path. Workers never run live assertions or --ping,
 # even with --dry-run.
@@ -138,3 +148,43 @@ worker:
 # Use --cleanup dry for a read-only preview. The tick never deletes resources.
 retention_days: 1
 cleanup_mode: apply
+
+# Only coding runs tools. Readiness and landing verify head-bound evidence.
+quality:
+  receipt_required: true
+  coverage_min: 80
+  max_issues: 0
+  duplication_max: 3
+  ratings: A
+  new_code_max_issues: 0
+  new_code_coverage_min: 80
+  languages: [python, javascript, kotlin, go, terraform, dockerfile, shell, yaml]
+  iac_no_coverage: [terraform, dockerfile, shell, yaml]
+  exceptions_path: docs/QUALITY-GATES.md
+  sonar_url: ""
+  sonar_token_env: SONAR_TOKEN
+  tools:
+    python: [sonar, semgrep, bandit, osv, pip-audit]
+    javascript: [sonar, semgrep, osv]
+    kotlin: [sonar, semgrep, osv]
+    go: [sonar, semgrep, golangci, govulncheck, osv]
+    terraform: [sonar, tflint, checkov, trivy]
+    dockerfile: [sonar, semgrep, checkov, trivy]
+    shell: [semgrep, checkov, trivy]
+    yaml: [sonar, semgrep, checkov, trivy]
+  tool_versions:
+    go: 1.27.5
+    sonar-scanner: 8.5.0.16571
+    golangci-lint: 2.16.0
+    govulncheck: 1.1.4
+    tflint: 0.66.0
+    tflint-aws: 0.50.0
+    trivy: 0.77.0
+    osv-scanner: 2.8.1
+    sonarqube: library/sonarqube:community
+    coverage: 7.18.1
+    bandit: 1.9.4
+    pip-audit: 2.10.1
+    checkov: 3.4.18
+    semgrep: 1.190.0
+    semgrep-rules: bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3

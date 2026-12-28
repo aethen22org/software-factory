@@ -233,13 +233,15 @@ class LiveDecisionTest(unittest.TestCase):
         roles = [f"skills/factory-{role}/SKILL.md" for role in ("triage", "spec", "coding", "review", "adversary")]
         for name in (*roles, ".env.example", "skills/strata-first/SKILL.md", "skills/strata-first/scripts/strata.py",
                      "scripts/daily-review.py", "scripts/runtime_surface.py", "scripts/sync-runtime.py",
-                     "scripts/factory_config.py", "runtime/cron-daily-review.yaml"):
+                     "scripts/factory_config.py", "runtime/cron-daily-review.yaml",
+                     "docs/QUALITY-GATES.md", "docs/TOOLSET-INSTALL.md", "requirements-tools.txt",
+                     "sonar-project.properties", "docker/sonarqube.yml"):
             (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / name).write_bytes(Path(ROOT, name).read_bytes())
         merge_fixture(self.repo)
         out, drift = self.run_report()
         self.assertEqual(out, self.run_report()[0])
-        self.assertIn("declared_surface install=10 assert=3", out)
+        self.assertIn("declared_surface install=15 assert=3", out)
         self.assertNotIn("SURFACE-EMPTY", out)
         byte_line = next(line for line in out.splitlines() if "DRIFT .env.example" in line)
         for name in git(str(self.repo), "ls-files").splitlines():

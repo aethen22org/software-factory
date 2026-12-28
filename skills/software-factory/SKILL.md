@@ -114,6 +114,10 @@ Only the **first non-empty line** of a comment can be a command, and **every com
 
 ## Stages
 
+With the five quality policy files installed, the previous ten-entry baseline becomes
+`declared_surface install=15 assert=3`. Only coding runs the toolchain. The scanner verifies
+the exact head's quality receipt at readiness and again before landing; no receipt is approval.
+
 `stage_skills` loads this shared skill first, then `factory-triage`, `factory-spec`, `factory-coding`, `factory-review` (also `review-recheck`) or `factory-adversary` as appropriate. These tracked skills own their respective procedures. Append coding specialties after `factory-coding` with separate `paths` and `sync_surface` declarations. Model routing stays in config.
 
 **Conflict repair:** `repair-required` is a request for authorized coding/adversary work, never a merge or automatic rewrite. Follow `references/repair.md` in an isolated target worktree. Rebase only onto refreshed `origin/main`, test, explicitly lease the original PR tip, verify the new head and post the issue report. Stop. Require fresh review, adversary, readiness, checks and operator approval on the new head.

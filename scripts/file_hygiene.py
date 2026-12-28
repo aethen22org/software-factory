@@ -166,7 +166,7 @@ def scratch_files(loc, safe):
     """Match complete names; a prefix, a suffix or a bare issue number isn't ownership."""
     stage = r"(?:triage|spec|coding|review|review-recheck|adversary)"
     comments = "|".join(map(re.escape, factory_config.COMMENT_SUFFIXES))
-    shapes = {"runs": rf"{stage}-[1-9]\d*\.out",
+    shapes = {"runs": rf"(?:{stage}-[1-9]\d*\.out|quality-[1-9]\d*\.json)",
               "state": rf"(?:{stage}-[1-9]\d*\.(?:stamp|md|pid|prompt)|(?:{comments})\.md)"}
     for directory, shape in shapes.items():
         folder = direct(loc[directory])
@@ -429,6 +429,9 @@ def plan(loc, cfg, apply=False):
                         if candidate != _prepare(loc, cfg, key, led, pending):
                             raise Blocked("item evidence changed")
                     _execute(candidate, counts, apply, loc, key, led[key], pending)
+                    if not apply:
+                        lines.extend(f"cleanup removable runs/{p.name}" for p in candidate[5]
+                                     if p.suffix == ".json")
                     finished.add(key)
                 except (Keep, OSError, TypeError, ValueError) as exc:
                     failed(key, exc)
@@ -472,3 +475,15 @@ def cleanup_event(counts, mode):
             "status": "blocked" if counts.get("blocked") else "ok",
             "note": f"mode={mode} " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())),
             "actions": [f"cleanup:{k}={v}" for k, v in sorted(counts.items()) if v]}
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Preview reviewed, terminal-item cleanup only.")
+    parser.add_argument("--cleanup", choices=["dry"], required=True)
+    parser.parse_args()
+    _, config = factory_config.find_config(__file__)
+    preview = plan(resolve(config), config)
+    print(*preview["lines"], sep="\n")
+    sys.exit(int(bool(preview["counts"]["blocked"])))

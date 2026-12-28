@@ -980,9 +980,13 @@ class HermesSurfaceTest(unittest.TestCase):
         self.live = self.home / "config.yaml"
         self.jobs = self.home / "cron/jobs.json"
 
+    quality_files = ("docs/QUALITY-GATES.md", "docs/TOOLSET-INSTALL.md", "requirements-tools.txt",
+                     "sonar-project.properties", "docker/sonarqube.yml")
+
     def fixture(self, omit=()):
         role_files = [f"skills/factory-{role}/SKILL.md" for role in self.roles]
-        for name in (*self.definitions, *self.skill, *role_files, ".env.example", "config.yaml"):
+        for name in (*self.definitions, *self.skill, *role_files, *self.quality_files,
+                     "scripts/quality_gate.py", "scripts/tool_setup.py", ".env.example", "config.yaml"):
             if name in omit:
                 continue
             path = self.src / name
@@ -1172,6 +1176,9 @@ class HermesSurfaceTest(unittest.TestCase):
         self.assertEqual(cfg["sync_surface"], dict(sync_mod.DEFAULT_SURFACE, **{
             **{f"skills/factory-{s}": f"{s}_skill_dir" for s in self.roles},
             "skills/strata-first": "strata_skill_dir", "runtime": "factory_runtime",
+            "docs/QUALITY-GATES.md": "quality_policy", "docs/TOOLSET-INSTALL.md": "quality_install",
+            "requirements-tools.txt": "quality_requirements", "sonar-project.properties": "sonar_project",
+            "docker/sonarqube.yml": "sonar_compose",
             ".env.example": "factory_env_example"}))
         self.assertEqual(cfg["assert_surface"], {name: "live_jobs" if "cron-" in name else "live_config"
                                                  for name in self.definitions})
@@ -1206,6 +1213,16 @@ class HermesSurfaceTest(unittest.TestCase):
         pins = {n.targets[0].id: ast.literal_eval(n.value) for n in ast.parse(candidate(self.skill[1])).body
                 if isinstance(n, ast.Assign)}
         self.assertEqual((pins["ENDPOINT"], pins["MODEL"]), (route["base_url"], route["model"]))
+
+    def test_quality_surface_installs_only_merged_bytes(self):
+        self.fixture()
+        self.cli()
+        for name in self.quality_files:
+            self.assertEqual((self.runtime / name).read_bytes(), self.blob(name))
+        for name in ("scripts/quality_gate.py", "scripts/tool_setup.py", "skills/factory-coding/SKILL.md",
+                     "skills/factory-review/SKILL.md"):
+            self.assertEqual((self.home / name).read_bytes(), self.blob(name))
+        self.assertEqual(self.cli("--check"), "DRIFT none")
 
     def test_template_is_one_file_not_a_directory_or_owner_file(self):
         self.fixture()

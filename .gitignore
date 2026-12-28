@@ -7,6 +7,12 @@ docs/specs/
 *.tmp
 __pycache__/
 *.pyc
+.coverage
+.coverage.*
+coverage.xml
+coverage.out
+.scannerwork/
+.terraform/
 
 # Secrets stay out of git forever (#27 §5): .env and any .env.* variant are ignored, the
 # committed template .env.example is the only thing that stays tracked.

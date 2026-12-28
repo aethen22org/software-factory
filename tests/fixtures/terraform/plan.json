@@ -1,0 +1,19 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.9.8",
+  "planned_values": {
+    "root_module": {
+      "resources": [{
+        "address": "aws_ebs_volume.data", "mode": "managed", "type": "aws_ebs_volume", "name": "data",
+        "provider_name": "registry.terraform.io/hashicorp/aws", "schema_version": 0,
+        "values": {"availability_zone": "eu-west-1a", "encrypted": true, "size": 8, "type": "gp3", "kms_key_id": "arn:aws:kms:eu-west-1:000000000000:key/00000000-0000-0000-0000-000000000000"}
+      }]
+    }
+  },
+  "resource_changes": [{
+    "address": "aws_ebs_volume.data", "mode": "managed", "type": "aws_ebs_volume", "name": "data",
+    "provider_name": "registry.terraform.io/hashicorp/aws",
+    "change": {"actions": ["create"], "before": null, "after": {"availability_zone": "eu-west-1a", "encrypted": true, "size": 8, "type": "gp3", "kms_key_id": "arn:aws:kms:eu-west-1:000000000000:key/00000000-0000-0000-0000-000000000000"}, "after_unknown": {}, "before_sensitive": false, "after_sensitive": {}}
+  }],
+  "configuration": {"root_module": {"resources": [{"address": "aws_ebs_volume.data", "mode": "managed", "type": "aws_ebs_volume", "name": "data", "provider_config_key": "aws", "expressions": {"encrypted": {"constant_value": true}}}]}}
+}

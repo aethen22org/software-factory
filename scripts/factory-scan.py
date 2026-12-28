@@ -1222,8 +1222,8 @@ def default_ref(cfg, repo_root):
                            capture_output=True, text=True, timeout=30)
         if p.returncode == 0 and (p.stdout or "").strip().startswith("refs/remotes/"):
             return (p.stdout or "").strip()[len("refs/remotes/"):]
-    except Exception as e:                               # noqa: BLE001
-        pass
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return str((cfg or {}).get("default_branch") or "main")
     name = (cfg or {}).get("default_branch")
     return str(name) if name else "main"
 
@@ -1748,6 +1748,7 @@ def _revision_report(body, stage, num, *, local=False):
 # status=ok (#40 attempts 2/3). Verdicts are the only evidence delivery is judged on now, and
 # they are NEVER a gate signal (#7 forge guard stays untouched).
 _VERDICT_LINE = re.compile(r"^Factory verdict:\s*([A-Za-z0-9_-]+)\s+(\S+)$")
+_QUALITY_LINE = re.compile(r"Factory quality: (ok|fail|blocked) N=([0-9a-f]{40})")
 _FINDINGS_LINE = re.compile(r"^Factory findings:\s*(.+)$")
 _HEAD_LINE = re.compile(r"^Factory head:\s*([0-9a-fA-F]{40})$")
 
@@ -2807,18 +2808,106 @@ def merge_sha(cfg, repo, pr):
     return ""
 
 
-def pr_checks(cfg, repo, pr):
+def pr_checks(cfg, repo, pr, passed_jobs=None):
     """-> (green, label). gh exits non-zero for failing checks AND for 'no checks reported';
     the latter is green here (this repo runs no CI) and is reported as none-reported (#13 s6).
     A real failing check blocks."""
-    ok, data = run(["gh", "pr", "checks", str(pr), "--repo", repo, "--json", "bucket"])
+    ok, data = run(["gh", "pr", "checks", str(pr), "--repo", repo, "--json", "bucket,name,state"])
     text = str(data or "")
     if not ok and re.fullmatch(r"no checks reported(?: on the '.+' branch)?", text.strip(), re.I):
         return True, "none-reported"
     if (not ok or not isinstance(data, list) or not data or
             not all(isinstance(row, dict) and row.get("bucket") in ("pass", "skipping") for row in data)):
         return False, f"checks failed: {text[:200]}"
+    if passed_jobs is not None:
+        passed_jobs.update(row["name"] for row in data if row.get("bucket") == "pass"
+                           and row.get("state") == "SUCCESS" and isinstance(row.get("name"), str))
     return True, "pass"
+
+
+def _quality_receipt(cfg, entry, pr, head, comments):
+    """Use one complete, unedited worker report. Never splice in an earlier green line."""
+    run_info = (entry.get("review_runs") or {}).get("coding") or {}
+    started = _utc(run_info.get("started")) or _utc(entry.get("run_started_at"))
+    if not started or run_info.get("pr") not in (None, pr) or not isinstance(comments, list):
+        raise ValueError("unreadable coding window or comments")
+    selected = None
+    for row in comments:
+        if not isinstance(row, dict) or not isinstance(row.get("user"), dict):
+            raise ValueError("unreadable comments")
+        body = row.get("body")
+        if not isinstance(body, str) or not body.startswith("Factory quality:"):
+            continue
+        if not same_login(row["user"].get("login"), factory_config.worker_login(cfg)):
+            continue
+        at = _utc(row.get("created_at"))
+        if (not at or not started < at <= _utc(run_window_end(entry)) or row.get("updated_at") != row.get("created_at")
+                or not _parsable_report(body)):
+            continue
+        lines = body.rstrip().splitlines()
+        match = _QUALITY_LINE.fullmatch(lines[0])
+        if not match or match[2] != head:
+            continue
+        headers = ("Factory quality:", "Factory head:", "Languages:", "Coverage:", "Tools:", "Exceptions:")
+        if (len(lines) < 8 or lines[1] != f"Factory head: {head}" or not any(s.strip() for s in lines[6:-1])
+                or any(s.strip().startswith(headers) for s in lines[6:-1])):
+            raise ValueError("ambiguous receipt")
+        selected = match[1], lines
+    if not selected:
+        raise ValueError("missing current receipt")
+    if selected[0] != "ok":
+        raise ValueError(f"receipt {selected[0]}")
+    return selected[1]
+
+
+def _quality_languages(repo, pr, head):
+    from quality_policy import detect_languages
+
+    # Changed files alone would miss unchanged languages and their build manifests.
+    ok, tree = run(["gh", "api", f"repos/{repo}/git/trees/{head}?recursive=1"])
+    if (not ok or not isinstance(tree, dict) or tree.get("truncated") is not False
+            or not isinstance(tree.get("tree"), list)):
+        raise ValueError("unreadable or truncated head tree")
+    paths = set()
+    for row in tree["tree"]:
+        if (not isinstance(row, dict) or not isinstance(row.get("path"), str)
+                or row.get("type") not in ("blob", "tree", "commit")):
+            raise ValueError("unreadable head path")
+        if row["type"] == "blob":
+            paths.add(row["path"])
+    ok, data = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "headRefOid,files,changedFiles"])
+    if (not ok or not isinstance(data, dict) or data.get("headRefOid") != head
+            or not isinstance(data.get("files"), list) or len(data["files"]) != data.get("changedFiles")
+            or not all(isinstance(f, dict) and isinstance(f.get("path"), str) for f in data["files"])):
+        raise ValueError("head changed or incomplete PR files")
+    changed = {f["path"] for f in data["files"] if f.get("changeType") != "DELETED"}
+    return detect_languages(paths) | detect_languages(changed, tracked=paths)
+
+
+def _quality_check(cfg, repo, num, entry, pr, head, comments, stage, checks=None):
+    """Evidence only: never launch analysis or publish a label here."""
+    # Legacy gate_owner-only installations predate team policy and the quality contract.
+    if "quality" not in cfg and cfg.get("gate_owner") and not cfg.get("owners"):
+        return ""
+    event = {"kind": "quality", "item": f"{repo}#{num}", "stage": stage, "head": head,
+             "status": "fail", "worker": "none", "languages": 0, "tools": 0, "exceptions": 0}
+    try:
+        from quality_policy import policy, validate_evidence
+
+        q = policy(cfg)
+        lines = _quality_receipt(cfg, entry, pr, head, comments)
+        if checks is None:
+            jobs = set()
+            checks = pr_checks(cfg, repo, pr, jobs)[0], jobs
+        if not checks[0]:
+            raise ValueError('quality checks unreadable or failing')
+        languages = _quality_languages(repo, pr, head)
+        event.update(validate_evidence(lines, languages, q, checks[1], local='sonar=local(0)' in lines[4]))
+        event["status"] = "ok"
+    except (ImportError, KeyError, TypeError, ValueError, IndexError) as exc:
+        event["error"] = f"pr={pr} quality {head}: {str(exc)[:120]}"
+    log_progress(event)
+    return event.get("error", "")
 
 
 def _inline_ids(items):
@@ -2947,6 +3036,9 @@ def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None, *, revi
         return True, False, f"pr={pr} adversary run not delivered"
     if comments is None:
         comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
+    if comments is None and "quality" in cfg:
+        reason = _quality_check(cfg, repo, num, entry, pr, snapshot.get("headRefOid"), None, "review")
+        return True, False, reason
     if comments is None or not _review_identity(repo, num, pr, snapshot):
         return fail(f"pr={pr} unreadable PR identity or delivery evidence")
     if _next_review(cfg, entry, snapshot, comments):
@@ -2956,6 +3048,9 @@ def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None, *, revi
         return fail(f"pr={pr} mergeability unreadable")
     if mergeable != "MERGEABLE" or merge_state != "CLEAN":
         return True, False, f"pr={pr} mergeable={mergeable} mergeStateStatus={merge_state}"
+    reason = _quality_check(cfg, repo, num, entry, pr, snapshot["headRefOid"], comments, "review")
+    if reason:
+        return True, False, reason
     return True, True, f"pr={pr} MERGEABLE/CLEAN open threads=0"
 
 
@@ -3227,6 +3322,8 @@ def merge_stage(cfg, item, led):
         threads = len(ids)
         if snapshot.get("remote_head", head) != head:
             return blocked(f"pr={pr} head changed during review checks")
+        if comments is None and "quality" in cfg:
+            return blocked(_quality_check(cfg, repo, num, entry, pr, head, None, "merge"))
         if entry.get("ready_head") != head or _next_review(cfg, entry, snapshot, comments):
             if comments is not None and REVIEW_LABEL in labels:
                 entry.pop("ready_head", None)
@@ -3236,7 +3333,12 @@ def merge_stage(cfg, item, led):
         if (not ok or not isinstance(policy, dict) or policy.get("rebaseMergeAllowed") is not True
                 or (policy.get("defaultBranchRef") or {}).get("name") != "main"):
             return blocked(f"pr={pr} rebase not enabled or unexpected default branch")
-        cok, checks = pr_checks(cfg, repo, pr)
+        jobs = set()
+        cok, checks = pr_checks(cfg, repo, pr, jobs)
+        if not threads:
+            quality_error = _quality_check(cfg, repo, num, entry, pr, head, comments, "merge", (cok, jobs))
+            if quality_error:
+                return blocked(quality_error)
         if not cok:
             return blocked(f"pr={pr} {checks}")
         if not threads and evidence.delivered is not True:
@@ -3506,7 +3608,7 @@ def main():
         "repos": len(repos),
         "actionable": len(pending["work"]),
         "errors": sum(1 for l in digest if l.startswith("SCAN-ERROR")),
-        "digest_sha": hashlib.sha1("\n".join(digest).encode("utf-8")).hexdigest()[:12],
+        "digest_sha": hashlib.sha1("\n".join(digest).encode("utf-8"), usedforsecurity=False).hexdigest()[:12],
     })
 
 
