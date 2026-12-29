@@ -76,8 +76,9 @@ def inventory(pins, state):
 
 def operator():
     # No worker, scheduled task, redirected stdin or copied runtime script can provision.
-    # The pinned release archives are Windows artifacts, so provisioning stays on Windows;
-    # --check works anywhere an operator terminal has the tools already installed.
+    # The pinned release archives are Windows artifacts, so provisioning stays on Windows.
+    # --check carries the same guard (#53 CHECKGUARD53): it rewrites the operator's verified
+    # inventory, so measuring it from a stripped environment is not a harmless read.
     if (os.name != 'nt' or not sys.stdin.isatty() or not sys.stdout.isatty()
             or any(os.environ.get(k) for k in ('FACTORY_STAGE_WORKER', 'FACTORY_DAILY', 'FACTORY_AUDIT',
                                                'FACTORY_ORCHESTRATOR', 'CI', 'GITHUB_ACTIONS',
@@ -152,6 +153,8 @@ def main():
     state = Path(factory_config.state_path(__file__))
     if options.install:
         install(pins, state / 'tools')
+    elif not operator():
+        raise PermissionError('operator terminal in primary Windows checkout required')
     missing = inventory(pins, state)
     print('toolset:', ', '.join(missing) + ' not verified' if missing else 'ok')
     return int(bool(missing))

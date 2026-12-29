@@ -491,11 +491,13 @@ class ProvisioningTest(unittest.TestCase):
         state = self.tmp / 'control-state'
         with mock.patch.object(Path, 'cwd', return_value=self.tmp), \
                 mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}), \
+                mock.patch.object(setup, 'operator', lambda: True), \
                 mock.patch.object(setup, 'probe', lambda name, pin, base: True), \
                 mock.patch.object(sys, 'argv', [str(ROOT / 'scripts' / 'tool_setup.py'), '--check']):
             self.assertEqual(setup.main(), 0)
         with mock.patch.object(Path, 'cwd', return_value=self.tmp), \
                 mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}), \
+                mock.patch.object(setup, 'operator', lambda: True), \
                 mock.patch.object(setup, 'probe', lambda name, pin, base: False), \
                 mock.patch.object(sys, 'argv', [str(ROOT / 'scripts' / 'tool_setup.py'), '--check']):
             self.assertEqual(setup.main(), 1)
@@ -507,11 +509,62 @@ class ProvisioningTest(unittest.TestCase):
         state = self.tmp / 'control-state'
         with mock.patch.object(Path, 'cwd', return_value=stray), \
                 mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}), \
+                mock.patch.object(setup, 'operator', lambda: True), \
                 mock.patch.object(setup, 'probe', lambda name, pin, base: True), \
                 mock.patch.object(sys, 'argv', [str(ROOT / 'scripts' / 'tool_setup.py'), '--check']):
             self.assertEqual(setup.main(), 0)
         self.assertTrue((state / 'toolset.json').is_file())
         self.assertFalse((stray / 'state').exists())
+
+    def test_check_refuses_every_context_that_is_not_the_operator_terminal(self):
+        """CHECKGUARD53: --check rewrites the operator-owned inventory, so it needs --install's guard."""
+        primary = self.tmp / 'checkout'
+        (primary / 'scripts').mkdir(parents=True)
+        (primary / '.git').mkdir()
+        (primary / 'config.yaml').write_text((ROOT / 'config.yaml').read_text(encoding='utf-8'),
+                                             encoding='utf-8')
+        state = self.tmp / 'control-state'
+
+        def refused(cwd, env):
+            with mock.patch.object(Path, 'cwd', return_value=cwd), \
+                    mock.patch.object(setup.os, 'name', 'nt'), \
+                    mock.patch.object(sys.stdin, 'isatty', lambda: True), \
+                    mock.patch.object(sys.stdout, 'isatty', lambda: True), \
+                    mock.patch.dict(os.environ, {'FACTORY_STATE': str(state), **env}, clear=True), \
+                    mock.patch.object(setup, 'HERE', primary / 'scripts'), \
+                    mock.patch.object(setup, 'inventory', mock.Mock()) as inv, \
+                    mock.patch.object(sys, 'argv', [str(primary / 'scripts' / 'tool_setup.py'), '--check']):
+                with self.assertRaises(PermissionError):
+                    setup.main()
+            inv.assert_not_called()
+            self.assertFalse((state / 'toolset.json').exists(), 'refused context wrote the inventory')
+
+        # A worker spawn sets FACTORY_STAGE_WORKER; CI, audits and Hermes sessions must not measure it either.
+        for env in ({'FACTORY_STAGE_WORKER': '1'}, {'CI': 'true'}, {'GITHUB_ACTIONS': 'true'},
+                    {'HERMES_SESSION_ID': 'x'}, {'FACTORY_DAILY': '1'}, {'FACTORY_AUDIT': '1'},
+                    {'FACTORY_ORCHESTRATOR': '1'}):
+            refused(primary, env)
+        refused(primary / 'runs' / 'wt-aethen22org-software-factory-53', {})
+        refused(self.tmp / 'elsewhere', {})
+
+    def test_check_still_runs_for_an_interactive_operator_terminal(self):
+        """The guard blocks contexts, not the operator: a primary checkout still inventories."""
+        primary = self.tmp / 'checkout2'
+        (primary / 'scripts').mkdir(parents=True)
+        (primary / '.git').mkdir()
+        (primary / 'config.yaml').write_text((ROOT / 'config.yaml').read_text(encoding='utf-8'),
+                                             encoding='utf-8')
+        state = self.tmp / 'control-state'
+        with mock.patch.object(Path, 'cwd', return_value=primary), \
+                mock.patch.object(setup.os, 'name', 'nt'), \
+                mock.patch.object(sys.stdin, 'isatty', lambda: True), \
+                mock.patch.object(sys.stdout, 'isatty', lambda: True), \
+                mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}, clear=True), \
+                mock.patch.object(setup, 'HERE', primary / 'scripts'), \
+                mock.patch.object(setup, 'inventory', mock.Mock(return_value=[])) as inv, \
+                mock.patch.object(sys, 'argv', [str(primary / 'scripts' / 'tool_setup.py'), '--check']):
+            self.assertEqual(setup.main(), 0)
+        inv.assert_called_once_with(CFG['tool_versions'], state)
 
     def test_install_uses_the_resolved_state_root(self):
         state = self.tmp / 'control-state'
