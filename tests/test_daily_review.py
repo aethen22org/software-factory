@@ -291,6 +291,73 @@ class LiveDecisionTest(unittest.TestCase):
         self.assertEqual(health["avg_s"], 15)
         self.assertNotIn("CHOKEPOINT:slow", out)
 
+    def test_worker_summaries_recover_slow_runs_without_counting_extra_stages(self):
+        # The two zero-duration results from #53, each followed by its scanner measurement.
+        runs = (("coding", "blocked", 13776.0), ("adversary", "fail", 18261.0))
+        for stage, status, seconds in runs:
+            key = {"ts": _utc(), "item": f"{REPO}#53", "stage": stage, "attempt": 1}
+            append(self.progress, {**key, "kind": "stage", "status": status, "duration_s": 0, "worker": "codex"})
+            append(self.progress, {**key, "kind": "worker-summary", "duration_s": seconds})
+
+        out, _ = self.run_report()
+        self.assertEqual(out, self.run_report()[0])
+        data = report(None, self.env)
+        self.assertEqual(data["stages"], len(runs))
+        self.assertIn("ticks=0 stages=2\n", out)
+        for stage, status, seconds in runs:
+            health = data["health"][stage]
+            self.assertEqual((health["n"], health["fail"], health["escalated"]), (1, int(status == "fail"), 0))
+            self.assertEqual(health["avg_s"], seconds)
+            line = next(s for s in out.splitlines() if s.startswith(f"stage {stage} "))
+            self.assertIn(f"avg_s={seconds:.0f} workers={{'codex': 1}}", line)
+            self.assertIn("CHOKEPOINT:slow", line)
+
+    def test_first_usable_summary_for_exact_attempt_can_cross_window_boundary(self):
+        key = {"ts": _utc(), "item": f"{REPO}#53", "stage": "coding", "attempt": 1}
+        append(self.progress, {**key, "kind": "stage", "status": "ok", "duration_s": 0})
+        summary = {**key, "kind": "worker-summary", "duration_s": 90}
+        for mismatch in ({"attempt": 2}, {"stage": "review"}, {"item": key["item"].upper()},
+                         {"attempt": True}, {"attempt": 1.0}, {"duration_s": 0}, {"duration_s": 86401}):
+            append(self.progress, {**summary, **mismatch})
+        append(self.progress, {**summary, "ts": "2020-01-01T00:00:00Z", "duration_s": 13776.0})
+        append(self.progress, summary)
+
+        out, _ = self.run_report()
+        self.assertEqual(report(None, self.env)["health"]["coding"]["avg_s"], 13776.0)
+        self.assertIn("stage coding n=1 fail=0 escalated=0 avg_s=13776 workers={'none': 1} CHOKEPOINT:slow", out)
+
+    def test_untimed_results_do_not_dilute_reported_or_recovered_seconds(self):
+        base = {"ts": _utc(), "item": f"{REPO}#53", "stage": "coding"}
+        stage = {**base, "kind": "stage", "status": "ok"}
+        summary = {**base, "kind": "worker-summary"}
+        append(self.progress, {**stage, "attempt": 1, "duration_s": "12"})
+        append(self.progress, {**summary, "attempt": 1, "duration_s": 300})
+        append(self.progress, {**stage, "attempt": 2, "duration_s": 0})
+        append(self.progress, {**stage, "attempt": 3, "status": "escalated", "duration_s": 1798343913})
+        append(self.progress, {**summary, "attempt": 3, "duration_s": 18})
+        append(self.progress, {**stage, "attempt": 4})
+        append(self.progress, {**summary, "attempt": 4, "duration_s": 30})
+        append(self.progress, {**stage, "attempt": 5})
+        append(self.progress, {**summary, "attempt": 5, "duration_s": 1798343913})
+
+        out, _ = self.run_report()
+        self.assertIn("stage coding n=5 fail=0 escalated=1 avg_s=20", out)
+        self.assertEqual(report(None, self.env)["health"]["coding"]["avg_s"], (12 + 18 + 30) / 3)
+
+    def test_skipped_and_non_integer_attempts_never_borrow_timing(self):
+        base = {"ts": _utc(), "item": f"{REPO}#53", "stage": "review"}
+        stage = {**base, "kind": "stage", "status": "ok", "duration_s": 0}
+        summary = {**base, "kind": "worker-summary", "duration_s": 900}
+        append(self.progress, {**stage, "attempt": 1, "status": "skipped"})
+        append(self.progress, {**summary, "attempt": 1})
+        for fields in ({}, {"attempt": "1"}, {"attempt": True}, {"attempt": 1.0}):
+            append(self.progress, {**stage, **fields})
+            append(self.progress, {**summary, **fields})
+
+        out, _ = self.run_report()
+        self.assertIn("stage review n=5 fail=0 escalated=0 avg_s=0", out)
+        self.assertEqual(report(None, self.env)["health"]["review"]["avg_s"], 0)
+
     def test_only_the_scheduled_job_applies_retention_automatically(self):
         append(self.progress, {"kind": "tick", "ts": "2020-01-01T00:00:00+00:00"})
         self.run_report()
