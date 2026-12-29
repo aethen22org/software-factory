@@ -25,6 +25,14 @@ The Terraform controls distinguish unrestricted SSH (CKV_AWS_24, AWS-0107) from 
 
 Post the report unchanged, verify its author, timestamps, body, ID and current PR head, then post a separate coding receipt only on success. Never edit a report. A push or repair needs fresh checks and a new receipt before another approval. `sonar=ci` requires a successful job named exactly `sonar`; skipped, neutral and no-CI are not Sonar evidence. Missing CI is allowed only with verified local analysis configured. Full coverage, per-language tools and the newest report for the current run are checked independently at readiness and landing.
 
+## Operator-owned actions
+
+Provisioning, workflow publication and toolchain dependency resolution are operator decisions; no worker, tick or runtime refresh performs them.
+
+1. Provision the pinned toolset with `python scripts/tool_setup.py --install` in the primary Windows operator checkout, then run the full gate on the pushed SHA. Without it every adapter reports `missing tool or artifact` and the receipt is blocked.
+2. Publish `.github/workflows/quality.yml` with a token holding the `workflow` scope. The pipeline OAuth token is refused by GitHub (`refusing to allow an OAuth App to create or update workflow ".github/workflows/quality.yml" without workflow scope`). Until publication there is no completed `sonar` job on any SHA, and `sonar-project.properties` lists `.github/workflows`, which is absent from the remote tree.
+3. Resolve the SCA findings on `requirements-tools.txt`. The newest releases pin vulnerable transitive dependencies: checkov 3.4.20 depends on `asteval==1.0.6` (advisory fixed in 1.0.9+), and semgrep 1.190.0 depends on `mcp==1.29.0` (fixed in 1.30.0 and 2.2.0) and `wcmatch~=8.3` (fixed in 11.2 and 13.0.0). Requesting those fixed versions together makes `pip install --dry-run` report `ResolutionImpossible`, so OSV and pip-audit stay red on this manifest. The exception registry cannot waive SCA findings; an operator either waits for an upstream release or changes this policy deliberately.
+
 ## SonarQube Community Build
 
 Use `docker compose -f docker/sonarqube.yml up -d`, complete first-run setup and supply `SONAR_TOKEN` through the operator environment. Set `quality.sonar_url` to the loopback service or trusted HTTPS endpoint for local analysis. An empty URL selects the head-bound CI job. The ephemeral CI service needs a runner token valid on that instance, or a protected `SONAR_BOOTSTRAP_PASSWORD` for first-run token generation. Credentials stay out of Git, logs and scanner arguments. Use a dedicated factory server, not a shared production instance. The setup identity needs project, profile and quality gate administration.
