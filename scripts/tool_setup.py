@@ -146,7 +146,10 @@ def main():
     options = parser.parse_args()
     config = HERE.parent / 'config.yaml' if (HERE.parent / '.git').exists() else HERE / factory_config.MARKER_NAME
     pins = policy(factory_config.parse_config(config))['tool_versions']
-    state = Path.cwd() / 'state'
+    # The inventory belongs to the control plane's state directory, resolved from config and
+    # env, never the caller's cwd: a run from a worker worktree or a runtime copy would leave
+    # an unowned state/toolset.json that hygiene never purges (#53 TOOLSTATE53).
+    state = Path(factory_config.state_path(__file__))
     if options.install:
         install(pins, state / 'tools')
     missing = inventory(pins, state)

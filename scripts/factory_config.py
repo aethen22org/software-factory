@@ -344,8 +344,43 @@ def resolved_paths(script_file=None):
     return cfg, resolved
 
 
+def report_root(script_file, resolved):
+    """The directory that owns runs/ and state/ on THIS host.
+
+    A GitHub Actions runner inherits the Windows repo_root from config.yaml and never sets
+    FACTORY_REPO, so the expanded path is a literal drive directory that does not exist there;
+    mkdir would then plant a stray tree inside the checkout. Fall back to the checkout the
+    script lives in. An explicit FACTORY_REPO or env override stays authoritative, and a real
+    control-plane root is never replaced (#53 REPORTPATH53).
+    """
+    root = resolved["repo_root"]
+    if os.environ.get("FACTORY_REPO") or os.path.isdir(root):
+        return root
+    return directory_path(derived_repo_root(script_file))
+
+
+def _child_path(script_file, resolved, env_key, config_key):
+    env = os.environ.get(env_key)
+    if env:
+        return directory_path(env)
+    root = report_root(script_file, resolved)
+    configured = resolved["paths"].get(config_key)
+    if configured:
+        return directory_path(_expand(configured, {**resolved, "repo_root": root}))
+    return directory_path(os.path.join(root, config_key))
+
+
 def runs_path(script_file):
     """Where machine reports live: {repo_root}/runs unless config or env says otherwise."""
     _, resolved = resolved_paths(script_file)
-    return (os.environ.get("FACTORY_RUNS") or _expand(resolved["paths"].get("runs") or "", resolved)
-            or os.path.join(resolved["repo_root"], "runs"))
+    return _child_path(script_file, resolved, "FACTORY_RUNS", "runs")
+
+
+def state_path(script_file):
+    """Where the tool inventory lives: {repo_root}/state unless config or env says otherwise.
+
+    Never the caller's cwd: an inventory run from a worker worktree or a runtime copy would
+    leave an unowned state/toolset.json that hygiene never purges (#53 TOOLSTATE53).
+    """
+    _, resolved = resolved_paths(script_file)
+    return _child_path(script_file, resolved, "FACTORY_STATE", "state")

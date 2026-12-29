@@ -488,14 +488,54 @@ class ProvisioningTest(unittest.TestCase):
                 setup.fetch('tflint', '0.66.0', self.tmp, self.tmp)
 
     def test_check_exit_codes(self):
+        state = self.tmp / 'control-state'
         with mock.patch.object(Path, 'cwd', return_value=self.tmp), \
+                mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}), \
                 mock.patch.object(setup, 'probe', lambda name, pin, base: True), \
                 mock.patch.object(sys, 'argv', [str(ROOT / 'scripts' / 'tool_setup.py'), '--check']):
             self.assertEqual(setup.main(), 0)
         with mock.patch.object(Path, 'cwd', return_value=self.tmp), \
+                mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}), \
                 mock.patch.object(setup, 'probe', lambda name, pin, base: False), \
                 mock.patch.object(sys, 'argv', [str(ROOT / 'scripts' / 'tool_setup.py'), '--check']):
             self.assertEqual(setup.main(), 1)
+
+    def test_check_never_writes_the_inventory_into_the_callers_cwd(self):
+        """TOOLSTATE53: a stray state/toolset.json in a worktree or runtime copy is unowned."""
+        stray = self.tmp / 'runs' / 'wt-aethen22org-software-factory-53'
+        stray.mkdir(parents=True)
+        state = self.tmp / 'control-state'
+        with mock.patch.object(Path, 'cwd', return_value=stray), \
+                mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}), \
+                mock.patch.object(setup, 'probe', lambda name, pin, base: True), \
+                mock.patch.object(sys, 'argv', [str(ROOT / 'scripts' / 'tool_setup.py'), '--check']):
+            self.assertEqual(setup.main(), 0)
+        self.assertTrue((state / 'toolset.json').is_file())
+        self.assertFalse((stray / 'state').exists())
+
+    def test_install_uses_the_resolved_state_root(self):
+        state = self.tmp / 'control-state'
+        seen = []
+
+        def call(argv, **kwargs):
+            seen.append([str(a) for a in argv])
+            return mock.Mock(returncode=0, stdout='', stderr='')
+
+        with mock.patch.object(Path, 'cwd', return_value=self.tmp / 'elsewhere'), \
+                mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}), \
+                mock.patch.object(setup, 'operator', lambda: True), \
+                mock.patch.object(setup, 'input', lambda prompt: 'INSTALL'), \
+                mock.patch.object(setup, 'call', call), \
+                mock.patch.object(setup, 'fetch', lambda *args, **kw: None), \
+                mock.patch.object(setup, 'probe', lambda name, pin, base: True), \
+                mock.patch.object(setup, 'HERE', ROOT / 'scripts'), \
+                mock.patch.object(sys, 'argv', [str(ROOT / 'scripts' / 'tool_setup.py'), '--install']):
+            self.assertEqual(setup.main(), 0)
+            self.assertEqual(setup.factory_config.state_path(str(ROOT / 'scripts' / 'tool_setup.py')),
+                             str(state))
+        self.assertTrue((state / 'tools' / 'bin').is_dir())
+        self.assertFalse((self.tmp / 'elsewhere' / 'state').exists())
+        self.assertIn('docker', ' '.join(' '.join(row) for row in seen))
 
 
 class PolicyDocumentTest(unittest.TestCase):

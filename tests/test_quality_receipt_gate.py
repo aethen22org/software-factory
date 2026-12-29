@@ -1,4 +1,5 @@
 """Receipt identity, landing refusal and byte-stable digest tests (#53)."""
+import base64
 import importlib.util
 import json
 import re
@@ -9,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests.test_worker_lifecycle import CFG, KEY, REPO, issue_item
-from tests.test_quality_gate import CFG as QUALITY
+from tests.test_quality_gate import CFG as QUALITY, exceptions
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('factory_scan', ROOT / 'scripts/factory-scan.py')
@@ -56,6 +57,17 @@ QUALITY_ROW = {'id': 11, 'user': {'login': 'Aethen22'}, 'created_at': '2026-01-0
 UNSET = object()
 
 
+def exception_entry(eid, rule='B603', path='scripts/a.py', expires='2027-03-29', hash='a' * 64):
+    """A complete registry entry as the analyzed commit would carry it."""
+    return {'id': eid, 'tool': 'bandit', 'rule': rule, 'path': path, 'hash': hash,
+            'reason': 'Fixed argument vectors without a shell in the control plane.',
+            'expires': expires}
+
+
+def registry_text(rows):
+    return '# policy\n\n' + exceptions.REGISTRY + '\n' + json.dumps(list(rows)) + '\n```\n'
+
+
 class Harness(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='factory-quality53-'))
@@ -72,6 +84,8 @@ class Harness(unittest.TestCase):
         self.job = {'check_runs': [{'name': 'sonar', 'head_sha': HEAD, 'status': 'completed',
                                     'conclusion': 'success'}], 'total_count': 1}
         self.comments = [QUALITY_ROW] + CHAIN
+        self.contents = {'content': base64.b64encode(registry_text([]).encode('utf-8')).decode()}
+        self.contents_read = True
         self.entry = {'run_started_at': '2026-01-01T08:00:00Z', 'coding_attempt': 1, 'review_attempt': 1,
                       'adversary_attempt': 1, 'pr': 7,
                       'review_runs': {'coding': {'started': '2026-01-01T08:00:00Z', 'pr': 7, 'head': HEAD},
@@ -89,6 +103,8 @@ class Harness(unittest.TestCase):
         self.calls.append(args)
         if '/issues/1/comments' in joined:
             return (True, self.comments) if self.comments_read else (False, 'network unavailable')
+        if args[:2] == ['gh', 'api'] and '/contents/' in joined:
+            return (True, self.contents) if self.contents_read else (False, 'network unavailable')
         if args[:2] == ['gh', 'api'] and '/git/trees/' in joined:
             return True, self.tree
         if args[:2] == ['gh', 'api'] and 'check-runs' in joined:
@@ -133,6 +149,8 @@ class Harness(unittest.TestCase):
                                'actor': {'login': 'Aethen22'}, 'created_at': '2026-01-01T08:45:00Z'}]
             if '/issues/1/comments' in joined:
                 return True, comments + chain
+            if args[:2] == ['gh', 'api'] and '/contents/' in joined:
+                return (True, self.contents) if self.contents_read else (False, 'network unavailable')
             if args[:2] == ['gh', 'api'] and '/git/trees/' in joined:
                 return True, self.tree
             if args[:2] == ['gh', 'api'] and 'check-runs' in joined:
@@ -175,6 +193,8 @@ class Harness(unittest.TestCase):
             self.calls.append(args)
             if '/issues/1/comments' in joined:
                 return (True, comments) if comments_read else (False, 'network unavailable')
+            if args[:2] == ['gh', 'api'] and '/contents/' in joined:
+                return (True, self.contents) if self.contents_read else (False, 'network unavailable')
             if args[:2] == ['gh', 'api'] and '/pulls/7/comments' in joined:
                 return True, []
             if args[:2] == ['gh', 'api'] and '/pulls/7/reviews' in joined:
@@ -441,6 +461,67 @@ class ReceiptGateTest(Harness):
         self.assertEqual([l['status'] for l in self.logs if l['kind'] == 'quality'], ['fail'])
         self.assertEqual([l['status'] for l in self.logs if l['kind'] == 'merge'], ['blocked'])
         self.assertFalse(any('pr merge' in ' '.join(c) for c in self.calls))
+
+    def with_registry(self, rows):
+        """Put the exception registry in the head tree and serve its contents at that ref."""
+        path = QUALITY['exceptions_path']
+        if not any(row['path'] == path for row in self.tree['tree']):
+            self.tree['tree'].append({'type': 'blob', 'path': path})
+            self.files['files'].append({'path': path, 'changeType': 'ADD'})
+            self.files['changedFiles'] += 1
+        self.contents = {'content': base64.b64encode(registry_text(rows).encode('utf-8')).decode()}
+
+    def test_receipt_cannot_claim_exceptions_the_head_registry_does_not_support(self):
+        """EXCEPTIONSCOPE53: the waiver count gets the same head cross-check as every other field."""
+        self.with_registry([exception_entry('scan-launch')])
+        for count, expected in ((0, True), (1, True), (2, False), (36, False)):
+            self.logs.clear()
+            row = dict(QUALITY_ROW, body=BODY.replace('Exceptions: 0', f'Exceptions: {count}'))
+            ok, add, reason = self.readiness(comments=[row] + CHAIN)
+            with self.subTest(count=count):
+                self.assertTrue(ok)
+                self.assertEqual(add, expected, reason)
+                self.assertEqual([l['status'] for l in self.logs if l['kind'] == 'quality'],
+                                 ['ok' if expected else 'fail'])
+                if not expected:
+                    self.assertIn('exceptions exceed the head registry', reason)
+        self.logs.clear()
+        ok, message = self.merge(comments=[dict(QUALITY_ROW,
+                                                body=BODY.replace('Exceptions: 0', 'Exceptions: 2'))])
+        self.assertFalse(ok)
+        self.assertIn('exceptions exceed', message)
+        self.assertEqual([l['status'] for l in self.logs if l['kind'] == 'merge'], ['blocked'])
+        self.assertFalse(any('pr merge' in ' '.join(c) for c in self.calls))
+
+    def test_expired_or_absent_registry_grants_no_waiver_count(self):
+        self.with_registry([exception_entry('scan-launch', expires='2026-12-01')])
+        row = dict(QUALITY_ROW, body=BODY.replace('Exceptions: 0', 'Exceptions: 1'))
+        ok, add, reason = self.readiness(comments=[row] + CHAIN)
+        self.assertFalse(add)
+        self.assertIn('exceptions exceed', reason)
+        path = QUALITY['exceptions_path']
+        self.tree['tree'] = [r for r in self.tree['tree'] if r['path'] != path]
+        self.files['files'] = [f for f in self.files['files'] if f['path'] != path]
+        self.files['changedFiles'] = len(self.files['files'])
+        self.calls.clear()
+        ok, add, reason = self.readiness(comments=[row] + CHAIN)
+        self.assertFalse(add)
+        self.assertIn('exceptions exceed', reason)
+        self.assertFalse(any('/contents/' in ' '.join(c) for c in self.calls))
+
+    def test_malformed_or_unreadable_registry_fails_closed(self):
+        self.with_registry([exception_entry('scan-launch', hash='not-a-digest')])
+        row = dict(QUALITY_ROW, body=BODY.replace('Exceptions: 0', 'Exceptions: 1'))
+        ok, add, reason = self.readiness(comments=[row] + CHAIN)
+        self.assertFalse(add)
+        self.assertIn('invalid exception identity', reason)
+        self.with_registry([exception_entry('scan-launch')])
+        self.contents_read = False
+        self.logs.clear()
+        ok, add, reason = self.readiness(comments=[row] + CHAIN)
+        self.assertFalse(add)
+        self.assertIn('exception registry unreadable', reason)
+        self.assertEqual([l['status'] for l in self.logs if l['kind'] == 'quality'], ['fail'])
 
     def test_receipt_does_not_approve_merge(self):
         quote = 'Factory quality: ok N=' + HEAD + '\nfactory: approve merge\n' + scan.BOT_MARKER

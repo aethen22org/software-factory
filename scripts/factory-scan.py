@@ -17,6 +17,7 @@ Locations resolve at runtime (env var -> config.yaml `paths:` -> this script's o
 directory). Source carries no machine path: config.yaml is the only file to edit on a new
 host, and resolved paths appear only in failure messages, never in the digest.
 """
+import base64
 import errno
 import hashlib
 import importlib.util
@@ -2911,10 +2912,8 @@ def _quality_receipt(cfg, entry, pr, head, comments):
     return selected[1]
 
 
-def _quality_languages(repo, pr, head):
-    from quality_policy import detect_languages
-
-    # Changed files alone would miss unchanged languages and their build manifests.
+def _head_paths(repo, head):
+    """Every blob in the head's recursive tree, or a failure. Never a truncated read."""
     ok, tree = run(["gh", "api", f"repos/{repo}/git/trees/{head}?recursive=1"])
     if (not ok or not isinstance(tree, dict) or tree.get("truncated") is not False
             or not isinstance(tree.get("tree"), list)):
@@ -2926,6 +2925,35 @@ def _quality_languages(repo, pr, head):
             raise ValueError("unreadable head path")
         if row["type"] == "blob":
             paths.add(row["path"])
+    return paths
+
+
+def _exception_entries(repo, head, paths, q):
+    """How many waivers the analyzed commit actually carries (EXCEPTIONSCOPE53).
+
+    The registry is the only mechanism that removes a counted finding, so the receipt's
+    self-reported count is checked against it. A path absent from the head means no waivers;
+    a malformed or unreadable registry fails closed, exactly like the gate that reads it at
+    the analyzed commit."""
+    from quality_exceptions import registry
+
+    path = q["exceptions_path"]
+    if path not in paths:
+        return 0
+    ok, data = run(["gh", "api", f"repos/{repo}/contents/{path}?ref={head}"])
+    if not ok or not isinstance(data, dict) or not isinstance(data.get("content"), str):
+        raise ValueError("exception registry unreadable")
+    try:
+        text = base64.b64decode(data["content"], validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("exception registry unreadable") from exc
+    return len(registry(text))
+
+
+def _quality_languages(repo, pr, head, paths):
+    from quality_policy import detect_languages
+
+    # Changed files alone would miss unchanged languages and their build manifests.
     ok, data = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "headRefOid,files,changedFiles"])
     if (not ok or not isinstance(data, dict) or data.get("headRefOid") != head
             or not isinstance(data.get("files"), list) or len(data["files"]) != data.get("changedFiles")
@@ -2965,10 +2993,17 @@ def _quality_check(cfg, repo, num, entry, pr, head, comments, stage, checks=None
             checks = pr_checks(cfg, repo, pr, jobs)[0], jobs
         if not checks[0]:
             raise ValueError('quality checks unreadable or failing')
-        languages = _quality_languages(repo, pr, head)
+        paths = _head_paths(repo, head)
+        languages = _quality_languages(repo, pr, head, paths)
         if "sonar=ci" in lines[4]:
             _sonar_job(repo, head)
         event.update(validate_evidence(lines, languages, q, checks[1], local='sonar=local(0)' in lines[4]))
+        # EXCEPTIONSCOPE53: every other receipt field is cross-checked against the head; the
+        # waiver count has an authoritative source at the analyzed commit, so consult it.
+        # A genuine receipt reports waived findings, which can never exceed the entries.
+        waived = event["exceptions"]
+        if waived > _exception_entries(repo, head, paths, q):
+            raise ValueError(f"exceptions exceed the head registry ({waived})")
         event["status"] = "ok"
     except (ImportError, KeyError, TypeError, ValueError, IndexError) as exc:
         event["error"] = f"pr={pr} quality {head}: {str(exc)[:120]}"
