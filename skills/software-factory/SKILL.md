@@ -117,12 +117,14 @@ Only the **first non-empty line** of a comment can be a command, and **every com
 With the five quality policy files installed, the previous ten-entry baseline becomes
 `declared_surface install=15 assert=3`. Only coding runs the toolchain. The scanner verifies
 the exact head's quality receipt at readiness and again before landing; no receipt is approval.
-An adversary or repair push superseded that receipt, so readiness stays refused and nothing
+An adversary or repair push supersedes that receipt, so readiness stays refused and nothing
 downstream may carry the earlier head's evidence forward. The refusal is recorded in the job log
 only (`kind=quality status=fail` with the head), never as a digest line or a GitHub comment, so
 the monitor stays byte-stable. The operator authorizes regeneration with
-`factory: rerun coding: produce the quality receipt for <head>`; fresh review, adversary and
-readiness are then re-checked on the new head.
+`factory: rerun coding: produce the quality receipt for <head>`. The open PR alone does not
+consume that request. The worker must post the green report first and the matching unedited
+coding delivery for this attempt and PR second. The delivered SHA can differ from the spawn
+tip. Require fresh review, adversary and readiness on that SHA after requalification.
 
 `stage_skills` loads this shared skill first, then `factory-triage`, `factory-spec`, `factory-coding`, `factory-review` (also `review-recheck`) or `factory-adversary` as appropriate. These tracked skills own their respective procedures. Append coding specialties after `factory-coding` with separate `paths` and `sync_surface` declarations. Model routing stays in config.
 

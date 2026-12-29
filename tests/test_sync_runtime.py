@@ -982,11 +982,16 @@ class HermesSurfaceTest(unittest.TestCase):
 
     quality_files = ("docs/QUALITY-GATES.md", "docs/TOOLSET-INSTALL.md", "requirements-tools.txt",
                      "sonar-project.properties", "docker/sonarqube.yml")
+    quality_scripts = ("scripts/quality_gate.py", "scripts/tool_setup.py", "scripts/quality_targets.py",
+                       "scripts/quality_env.py", "scripts/quality_tools.py", "scripts/quality_sonar.py",
+                       "scripts/quality_policy.py", "scripts/quality_exceptions.py", "scripts/quality_coverage.py",
+                       "scripts/quality.golangci.yml", "scripts/quality.tflint.hcl", "scripts/quality.osv.toml",
+                       "scripts/quality.trivyignore")
 
     def fixture(self, omit=()):
         role_files = [f"skills/factory-{role}/SKILL.md" for role in self.roles]
         for name in (*self.definitions, *self.skill, *role_files, *self.quality_files,
-                     "scripts/quality_gate.py", "scripts/tool_setup.py", ".env.example", "config.yaml"):
+                     *self.quality_scripts, ".env.example", "config.yaml"):
             if name in omit:
                 continue
             path = self.src / name
@@ -1219,7 +1224,7 @@ class HermesSurfaceTest(unittest.TestCase):
         self.cli()
         for name in self.quality_files:
             self.assertEqual((self.runtime / name).read_bytes(), self.blob(name))
-        for name in ("scripts/quality_gate.py", "scripts/tool_setup.py", "skills/factory-coding/SKILL.md",
+        for name in (*self.quality_scripts, "skills/factory-coding/SKILL.md",
                      "skills/factory-review/SKILL.md"):
             self.assertEqual((self.home / name).read_bytes(), self.blob(name))
         self.assertEqual(self.cli("--check"), "DRIFT none")

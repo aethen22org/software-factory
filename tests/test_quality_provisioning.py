@@ -77,27 +77,35 @@ class FakeConnection:
         elif route == 'projects/create':
             self.state.components.append({'key': 'factory-head'})
             self.response = FakeResponse(200, {})
-        elif route == 'qualityprofiles/add_project':
+        elif route in ('qualityprofiles/add_project', 'new_code_periods/set', 'settings/set'):
             self.response = FakeResponse(200, {})
         elif route == 'qualitygates/list':
             self.response = FakeResponse(200, {'qualitygates': [{'name': g} for g in self.state.gates]})
         elif route == 'qualitygates/create':
             self.state.gates.append(params(body)['name'])
+            self.state.conditions.update(new_violations=('GT', 0), new_coverage=('LT', 80),
+                                         new_duplicated_lines_density=('GT', 3),
+                                         new_security_hotspots_reviewed=('LT', 100))
             self.response = FakeResponse(200, {'qualityGate': {'name': self.state.gates[-1]}})
         elif route == 'qualitygates/create_condition':
             row = params(body)
+            if row['metric'] in self.state.conditions:
+                raise AssertionError('duplicate metric')
             if not self.state.frozen:
                 self.state.conditions[row['metric']] = (row['op'], float(row['error']))
             self.response = FakeResponse(200, {})
         elif route == 'qualitygates/update_condition':
             row = params(body)
+            if row['id'] != 'cond-' + row['metric'] or row['metric'] not in self.state.conditions:
+                raise AssertionError('invalid update id')
             if not self.state.frozen:
                 self.state.conditions[row['metric']] = (row['op'], float(row['error']))
             self.response = FakeResponse(200, {})
         elif route == 'qualitygates/delete_condition':
             row = params(body)
+            metric, = [name for name in self.state.conditions if 'cond-' + name == row['id']]
             if not self.state.frozen:
-                self.state.conditions.pop(row.get('metric'), None)
+                del self.state.conditions[metric]
             self.response = FakeResponse(200, {})
         elif route == 'qualitygates/show':
             # Community Build identifies conditions by UUID; update/delete need it.
@@ -129,7 +137,12 @@ def params(body):
 
 class SonarGateTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix='factory-sonar53-')
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix='factory-sonar53-'))
+        self.bin = Path(self.tmp, 'trusted bin')
+        self.bin.mkdir()
+        self.launcher = self.bin / 'sonar-scanner.bat'
+        self.launcher.write_text('@echo SonarScanner CLI ' + CFG['tool_versions']['sonar-scanner'] + '\n')
+        self.enterContext(mock.patch.dict(os.environ, {'PATH': str(self.bin) + os.pathsep + os.environ['PATH']}))
 
     def server(self, state):
         """Server plus the transport patch: callers must use it inside `with patch:`."""
@@ -195,6 +208,30 @@ class SonarGateTest(unittest.TestCase):
                         sonar.Server('http://127.0.0.1:9000', 'tok').configure(
                             'factory-head', sonar.conditions(CFG, True), ['python'])
 
+    def test_seeded_gates_reconcile_by_id_then_require_no_more_condition_writes(self):
+        for coverage in (True, False):
+            state = FakeServer()
+            server = sonar.Server('http://127.0.0.1:9000', 'tok')
+            rules = sonar.conditions(dict(CFG, new_code_coverage_min=90), coverage)
+            with self.subTest(coverage=coverage), self.server(state):
+                for first in (True, False):
+                    state.requests.clear()
+                    server.configure('factory-head', rules, ['terraform'])
+                    self.assertEqual(state.conditions, rules)
+                    posts = [(route, params(body)) for route, body in state.requests if body]
+                    self.assertIn(('new_code_periods/set', {'project': 'factory-head', 'type': 'PREVIOUS_VERSION'}), posts)
+                    self.assertIn(('settings/set', {'component': 'factory-head', 'value': 'false',
+                                                    'key': 'sonar.qualitygate.ignoreSmallChanges'}), posts)
+                    edits = [(route, row) for route, row in posts if route.endswith('_condition')]
+                    if not first:
+                        self.assertEqual(edits, [])
+                        continue
+                    deleted = {row['id'] for route, row in edits if route.endswith('delete_condition')}
+                    self.assertEqual(deleted, {'cond-new_duplicated_lines_density', 'cond-new_security_hotspots_reviewed'}
+                                     | (set() if coverage else {'cond-new_coverage'}))
+                    updated = [row['id'] for route, row in edits if route.endswith('update_condition')]
+                    self.assertEqual(updated, ['cond-new_coverage'] if coverage else [])
+
     def test_result_identity_and_failure(self):
         state = FakeServer()
         with self.server(state), mock.patch.object(sonar.time, 'sleep'):
@@ -213,7 +250,7 @@ class SonarGateTest(unittest.TestCase):
         rules = sonar.conditions(CFG, True)
         evaluated = [{'metricKey': key, 'status': 'OK'} for key in rules if not key.startswith('new_')]
 
-        with mock.patch.object(server, 'configure'), mock.patch.object(server, 'result'):
+        with mock.patch.object(server, 'measured_lines') as measured, mock.patch.object(server, 'result'):
             # Scanner stub writes the metadata file the caller asked for.
             def scanner(argv, **kwargs):
                 target = Path([a for a in argv if a.startswith('-Dsonar.scanner.metadataFilePath=')][0].split('=', 1)[1])
@@ -221,35 +258,53 @@ class SonarGateTest(unittest.TestCase):
                                   encoding='utf-8')
                 return mock.Mock(returncode=0)
             with mock.patch.object(sonar.subprocess, 'run', scanner):
+                def execute():
+                    return sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head', rules, ['-Dsonar.sources=.'])
+
                 server.result.return_value = {'status': 'ERROR'}
-                self.assertFalse(sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
-                                               rules, ['python'], ['-Dsonar.sources=.']))
+                self.assertFalse(execute())
                 server.result.return_value = {'status': 'OK', 'conditions': [], 'ignoredConditions': None}
                 with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
-                    sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
-                                  rules, ['python'], ['-Dsonar.sources=.'])
+                    execute()
                 server.result.return_value = {'status': 'OK', 'conditions': evaluated,
                                               'ignoredConditions': ['new_coverage']}
                 with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
-                    sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
-                                  rules, ['python'], ['-Dsonar.sources=.'])
+                    execute()
                 server.result.return_value = {'status': 'OK', 'conditions': evaluated,
                                               'ignoredConditions': None}
                 with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
                     # A green overall verdict must not hide conditions nobody evaluated (#53 F5).
-                    sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
-                                  rules, ['python'], ['-Dsonar.sources=.'])
-                complete = [{'metricKey': key, 'status': 'OK'} for key in rules]
+                    execute()
+                complete = [{'metricKey': key, 'status': 'OK', 'actualValue': '96'} for key in rules]
                 server.result.return_value = {'status': 'OK', 'conditions': complete,
                                               'ignoredConditions': None}
-                self.assertTrue(sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
-                                              rules, ['python'], ['-Dsonar.sources=.']))
-                red = [{'metricKey': key, 'status': 'OK' if key != 'new_violations' else 'ERROR'}
-                       for key in rules]
-                server.result.return_value = {'status': 'OK', 'conditions': red,
-                                              'ignoredConditions': None}
-                self.assertFalse(sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
-                                               rules, ['python'], ['-Dsonar.sources=.']))
+                with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
+                    execute()
+                server.result.return_value['period'] = {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'}
+                self.assertTrue(execute())
+                measured.assert_called_once_with('factory-head', True)
+                rows = {r['metricKey']: r for r in complete}
+                rows['new_coverage']['actualValue'] = '40'
+                self.assertFalse(execute())
+                rows['new_coverage']['actualValue'] = '96'
+                rows['new_violations']['status'] = 'ERROR'
+                self.assertFalse(execute())
+
+    def test_real_period_counts_are_required_for_the_same_project(self):
+        server = sonar.Server('http://127.0.0.1:9000', 'tok')
+        measures = [{'metric': 'new_lines', 'period': {'value': '4'}}]
+        component = {'key': 'sample', 'measures': measures}
+        with mock.patch.object(server, 'api', return_value={'component': component}):
+            self.assertEqual(server.measured_lines('sample', False), {'new_lines': 4})
+            with self.assertRaises(RuntimeError):
+                server.measured_lines('sample', True)
+            measures.append({'metric': 'new_lines_to_cover', 'period': {'value': '2'}})
+            self.assertEqual(server.measured_lines('sample', True)['new_lines_to_cover'], 2)
+            with self.assertRaises(RuntimeError):
+                server.measured_lines('other', True)
+            measures[0]['period']['value'] = '0'
+            with self.assertRaises(RuntimeError):
+                server.measured_lines('sample', True)
 
     def test_scanner_identity_must_match(self):
         server = sonar.Server('http://127.0.0.1:9000', '')
@@ -261,7 +316,7 @@ class SonarGateTest(unittest.TestCase):
             with mock.patch.object(sonar.subprocess, 'run', scanner):
                 with self.assertRaisesRegex(RuntimeError, 'scanner identity changed'):
                     sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
-                                  sonar.conditions(CFG, True), ['python'], ['-Dsonar.sources=.'])
+                                  sonar.conditions(CFG, True), ['-Dsonar.sources=.'])
 
     def test_analyze_missing_token_blocks(self):
         q = dict(CFG, sonar_url='http://127.0.0.1:9000', sonar_token_env='SONAR_TOKEN')
@@ -292,7 +347,26 @@ class SonarGateTest(unittest.TestCase):
         self.assertNotIn('GH_TOKEN', env)
         self.assertNotIn('FACTORY_LEDGER', env)
         self.assertIn('PATH', env)
+        self.assertIn('-Dsonar.scm.disabled=true', argv)
+        self.assertIn('-Dsonar.projectVersion=head', argv)
+        self.assertEqual(argv[0], str(self.launcher.resolve()) if os.name == 'nt' else 'sonar-scanner')
         self.assertTrue([a for a in argv if a.startswith('-Dsonar.projectKey=factory-head')])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows batch resolution')
+    def test_windows_probe_runs_batch_and_analysis_rejects_shell_metacharacters(self):
+        pin = CFG['tool_versions']['sonar-scanner']
+        self.assertEqual(setup.inventory({'sonar-scanner': pin}, Path(self.tmp, 'state')), [])
+        # Exercise CreateProcess for an analysis, not just a version probe. A
+        # failing launcher must reach the caller as a failure, never a green task.
+        self.launcher.write_text('@if not defined SONAR_TOKEN exit /b 13\n@exit /b 17\n')
+        with self.assertRaises(sonar.subprocess.CalledProcessError) as failed:
+            sonar.scan(sonar.Server('http://127.0.0.1:9000', 'tok'), 'tok', Path(self.tmp), 'head', 'sample', [])
+        self.assertEqual(failed.exception.returncode, 17)
+        self.assertEqual(failed.exception.cmd[0], str(self.launcher.resolve()))
+        with self.assertRaises(ValueError):
+            sonar.quality_env.sonar_command(['-Dsonar.sources=a&b'], Path(self.tmp))
+        with mock.patch.dict(os.environ, {'PATH': str(self.bin)}), self.assertRaises(FileNotFoundError):
+            sonar.quality_env.sonar_command(['--version'], self.bin)
 
     def test_analyze_establishes_a_comparison_period(self):
         """Without a base analysis there are no new-code measurements to verify (#53 F5)."""
@@ -300,17 +374,18 @@ class SonarGateTest(unittest.TestCase):
 
         def scan(server, token, root, sha, project, options):
             seen.append(sha)
-            return {'status': 'OK', 'conditions': [{'metricKey': key, 'status': 'OK'}
+            return {'status': 'OK', 'period': {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'},
+                    'conditions': [{'metricKey': key, 'status': 'OK', 'actualValue': '90'}
                                                    for key in sonar.conditions(CFG, True)],
                     'ignoredConditions': None}
         with mock.patch.object(sonar, 'Server') as stub, mock.patch.object(sonar, 'scan', scan), \
                 mock.patch.object(sonar, 'reference', lambda *args, **kw: seen.append(args[3])), \
                 mock.patch.object(sonar, 'base_commit', lambda root: 'e' * 40):
             stub.return_value.wait = lambda: None
-            stub.return_value.configure = lambda *args, **kw: None
+            stub.return_value.configure.side_effect = lambda *args: seen.append('configure')
             with mock.patch.dict(os.environ, {'SONAR_TOKEN': 'tok'}, clear=False):
                 self.assertTrue(sonar.analyze(Path(self.tmp), 'a' * 40, CFG, ['python'], smoke=False))
-        self.assertEqual(seen, ['e' * 40, 'a' * 40])
+        self.assertEqual(seen, ['configure', 'e' * 40, 'a' * 40])
 
 
 class ProvisioningTest(unittest.TestCase):
@@ -426,10 +501,18 @@ class ProvisioningTest(unittest.TestCase):
 class PolicyDocumentTest(unittest.TestCase):
     """Criterion 14: the policy doc is the registry, and the install doc pins match config."""
 
-    def test_policy_doc_parses_as_an_empty_exception_registry(self):
+    def test_policy_doc_has_only_complete_specific_exception_identities(self):
         exceptions = load('quality_exceptions')
         text = (ROOT / 'docs' / 'QUALITY-GATES.md').read_text(encoding='utf-8')
-        self.assertEqual(exceptions.registry(text), {})
+        rows = json.loads(text.split(exceptions.REGISTRY)[1].split('\n```')[0])
+        parsed = exceptions.registry(text)
+        self.assertEqual(len(parsed), len(rows), 'remove expired or incomplete entries')
+        for row in rows:
+            identity = tuple(row[k] for k in ('tool', 'rule', 'path', 'hash'))
+            self.assertEqual(parsed[identity], row['id'])
+            self.assertIn(row['tool'], policy_mod.TOOLS)
+            self.assertTrue((ROOT / row['path']).is_file())
+            self.assertGreater(len(row['reason'].strip()), 20)
 
     def test_install_doc_names_only_pinned_versions(self):
         doc = (ROOT / 'docs' / 'TOOLSET-INSTALL.md').read_text(encoding='utf-8')

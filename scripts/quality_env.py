@@ -6,6 +6,7 @@ travel, plus the explicitly forwarded tool settings.
 """
 import os
 import re
+from pathlib import Path
 
 ALLOWED = {'PATH', 'PATHEXT', 'SYSTEMROOT', 'COMSPEC', 'HOME', 'USERPROFILE', 'TMP', 'TEMP',
            'TMPDIR', 'LOCALAPPDATA', 'APPDATA', 'LANG', 'GOPATH', 'GOCACHE', 'GOMODCACHE',
@@ -13,6 +14,21 @@ ALLOWED = {'PATH', 'PATHEXT', 'SYSTEMROOT', 'COMSPEC', 'HOME', 'USERPROFILE', 'T
 # Tool settings the pinned adapters need. Credentials are never forwarded implicitly:
 # a Sonar token arrives through build(extra=...), never from os.environ.
 FORWARDED = ('FACTORY_SEMGREP_RULES', 'TFLINT_PLUGIN_DIR', 'TRIVY_CACHE_DIR', 'GOVULNDB')
+
+
+def sonar_command(options, cwd):
+    """Resolve the noarch distribution's Windows launcher, never a project-local command."""
+    if os.name != 'nt':
+        return ['sonar-scanner', *options]
+    for folder in os.environ.get('PATH', '').split(os.pathsep):
+        path = Path(folder.strip('"')) / 'sonar-scanner.bat'
+        if not path.is_absolute() or not path.is_file() or path.resolve().parent == cwd.resolve():
+            continue
+        # Windows executes a batch launcher via cmd even when shell=False.
+        if any(re.search(r'[&|<>^%!"\r\n]', str(s)) for s in (path, cwd, *options)):
+            raise ValueError('unsafe Sonar launcher argument')
+        return [str(path.resolve()), *options]
+    raise FileNotFoundError('sonar-scanner.bat not on the toolchain PATH')
 
 
 def build(extra=None):

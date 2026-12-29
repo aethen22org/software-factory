@@ -45,14 +45,14 @@ def stage_review(kind, ts):
             'submitted_at': ts, 'body': stage_body(kind)}
 
 
-# GitHub order: coding, review, adversary, then the quality receipt.
+# Coding posts quality first, then its distinct success receipt.
 CHAIN = [stage_comment('coding', 21, '2026-01-01T08:10:00Z'),
          stage_comment('review', 22, '2026-01-01T08:25:00Z'),
          stage_comment('adversary', 23, '2026-01-01T08:30:00Z')]
 REVIEWS = [stage_review('review', '2026-01-01T08:24:00Z'),
            stage_review('adversary', '2026-01-01T08:30:00Z')]
-QUALITY_ROW = {'id': 11, 'user': {'login': 'Aethen22'}, 'created_at': '2026-01-01T08:35:00Z',
-               'updated_at': '2026-01-01T08:35:00Z', 'body': BODY}
+QUALITY_ROW = {'id': 11, 'user': {'login': 'Aethen22'}, 'created_at': '2026-01-01T08:09:00Z',
+               'updated_at': '2026-01-01T08:09:00Z', 'body': BODY}
 UNSET = object()
 
 
@@ -71,7 +71,7 @@ class Harness(unittest.TestCase):
         self.checks = CHECKS
         self.job = {'check_runs': [{'name': 'sonar', 'head_sha': HEAD, 'status': 'completed',
                                     'conclusion': 'success'}], 'total_count': 1}
-        self.comments = CHAIN + [QUALITY_ROW]
+        self.comments = [QUALITY_ROW] + CHAIN
         self.entry = {'run_started_at': '2026-01-01T08:00:00Z', 'coding_attempt': 1, 'review_attempt': 1,
                       'adversary_attempt': 1, 'pr': 7,
                       'review_runs': {'coding': {'started': '2026-01-01T08:00:00Z', 'pr': 7, 'head': HEAD},
@@ -111,9 +111,9 @@ class Harness(unittest.TestCase):
                                        comments=comments, snapshot=snapshot,
                                        findings=(True, [], scan.ReviewEvidence(True, True)))
 
-    def merge(self, cfg=CFG_Q, comments=None):
+    def merge(self, cfg=CFG_Q, comments=None, chain=CHAIN):
         comments = [QUALITY_ROW] if comments is None else comments
-        led = {KEY: dict(self.entry, ready_head=HEAD, adversary_attempt=1, coding_attempt=1)}
+        led = {KEY: dict(self.entry, ready_head=HEAD)}
         item = {'key': KEY, 'repo': REPO, 'number': 1, 'phase': 'await-merge', 'action': 'approve-merge->merge',
                 'approval_meta': {'merge': {'actor': 'Aethen22', 'ts': '2026-01-01T08:45:00Z'}},
                 'labels': ['factory:review', 'factory:ready-to-merge', scan.APPROVE_MERGE]}
@@ -132,7 +132,7 @@ class Harness(unittest.TestCase):
                 return True, [{'event': 'labeled', 'label': {'name': scan.APPROVE_MERGE},
                                'actor': {'login': 'Aethen22'}, 'created_at': '2026-01-01T08:45:00Z'}]
             if '/issues/1/comments' in joined:
-                return True, CHAIN + comments
+                return True, comments + chain
             if args[:2] == ['gh', 'api'] and '/git/trees/' in joined:
                 return True, self.tree
             if args[:2] == ['gh', 'api'] and 'check-runs' in joined:
@@ -210,6 +210,62 @@ class Harness(unittest.TestCase):
 
 
 class ReceiptGateTest(Harness):
+    def test_changed_tip_needs_new_coding_delivery_before_review_and_merge(self):
+        old = 'a' * 40
+        snapshot = dict(number=7, headRefOid=HEAD, headRefName='factory-software-factory-1',
+                        isCrossRepository=False, state='OPEN', baseRefName='main',
+                        mergeable='MERGEABLE', mergeStateStatus='CLEAN', reviews=REVIEWS)
+        prior = [dict(row, body=row['body'].replace(HEAD, old)) for row in self.comments]
+        self.assertEqual(scan._next_review(CFG_Q, self.entry, snapshot, prior), 'none')
+        with self.assertRaisesRegex(ValueError, 'coding delivery'):
+            scan._quality_receipt(CFG_Q, self.entry, 7, HEAD, [QUALITY_ROW] + prior)
+        with self.assertRaisesRegex(ValueError, 'window'):
+            scan._quality_receipt(CFG_Q, dict(self.entry, review_runs={}), 7, HEAD, self.comments)
+        run = dict(self.entry['review_runs']['coding'], head=old)
+        scan._record_review_run(self.entry, 'coding', run)
+        self.entry.update(rerun_signal_id=72, rerun_attempt=2, rerun_stage='coding', coding_attempt=2)
+        coding = dict(CHAIN[0], body=CHAIN[0]['body'].replace('Attempt 1:', 'Attempt 2:'))
+        new = [QUALITY_ROW, coding]
+        blocked = dict(QUALITY_ROW, body=BODY.replace('ok N=', 'blocked N='))
+        with patch.object(scan, 'run', side_effect=lambda argv: (True, [snapshot]) if 'list' in argv
+                          else self.gh(argv)), patch.object(scan, 'log_progress', self.logs.append):
+            for rows in (prior, [QUALITY_ROW], [blocked, coding], [QUALITY_ROW, CHAIN[0]],
+                         [coding, QUALITY_ROW], [QUALITY_ROW, dict(coding, updated_at='edited')]):
+                self.assertFalse(scan.rerun_consumed(CFG_Q, REPO, 1, 'coding', [], self.entry, 72, rows))
+                self.assertEqual(scan._review_gate(CFG_Q, REPO, 1, [], self.entry, 'review', {}, rows)[0], 'none')
+            self.assertTrue(scan.rerun_consumed(CFG_Q, REPO, 1, 'coding', [], self.entry, 72, new))
+            self.assertEqual(self.entry['rerun_proof']['head'], HEAD)
+            self.assertEqual(scan._review_gate(CFG_Q, REPO, 1, [], self.entry, 'review', {}, new)[0],
+                             'coding-delivered->review')
+        self.assertFalse(self.readiness(comments=new)[1])
+        for kind, at in [('review', '08:20'), ('adversary', '08:28')]:
+            scan._record_review_run(self.entry, kind, dict(head=HEAD, pr=7, started=f'2026-01-01T{at}:00Z'))
+        chain = [coding] + CHAIN[1:]
+        self.assertTrue(self.readiness(comments=[QUALITY_ROW] + chain)[1])
+        self.assertFalse(self.merge(comments=[blocked], chain=chain)[0])
+        self.assertTrue(self.merge(chain=chain)[0])
+
+    def test_repair_is_not_quality_evidence(self):
+        old = 'a' * 40
+        self.entry['repair'] = {'pr': 7, 'H': old}
+        repair = dict(CHAIN[0], created_at='2026-01-01T07:59:00Z',
+                      body=f'Factory repair: H={old} B={"e" * 40} N={HEAD}\nTests passed: yes\n{scan.BOT_MARKER}')
+        snapshot = dict(number=7, headRefOid=HEAD, reviews=REVIEWS)
+        self.assertEqual(scan._next_review(CFG_Q, self.entry, snapshot, [repair]), 'none')
+        self.assertEqual(scan._next_review(CFG_Q, self.entry, snapshot, [repair] + self.comments), '')
+
+    def test_shell_and_empty_tree_round_trip_readiness_and_landing(self):
+        for paths, lines in [([], ['Languages: none', 'Coverage: none', 'Tools: none']),
+                             (['run.sh'], ['Languages: shell', 'Coverage: shell=exempt',
+                                           'Tools: semgrep=local(0),checkov=local(0),trivy=local(0)'])]:
+            self.tree['tree'] = [{'path': p, 'type': 'blob'} for p in paths]
+            self.files.update(files=[{'path': p} for p in paths], changedFiles=len(paths))
+            body = BODY.splitlines()
+            body[2:5] = lines
+            row = dict(QUALITY_ROW, body='\n'.join(body))
+            self.assertTrue(self.readiness(comments=[row] + CHAIN)[1])
+            self.assertTrue(self.merge(comments=[row])[0])
+
     def test_valid_receipt_allows_readiness(self):
         ok, add, reason = self.readiness()
         self.assertIn('MERGEABLE', reason)
@@ -303,12 +359,11 @@ class ReceiptGateTest(Harness):
                 self.assertNotIn(token, text)
 
     def test_digest_unchanged_when_receipt_missing_or_present(self):
-        receipt = [{'id': 11, 'user': {'login': 'Aethen22'}, 'created_at': '2026-01-01T08:35:00Z',
-                   'updated_at': '2026-01-01T08:35:00Z', 'body': BODY}]
+        receipt = [QUALITY_ROW]
         self.calls.clear()
         missing, missing_logs = self.scan_lines(CFG_Q, CHAIN)
         self.calls.clear()
-        present, present_logs = self.scan_lines(CFG_Q, CHAIN + receipt)
+        present, present_logs = self.scan_lines(CFG_Q, receipt + CHAIN)
         self.assertTrue(missing)
         self.assertEqual(missing, present)
         self.assertEqual([row['status'] for row in missing_logs if row['kind'] == 'quality'], ['fail'])
@@ -335,6 +390,8 @@ class ReceiptGateTest(Harness):
                                      'conclusion': 'success'}], 'total_count': 1},
                     {'check_runs': [{'name': 'sonar', 'head_sha': HEAD, 'status': 'completed',
                                      'conclusion': 'failure'}], 'total_count': 1},
+                    {'check_runs': [{'name': 'sonar', 'head_sha': HEAD, 'status': 'completed',
+                                     'conclusion': 'skipped'}], 'total_count': 1},
                     {'check_runs': [{'name': 'python', 'head_sha': HEAD, 'status': 'completed',
                                      'conclusion': 'success'}], 'total_count': 1},
                     {'check_runs': [{'name': 'sonar', 'head_sha': HEAD, 'status': 'in_progress',

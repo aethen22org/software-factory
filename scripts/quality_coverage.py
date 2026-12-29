@@ -1,6 +1,6 @@
 """Read coverage from native tools. Invalid/empty denominators are not zero coverage."""
+import hashlib
 import re
-import shutil
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -14,10 +14,18 @@ def percent(hit, total):
 
 
 def _xml(path):
-    data = path.read_bytes()
-    if b'<!ENTITY' in data.upper() or b'\x00' in data:
+    # JaCoCo exports a public DTD reference. Remove only that exact declaration;
+    # do not accept internal subsets, entity definitions or alternate encodings.
+    if path.stat().st_size > 64 * 1024 * 1024:
+        raise ValueError('oversize coverage XML')
+    data = path.read_text(encoding='utf-8-sig')
+    data = re.sub(r'<!DOCTYPE report PUBLIC "-//JACOCO//DTD Report 1\.1//EN" "report\.dtd">', '', data)
+    if '<!ENTITY' in data.upper() or '<!DOCTYPE' in data.upper() or '\x00' in data:
         raise ValueError('unsafe XML')
-    return ElementTree.fromstring(data)
+    try:
+        return ElementTree.fromstring(data)
+    except ElementTree.ParseError as exc:
+        raise ValueError('invalid coverage XML') from exc
 
 
 def xml_coverage(path, language):
@@ -54,6 +62,20 @@ def lcov(path):
     return percent(hit, total)
 
 
+def python_report(path, root):
+    """The build directory is not Sonar's checkout. Rebase coverage.py's source roots."""
+    if path.resolve() != path.absolute():
+        raise ValueError('unsafe coverage output')
+    report = _xml(path)
+    sources = report.findall('./sources/source')
+    for source in sources:
+        folder = (root / (source.text or '.')).resolve()
+        source.text = folder.relative_to(root.resolve()).as_posix()
+    if sources:
+        ElementTree.ElementTree(report).write(path, encoding='utf-8', xml_declaration=True)
+    return xml_coverage(path, 'python')
+
+
 def go_total(text):
     value, = re.findall(r'^total:\s+\(statements\)\s+(\d+(?:\.\d+)?)%\s*$', text, re.M)
     return percent(float(value), 100)
@@ -68,40 +90,69 @@ def artifact_sources(path, language):
     names = []
     for package in root.findall('.//package'):
         folder = str(package.attrib.get('name') or '')
-        for source in package.findall('sourceFile'):
+        for source in package.findall('sourcefile') + package.findall('sourceFile'):
             name = str(source.attrib.get('name') or '')
             if name:
                 names.append((folder + '/' + name).strip('/'))
     return names
 
 
-def import_reports(repo, root, files, head_time):
-    """Bind caller build reports to this head, then place them inside the snapshot tree."""
-    patterns = {'javascript': ('lcov.info', 'coverage/lcov.info', '*/coverage/lcov.info'),
-                'kotlin': ('jacoco*.xml', 'kover*.xml', '**/build/reports/jacoco/**/jacoco*.xml',
+def _verified_report(repo, path, head, tracked):
+    """A trusted build writes the SHA and exact output digest, never just a timestamp."""
+    stamp = path.with_name(path.name + '.factory')
+    for candidate in (path, stamp):
+        if (candidate.relative_to(repo).as_posix() in tracked or not candidate.is_file()
+                or candidate.resolve() != candidate):
+            raise ValueError('missing or unsafe build evidence')
+    data = path.read_bytes()
+    if stamp.read_text(encoding='ascii').strip() != f'{head} {hashlib.sha256(data).hexdigest()}':
+        raise ValueError('coverage artifact does not match this head and build')
+    return data
+
+
+def _source(language, name, module, tracked):
+    name = name.replace('\\', '/')
+    allowed = ('.js', '.ts', '.tsx') if language == 'javascript' else ('.kt', '.kts')
+    if name.endswith(allowed) and not Path(name).anchor and '..' not in Path(name).parts:
+        relative = (module / name).as_posix()
+        if relative in tracked:
+            return relative
+        matches = [p for p in tracked if Path(p).is_relative_to(module) and p.endswith('/' + name)]
+        if len(matches) == 1:
+            return matches[0]
+    raise ValueError('coverage artifact describes ambiguous sources or sources outside this head')
+
+
+def import_reports(repo, root, files, head):
+    """Import distinct module outputs into a private destination and verify those exact bytes."""
+    patterns = {'javascript': ('lcov.info', '**/coverage/lcov.info'),
+                'kotlin': ('jacoco*.xml', 'kover*.xml', '**/build/reports/jacoco/**/*.xml',
                            '**/build/reports/kover/**/*.xml')}
     tracked = set(files)
     imported = {}
     for language, choices in patterns.items():
-        found = []
-        for pattern in choices:
-            for path in repo.glob(pattern):
-                if not path.is_file() or not path.resolve().is_relative_to(repo):
-                    continue
-                if path.stat().st_mtime < head_time:
-                    raise ValueError('coverage artifact predates this head')
-                names = artifact_sources(path, language)
-                if not names:
-                    raise ValueError('coverage artifact names no sources')
-                for name in names:
-                    if name not in tracked and not any(p.endswith('/' + name) for p in tracked):
-                        raise ValueError('coverage artifact describes sources outside this head')
-                dest = root / IMPORT_DIR / language / path.name
-                dest.parent.mkdir(parents=True)
-                shutil.copyfile(path, dest)
-                found.append(f'{IMPORT_DIR}/{language}/{path.name}')
-        if found:
-            imported[language] = sorted(set(found))
+        for path in sorted({p for pattern in choices for p in repo.glob(pattern)}):
+            relative = path.relative_to(repo)
+            if ',' in str(relative) or '\n' in str(relative):
+                raise ValueError('ambiguous coverage path')
+            dest = root / IMPORT_DIR / language / relative
+            data = _verified_report(repo, path, head, tracked)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open('xb') as output:
+                output.write(data)
+            names = artifact_sources(dest, language)
+            if not names:
+                raise ValueError('coverage artifact names no sources')
+            module = (relative.parents[1] if language == 'javascript' and relative.parent.name == 'coverage'
+                      else Path(*relative.parts[:relative.parts.index('build')]) if 'build' in relative.parts
+                      else Path('.'))
+            sources = {n: _source(language, n, module, tracked) for n in names}
+            if language == 'javascript':
+                # LCOV source paths are relative to the build module, Sonar's are repo-relative.
+                lines = dest.read_text(encoding='utf-8').splitlines()
+                dest.write_text(''.join(('SF:' + sources[s[3:]] if s.startswith('SF:') else s) + '\n'
+                                        for s in lines), encoding='utf-8')
+            imported.setdefault(language, []).append(dest.relative_to(root).as_posix())
     return imported
 
 
@@ -118,7 +169,7 @@ def measure(language, root, files, run, artifacts):
         artifact = root / 'coverage.xml'
         if not artifact.is_file():
             raise ValueError('missing coverage.xml')
-        return xml_coverage(artifact, language), ['coverage.xml']
+        return python_report(artifact, root), ['coverage.xml']
     if language == 'go':
         totals, paths = [], []
         for path in files:
@@ -134,5 +185,5 @@ def measure(language, root, files, run, artifacts):
     if language not in artifacts:
         raise FileNotFoundError(f'no {language} coverage report produced for this head')
     if language == 'javascript':
-        return min(lcov(p) for p in artifacts[language]), artifacts[language]
-    return min(xml_coverage(p, language) for p in artifacts[language]), artifacts[language]
+        return min(lcov(root / p) for p in artifacts[language]), artifacts[language]
+    return min(xml_coverage(root / p, language) for p in artifacts[language]), artifacts[language]

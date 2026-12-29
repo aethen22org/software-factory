@@ -2,12 +2,12 @@
 """Test pure policy, coverage parsers and receipts with deterministic fake tools."""
 import contextlib
 import datetime
+import hashlib
 import importlib.util
 import io
 import json
 import os
 import re
-import shutil
 import sys
 import tempfile
 import unittest
@@ -142,37 +142,71 @@ class CoverageTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'no Go module measured'):
                 coverage.measure('go', root, ['a.py'], lambda *args: process(0), {})
 
+    def test_python_coverage_follows_the_clean_analysis_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            report = root / 'coverage.xml'
+            for source in (root, root / 'scripts', root.parent):
+                report.write_text(f'<coverage lines-valid="10" lines-covered="9"><sources>'
+                                  f'<source>{source}</source></sources></coverage>')
+                if source == root.parent:
+                    with self.assertRaises(ValueError):
+                        coverage.python_report(report, root)
+                else:
+                    self.assertEqual(coverage.python_report(report, root), 90)
+                    self.assertEqual(coverage._xml(report).findtext('./sources/source'),
+                                     source.relative_to(root).as_posix())
+
     def test_imported_reports_bind_to_this_head(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp, 'repo')
             snap = Path(tmp, 'src')
-            (repo / 'coverage').mkdir(parents=True)
-            snap.mkdir()
-            tracked = ['src/app.ts', 'src/util.ts']
-            lcov = repo / 'coverage' / 'lcov.info'
-            lcov.write_text('SF:src/app.ts\nLF:50\nLH:40\nend_of_record\n')
-            imported = coverage.import_reports(repo, snap, tracked, 0)
-            self.assertEqual(imported, {'javascript': ['coverage-import/javascript/lcov.info']})
-            self.assertTrue((snap / 'coverage-import' / 'javascript' / 'lcov.info').is_file())
+            head = 'a' * 40
+            tracked = []
 
-            lcov.write_text('SF:other/ghost.ts\nLF:50\nLH:40\nend_of_record\n')
+            def export(path, text):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                path.with_name(path.name + '.factory').write_text(f'{head} {digest}\n')
+
+            for module, hit in [('one', 9), ('two', 8)]:
+                tracked.extend([f'{module}/src/app.ts', f'{module}/src/main/kotlin/org/example/Thing.kt'])
+                lcov = repo / module / 'coverage/lcov.info'
+                export(lcov, f'SF:src/app.ts\nLF:10\nLH:{hit}\nend_of_record\n')
+                jacoco = repo / module / 'build/reports/jacoco/test/jacocoTestReport.xml'
+                export(jacoco, '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                       '<!DOCTYPE report PUBLIC "-//JACOCO//DTD Report 1.1//EN" "report.dtd">'
+                       '<report name="app"><package name="org/example"><sourcefile name="Thing.kt">'
+                       '<line nr="1" mi="0" ci="1" mb="0" cb="0"/></sourcefile></package>'
+                       f'<counter type="LINE" missed="{10 - hit}" covered="{hit}"/></report>')
+            imported = coverage.import_reports(repo, snap, tracked, head)
+            for language in ('javascript', 'kotlin'):
+                value, paths = coverage.measure(language, snap, tracked, None, imported)
+                self.assertEqual(value, 80)
+                self.assertEqual(len(set(paths)), 2)
+                self.assertTrue(all((snap / p).is_file() for p in paths))
+            self.assertIn('SF:two/src/app.ts', (snap / imported['javascript'][1]).read_text())
+            lcov.touch()
+            with self.assertRaisesRegex(ValueError, 'head and build'):
+                coverage.import_reports(repo, snap / 'stale', tracked, 'b' * 40)
+            lcov.write_text('SF:src/app.ts\nLF:10\nLH:10\nend_of_record\n')
+            with self.assertRaisesRegex(ValueError, 'head and build'):
+                coverage.import_reports(repo, snap / 'changed', tracked, head)
+            export(lcov, 'SF:other/ghost.ts\nLF:50\nLH:40\nend_of_record\n')
             with self.assertRaisesRegex(ValueError, 'outside this head'):
-                coverage.import_reports(repo, snap, tracked, 0)
-            lcov.write_text('SF:src/app.ts\nLF:50\nLH:40\nend_of_record\n')
-            os.utime(lcov, (1000, 1000))
-            with self.assertRaisesRegex(ValueError, 'predates this head'):
-                coverage.import_reports(repo, snap, tracked, 5000)
+                coverage.import_reports(repo, snap / 'ghost', tracked, head)
 
-            shutil.rmtree(repo / 'coverage')
-            kover = repo / 'kover.xml'
-            kover.write_text('<report><counter type="LINE" covered="8" missed="2"/>'
-                             '<package name="org/example"><sourceFile name="Thing.kt"/></package></report>')
-            self.assertEqual(coverage.artifact_sources(kover, 'kotlin'), ['org/example/Thing.kt'])
-            self.assertEqual(coverage.import_reports(repo, snap, ['org/example/Thing.kt'], 0),
-                             {'kotlin': ['coverage-import/kotlin/kover.xml']})
-            kover.write_text('<report><counter type="LINE" covered="8" missed="2"/></report>')
-            with self.assertRaisesRegex(ValueError, 'names no sources'):
-                coverage.import_reports(repo, snap, ['org/example/Thing.kt'], 0)
+    def test_kover_sourcefile_and_unsafe_xml(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xml = Path(tmp, 'kover.xml')
+            xml.write_text('<report name="Kover"><package name="org/example"><sourcefile name="T.kt"/>'
+                           '</package><counter type="LINE" covered="8" missed="2"/></report>')
+            self.assertEqual(coverage.artifact_sources(xml, 'kotlin'), ['org/example/T.kt'])
+            self.assertEqual(coverage.xml_coverage(xml, 'kotlin'), 80)
+            xml.write_text('<!DOCTYPE report [<!ENTITY x "not allowed">]><report/>')
+            with self.assertRaisesRegex(ValueError, 'unsafe XML'):
+                coverage.xml_coverage(xml, 'kotlin')
 
 
 class ExceptionTest(unittest.TestCase):
@@ -203,11 +237,12 @@ class ExceptionTest(unittest.TestCase):
 class AdapterTest(unittest.TestCase):
     def test_trivy_and_checkov_plan(self):
         trivy = {'SchemaVersion': 2, 'ArtifactName': 'plan.json',
-                 'Results': [{'Target': 'plan.json', 'Misconfigurations': [
-                     {'ID': 'Trivy-IaC', 'CauseMetadata': {}, 'Message': 'wide ingress'}]}]}
-        checkov = {'results': {'failed_checks': [{'check_id': 'CKV_AWS_20', 'file_path': '/plan.json',
+                 'Results': [{'Target': 'plan.json', 'Type': 'terraformplan', 'Misconfigurations': [
+                     {'ID': 'Trivy-IaC', 'Status': 'FAIL', 'CauseMetadata': {}, 'Message': 'wide ingress'}]}]}
+        checkov = {'check_type': 'terraform_plan', 'results': {'passed_checks': [],
+                   'failed_checks': [{'check_id': 'CKV_AWS_20', 'file_path': '/plan.json',
                                                   'resource': 'bucket', 'file_line_range': [1, 2]}],
-                               'parsing_errors': [], 'skipped_checks': []}, 'summary': {'failed': 1}}
+                               'parsing_errors': [], 'skipped_checks': []}, 'summary': {'failed': 1, 'passed': 0}}
         def run(argv, cwd, **kw):
             return process(1 if argv[1] == 'fs' else 0, json.dumps(checkov if argv[0] == 'checkov' else trivy))
         found = tools.scan('trivy', ROOT, ['plan.json'], run, CFG['tool_versions'], {})
@@ -225,6 +260,8 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(len(configs), 2)
         for argv in configs:
             self.assertNotIn('--no-progress', argv)
+            self.assertNotIn('--show-suppressed', argv)
+            self.assertIn('--include-non-failures', argv)
             self.assertIn('--ignorefile', argv)
         fs = [c for c in built if c[1] == 'fs']
         self.assertEqual(len(fs), 1)
@@ -241,8 +278,16 @@ class AdapterTest(unittest.TestCase):
         self.assertIn('--ignore-nosec', built['bandit'][0])
         self.assertIn('--config=' + str(ROOT / 'scripts' / 'quality.osv.toml'), built['osv'][0])
 
+    def test_checkov_cannot_import_home_directory_policy(self):
+        with mock.patch.object(gate.subprocess, 'run') as invoke:
+            gate.run(['checkov', '-d', '.'], ROOT)
+            env = invoke.call_args.kwargs['env']
+            self.assertEqual(env['HOME'], str(ROOT))
+            self.assertEqual(env['USERPROFILE'], str(ROOT))
+
     def test_repository_suppression_policies_are_rejected(self):
-        for name in ('.semgrepignore', 'osv-scanner.toml', '.trivyignore'):
+        for name in ('.semgrepignore', 'osv-scanner.toml', '.trivyignore', '.bandit', 'pkg/.checkov.yml',
+                     '.checkov.yaml', 'trivy.yaml', 'trivy.yml', 'pkg/.BANDIT'):
             with self.subTest(name=name):
                 with mock.patch.object(tools, 'semgrep_rules', return_value=['--config', 'rules']):
                     with self.assertRaisesRegex(RuntimeError, 'suppression'):
@@ -250,17 +295,22 @@ class AdapterTest(unittest.TestCase):
                                             CFG['tool_versions']))
 
     def test_semgrep_bandit_and_db_failure(self):
-        bandit = {'errors': [], 'results': [{'test_id': 'B603', 'filename': 'scripts/a.py',
+        bandit = {'errors': [], 'metrics': {'scripts/a.py': {}}, 'results': [{'test_id': 'B603', 'filename': 'scripts/a.py',
                                              'line_number': 1, 'issue_text': 'x', 'code': 'y'}]}
         run = lambda argv, cwd, **kw: process(1, json.dumps(bandit))
         with mock.patch.object(tools, 'semgrep_rules', return_value=['--config', 'rules']):
             # argv is trusted; exception identity remains path/rule/deterministic detail.
-            semgrep = {'errors': [], 'results': [{'check_id': 'p/security', 'path': 'scripts/a.py',
+            semgrep = {'errors': [], 'paths': {'scanned': ['scripts/a.py']}, 'results': [{'check_id': 'p/security', 'path': 'scripts/a.py',
                                              'start': {'line': 1}, 'extra': {'message': 'x'}}]}
             semgrep_run = lambda argv, cwd, **kw: process(1, json.dumps(semgrep))
             self.assertEqual(tools.scan('semgrep', ROOT, ['scripts/a.py'], semgrep_run,
                                         CFG['tool_versions'], {})[1][0]['rule'], 'p/security')
-            self.assertEqual(len(tools.scan('bandit', ROOT, ['scripts/a.py'], run, CFG['tool_versions'], {})[1]), 1)
+            row, = tools.scan('bandit', ROOT, ['scripts/a.py'], run, CFG['tool_versions'], {})[1]
+            key = ('bandit', 'B603', 'scripts/a.py', row['hash'])
+            for identity in (key, (*key[:3], '0' * 64), (*key[:2], 'b.py', key[3])):
+                result, = tools.scan('bandit', ROOT, ['scripts/a.py'], run, CFG['tool_versions'],
+                                     {identity: 'reviewed'})[1]
+                self.assertEqual(result['exception'], 'reviewed' if identity == key else None)
         fail = lambda argv, cwd, **kw: process(1, '', 'connection refused')
         with self.assertRaisesRegex(RuntimeError, 'unavailable'):
             tools.scan('osv', ROOT, ['go.mod'], fail, CFG['tool_versions'], {})
@@ -299,16 +349,55 @@ class AdapterTest(unittest.TestCase):
     def test_sca_coverage_is_per_language(self):
         """A Go module scan proves nothing about a JS package that has no supported lockfile."""
         files = ['go/go.mod', 'go/main.go', 'web/app.js', 'web/package.json']
-        go_only = {'results': [{'source': {'path': 'go/go.mod', 'type': 'local'}, 'packages': []}]}
-        self.assertEqual(tools.covered('osv', [go_only], [''], files), {'go'})
-        locked = {'results': [{'source': {'path': 'web/package-lock.json', 'type': 'local'}, 'packages': []}]}
-        self.assertEqual(tools.covered('osv', [locked], [''], files), {'javascript'})
-        self.assertEqual(tools.covered('pip-audit', [], ['requirements.txt'], files), {'python'})
-        self.assertEqual(tools.covered('pip-audit', [], [''], files), set())
-        self.assertEqual(tools.covered('checkov',
-                                       [{'framework': 'terraform', 'results': {}, 'summary': {}}],
-                                       [''], ['infra/main.tf']), {'terraform'})
-        self.assertEqual(tools.covered('trivy', [], ['plan.json'], ['infra/main.tf']), {'terraform'})
+        def clean(argv, cwd, **kw):
+            self.assertEqual(argv[-2], '-L')
+            return process(0, '{"results": []}', f'Scanned {cwd / argv[-1]} file and found 1 package\n')
+        def scan(run):
+            return tools.scan('osv', ROOT, files, run, CFG['tool_versions'], {})[2]
+        self.assertEqual(scan(clean), {'go'})
+        files.append('web/package-lock.json')
+        self.assertEqual(scan(clean), {'go', 'javascript'})
+        files.append('unlocked/package.json')
+        self.assertEqual(scan(clean), {'go'})
+        with self.assertRaisesRegex(RuntimeError, 'confirm'):
+            scan(lambda *a, **kw: process(0, '{"results": []}', 'Scanned go/go.mod file and found 1 package'))
+        with self.assertRaisesRegex(RuntimeError, 'confirm'):
+            scan(lambda *a, **kw: process(0, '{"results": []}'))
+
+    def test_scanner_reports_not_input_suffixes_prove_targets(self):
+        files = ['main.tf', 'app.yaml', 'Dockerfile', 'main.py', 'main.go']
+        semgrep = {'errors': [], 'results': [], 'paths': {'scanned': ['main.py', 'untracked.go']}}
+        checkov = {'check_type': 'terraform', 'summary': {'passed': 1, 'failed': 0},
+                   'results': {'passed_checks': [{'file_path': '/main.tf', 'check_id': 'CKV_AWS_24'}], 'failed_checks': [],
+                               'skipped_checks': [], 'parsing_errors': []}}
+        trivy = {'SchemaVersion': 2, 'ArtifactName': 'src', 'Results': [
+            {'Target': 'main.tf', 'Type': 'terraform', 'Misconfigurations': [{'ID': 'AWS-1', 'Status': 'PASS'}]}]}
+        def scan(tool, data):
+            with mock.patch.object(tools, 'semgrep_rules', return_value=[]):
+                return tools.scan(tool, ROOT, files, lambda *a, **kw: process(0, json.dumps(data)),
+                                  CFG['tool_versions'], {})
+        self.assertEqual(scan('semgrep', semgrep)[2], {'python'})
+        for name, payload in [('checkov', checkov), ('trivy', trivy)]:
+            self.assertEqual(scan(name, payload), (0, [], {'terraform'}))
+            files.append('plan.json')
+            with self.assertRaisesRegex(RuntimeError, 'requested plan'):
+                scan(name, payload)
+            files.pop()
+        with self.assertRaisesRegex(ValueError, 'incomplete Trivy'):
+            scan('trivy', {'SchemaVersion': 2, 'ArtifactName': 'src'})
+        trivy['Results'][0]['Misconfigurations'][0]['Status'] = 'EXCEPTION'
+        with self.assertRaisesRegex(ValueError, 'skipped'):
+            scan('trivy', trivy)
+        checkov['results']['skipped_checks'].append({})
+        with self.assertRaisesRegex(ValueError, 'skipped'):
+            scan('checkov', checkov)
+
+    def test_inline_waivers_are_not_registry_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for marker in ('# trivy:ignore:AWS-0001', '# checkov:skip=CKV_AWS_24', '# tflint-ignore: aws'):
+                Path(tmp, 'main.tf').write_text(marker)
+                with self.assertRaisesRegex(RuntimeError, 'suppression'):
+                    tools.scan('trivy', Path(tmp), ['main.tf'], None, CFG['tool_versions'], {})
 
 
 class ReceiptTest(unittest.TestCase):
@@ -363,11 +452,11 @@ class GateIsolationTest(unittest.TestCase):
         if tool == 'coverage':
             return process(0)
         if tool == 'osv-scanner':
-            return process(0, json.dumps({'results': [{'source': {'path': 'requirements.txt',
-                                                                  'type': 'local'}, 'packages': []}]}))
+            return process(0, '{"results": []}', 'Scanned requirements.txt file and found 1 package')
         if tool == 'pip-audit':
             return process(0, json.dumps({'dependencies': []}))
-        return process(0, json.dumps({'errors': [], 'results': []}))
+        return process(0, json.dumps({'errors': [], 'results': [], 'metrics': {'scripts/value.py': {}},
+                                      'paths': {'scanned': ['scripts/value.py', 'web/app.js']}}))
 
     def run_cli(self, repo, argv, head=None, covered=70):
         out = Path(repo.parent, 'report.json')
@@ -447,8 +536,8 @@ class GateIsolationTest(unittest.TestCase):
             def git(root, *args):
                 if args[0] == 'status':
                     return ' M scripts/value.py'
-                if args[0] == 'log':
-                    return '1000'
+                if args[0] == 'rev-parse':
+                    return report['head']
                 return ''
 
             def check(name, *args, **kw):
@@ -456,11 +545,49 @@ class GateIsolationTest(unittest.TestCase):
                 return {'tool': name, 'mode': 'local', 'exit_code': 0, 'findings': 0,
                         'status': 'pass', 'covers': ['python']}
             with mock.patch.object(gate, 'git', git), mock.patch.object(gate, 'check_tool', check), \
+                    mock.patch.object(gate, 'snapshot', return_value=['scripts/value.py']), \
                     mock.patch.object(gate.quality_coverage, 'measure', lambda *args, **kw: (95.0, ['coverage.xml'])), \
                     mock.patch.object(gate.quality_coverage, 'import_reports', lambda *args, **kw: {}):
                 gate.evaluate(Path(tmp), Path(tmp), ['scripts/value.py'], CFG, None, report)
             self.assertIn('scan tree changed during analysis', report['blockers'])
             self.assertNotIn('sonar', names)
+
+    def test_local_sonar_never_uses_build_checkout_or_generated_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.fixture(tmp)
+            old = head_of(repo)
+            (repo / 'changed.py').write_text('VERSION = 2\n')
+            git_repo(repo, 'add', '--all')
+            git_repo(repo, '-c', 'user.name=CI', '-c', 'user.email=ci@example.invalid', 'commit', '-qm', 'next')
+            head = head_of(repo)
+            for move in (False, True):
+                build = Path(tmp, str(move), 'src')
+                build.parent.mkdir()
+                files = gate.snapshot(repo, head, build)
+                report = dict(head=head, coverage={}, coverage_paths={}, tools=[], exceptions=[],
+                              findings=[], blockers=[], failures=[])
+                seen = []
+
+                def generate(*args):
+                    (build / 'sonar-project.properties').write_text('sonar.sources=missing')
+                    if move:
+                        git_repo(build, 'checkout', '-q', '--detach', old)
+                    (build / 'coverage.xml').write_bytes(b'<coverage lines-valid="2" lines-covered="2"/>')
+                    return 100, ['coverage.xml']
+
+                def check(name, root, *args, **kwargs):
+                    if name == 'sonar':
+                        seen.append(head_of(root))
+                        self.assertNotEqual(root, build)
+                        self.assertFalse((root / 'sonar-project.properties').exists())
+                        self.assertEqual((root / 'coverage.xml').read_bytes(), (build / 'coverage.xml').read_bytes())
+                    return dict(tool=name, mode='local', status='pass', covers=['python'], findings=0)
+
+                with mock.patch.object(gate.quality_coverage, 'measure', generate), \
+                        mock.patch.object(gate, 'check_tool', check):
+                    gate.evaluate(repo, build, files, CFG, None, report)
+                self.assertEqual(seen, [] if move else [head])
+                self.assertEqual(bool(report['blockers']), move)
 
     def test_ci_only_uses_gh(self):
         calls = []

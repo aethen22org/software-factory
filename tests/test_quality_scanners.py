@@ -1,0 +1,123 @@
+"""Opt-in integration tests. Never download or install tools during discovery."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from tests.test_quality_gate import CFG, ROOT, exceptions, gate, tools
+from tests.test_quality_provisioning import sonar
+from tests.quality_fixtures import expect
+
+
+class CanaryEvidenceTest(unittest.TestCase):
+    def test_exact_rule_and_resource_not_just_any_failure(self):
+        row = dict(tool='trivy', rule='AVD-AWS-0107', resource='aws_security_group.wide',
+                   path='negative.tf', exception=None)
+        args = ('trivy', 'AWS-0107', 'negative.tf', 'aws_security_group.wide')
+        expect([row], *args)
+        for change in (dict(rule='AWS-0088'), dict(resource='aws_security_group.other'),
+                       dict(path='plan.json'), dict(exception='waived'), dict(tool='checkov')):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                expect([dict(row, **change)], *args)
+        with self.assertRaises(RuntimeError):
+            expect([row], *args, present=False)
+
+    def test_gosec_rule_survives_the_adapter(self):
+        issue = {'FromLinter': 'gosec', 'Text': 'G302: Expect file permissions to be restricted',
+                 'Pos': {'Line': 7, 'Filename': 'negative.go'}}
+        result, = tools.parse('golangci', {'Issues': [issue]}, '')
+        self.assertEqual(result[:2], ('gosec/G302', 'negative.go'))
+
+
+class ScannerIntegrationTest(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('FACTORY_TEST_COVERAGE'), 'requires the pinned coverage module')
+    def test_sonar_canary_generates_real_poor_and_good_new_line_coverage(self):
+        # Exercise the actual sample and test commands independently of the
+        # service. The simulated transport here does not establish a Sonar pass.
+        env = gate.quality_env.build()
+        if os.environ.get('PYTHONPATH'):
+            env['PYTHONPATH'] = os.environ['PYTHONPATH']
+        measured = []
+
+        def run(argv, cwd):
+            return subprocess.run(argv, cwd=cwd, env=env, check=True, capture_output=True, timeout=60)
+
+        def observe(server, token, tree, sha, project, options):
+            source = (tree / 'sample.py').read_text().splitlines()
+            if sha == 'base':
+                self.assertNotIn('def double(value):', source)
+                return
+            report = tree / 'coverage.xml'
+            xml = gate.quality_coverage._xml(report)
+            self.assertEqual(xml.get('version'), CFG['tool_versions']['coverage'])
+            lines = xml.findall('.//class[@filename="sample.py"]/lines/line')
+            new = [line for line in lines if int(line.get('number')) > source.index('def double(value):')]
+            value = gate.quality_coverage.percent(sum(int(line.get('hits')) > 0 for line in new), len(new))
+            overall = gate.quality_coverage.xml_coverage(report, 'python')
+            self.assertGreaterEqual(overall, CFG['coverage_min'])
+            measured.append(value)
+            status = 'OK' if value >= CFG['new_code_coverage_min'] else 'ERROR'
+            return {'status': status, 'period': {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'},
+                    'conditions': [{'metricKey': name, 'status': status if name == 'new_coverage' else 'OK',
+                                    'actualValue': str(value if name == 'new_coverage' else overall)}
+                                   for name in sonar.conditions(CFG, True)]}
+
+        with mock.patch.object(sonar, 'command', run), mock.patch.object(sonar, 'scan', observe):
+            sonar.coverage_canary(mock.Mock(), 'test', 'canary', CFG, 'base', 'head')
+        self.assertEqual(measured, [50, 100])
+
+    @unittest.skipUnless(os.environ.get('FACTORY_TEST_OSV'), 'set FACTORY_TEST_OSV to the OSV executable')
+    def test_real_osv_clean_vulnerable_and_mixed_tree(self):
+        exe = str(Path(os.environ['FACTORY_TEST_OSV']).resolve(strict=True))
+        version = gate.run([exe, '--version'], ROOT)
+        self.assertIn(CFG['tool_versions']['osv-scanner'], version.stdout + version.stderr)
+
+        def run(argv, cwd, **kw):
+            return gate.run([exe, *argv[1:]], cwd, **kw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            fixture = ROOT / 'tests/fixtures/go_module'
+            shutil.copyfile(fixture / 'go.mod', repo / 'go.mod')
+            files = ['go.mod']
+            self.assertEqual(tools.scan('osv', repo, files, run, {}, {}), (0, [], {'go'}))
+            (repo / 'web').mkdir()
+            (repo / 'web/package.json').write_text('{"name":"test"}')
+            (repo / 'web/app.js').write_text('export const x = 1;')
+            files.extend(['web/package.json', 'web/app.js'])
+            self.assertEqual(tools.scan('osv', repo, files, run, {}, {})[2], {'go'})
+            shutil.copyfile(fixture / 'vulnerable.mod.txt', repo / 'go.mod')
+            shutil.copyfile(ROOT / 'tests/fixtures/python/vulnerable.txt', repo / 'requirements.txt')
+            files.append('requirements.txt')
+            code, rows, inspected = tools.scan('osv', repo, files, run, {}, {})
+            self.assertEqual(code, 1)
+            self.assertEqual(inspected, {'go', 'python'})
+            self.assertEqual({row['path'] for row in rows}, {'go.mod', 'requirements.txt'})
+            self.assertIn('GO-2022-1059', {row['rule'] for row in rows})
+
+    @unittest.skipUnless(os.environ.get('FACTORY_TEST_BANDIT'), 'requires the pinned Bandit module')
+    def test_real_bandit_matches_the_current_registry(self):
+        def run(argv, cwd, **kw):
+            env = gate.quality_env.build()
+            if os.environ.get('PYTHONPATH'):
+                env['PYTHONPATH'] = os.environ['PYTHONPATH']
+            return subprocess.run([sys.executable, '-m', 'bandit', *argv[1:]], cwd=cwd,
+                                  env=env, capture_output=True, encoding='utf-8', timeout=120, **kw)
+
+        version = run(['bandit', '--version'], ROOT, check=True)
+        self.assertIn(CFG['tool_versions']['bandit'], version.stdout + version.stderr)
+        registry = exceptions.registry((ROOT / CFG['exceptions_path']).read_text(encoding='utf-8'))
+        files = gate.git(ROOT, 'ls-files', '-z').split('\0')[:-1]
+        code, rows, inspected = tools.scan('bandit', ROOT, files, run, CFG['tool_versions'], registry)
+        self.assertEqual(inspected, {'python'})
+        remaining = [row for row in rows if not row['exception']]
+        for row in remaining:
+            print(row['path'], row['rule'], row['hash'])
+        self.assertEqual(len(remaining), 0, 'unregistered Bandit results')
+        self.assertEqual({row['exception'] for row in rows},
+                         {value for key, value in registry.items() if key[0] == 'bandit'})
+        self.assertEqual(code, int(bool(rows)))

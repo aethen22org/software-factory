@@ -299,7 +299,13 @@ class LiveDecisionTest(unittest.TestCase):
         progress = Path(self.progress)
         self.assertIn("2020-", progress.read_text())
         job = self.review.parse_config(Path(ROOT, "runtime/cron-daily-review.yaml"))["job"]
-        script = Path(ROOT, "scripts", job["script"])
+        # Exercise the installed job inside the throwaway fixture. The real worker
+        # checkout must never qualify as a daily cleanup principal.
+        scripts = self.home / "scripts"
+        scripts.mkdir()
+        for source in Path(ROOT, "scripts").glob("*.py"):
+            (scripts / source.name).write_bytes(source.read_bytes())
+        script = scripts / job["script"]
         env = dict(self.env, PATH=str(self.home))
         for key in ("FACTORY_DAILY", "FACTORY_ORCHESTRATOR", "FACTORY_STAGE_WORKER"):
             env.pop(key, None)
@@ -312,6 +318,7 @@ class LiveDecisionTest(unittest.TestCase):
     def test_failed_report_publish_preserves_cleanup_inputs(self):
         with mock.patch.dict(os.environ, self.env), \
                 mock.patch.object(sys, "argv", [REVIEW_SCRIPT, "--cleanup", "apply"]), \
+                mock.patch.object(self.review.file_hygiene, "authorized", return_value=True), \
                 mock.patch.object(self.review.factory_config, "save_json", side_effect=PermissionError), \
                 mock.patch.object(self.review.file_hygiene, "plan") as cleanup, \
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(PermissionError):

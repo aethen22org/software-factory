@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 from quality_exceptions import finding
-from quality_policy import EXTENSIONS, LANGUAGES
+from quality_targets import PLANS, inspected, manifest_language, osv_evidence, sca_languages
 
 HERE = Path(__file__).resolve().parent
 DB_ERROR = re.compile(r'(?i)unreachable|connection (?:refused|reset)|timed? out|timeout|'
@@ -14,54 +14,13 @@ DB_ERROR = re.compile(r'(?i)unreachable|connection (?:refused|reset)|timed? out|
 # Repository-supplied suppression files are never trusted: waivers belong to the exception
 # registry (tool, rule, path, hash, reason, expiry), not to a config the PR can edit.
 SUPPRESSION = {'.semgrepignore', 'osv-scanner.toml', '.trivyignore', '.checkov.baseline',
-               'checkov.baseline', 'semgrep_baseline.json'}
+               'checkov.baseline', 'semgrep_baseline.json', '.bandit', '.checkov.yml', '.checkov.yaml',
+               'trivy.yaml', 'trivy.yml', '.trivyignore.yaml', '.trivyignore.yml'}
+SKIP = re.compile(r'(?i)(?:#|//|/\*|<!--)\s*(?:trivy:ignore|tfsec:ignore|checkov:skip|'
+                  r'bridgecrew:skip|tflint-ignore|nolint\b|#nosec\b)')
 # Trusted, suppression-free policy files shipped with the factory (scripts/ is installed).
 POLICY_FILES = {'osv': 'quality.osv.toml', 'trivy': 'quality.trivyignore'}
 LINT_CONFIGS = {'golangci': 'quality.golangci.yml', 'tflint': 'quality.tflint.hcl'}
-# SCA evidence needs a real manifest for the language; an empty scan is not a clean result.
-SCA_TOOLS = {'osv', 'pip-audit', 'govulncheck'}
-IAC_FILES = {'terraform': ('.tf',), 'dockerfile': ('Dockerfile',), 'yaml': ('.yml', '.yaml'),
-             'shell': ('.sh',)}
-FRAMEWORKS = {'terraform': 'terraform', 'terraform_plan': 'terraform', 'dockerfile': 'dockerfile',
-              'kubernetes': 'yaml', 'openshift': 'yaml', 'github_actions': 'yaml',
-              'serverless': 'yaml', 'cloudformation': 'yaml', 'azurearm': 'yaml',
-              'azure_resource_manager': 'yaml', 'ansible': 'yaml'}
-
-
-def manifest_language(name):
-    """Which ecosystem a scanned manifest belongs to."""
-    lowered = name.lower()
-    if lowered.startswith('requirements') and lowered.endswith('.txt'):
-        return 'python'
-    if lowered in ('pyproject.toml', 'pipfile.lock', 'poetry.lock', 'pdm.lock', 'uv.lock',
-                   'pylock.toml'):
-        return 'python'
-    if lowered in ('package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock'):
-        return 'javascript'
-    if lowered in ('go.mod', 'go.sum'):
-        return 'go'
-    if lowered in ('gradle.lockfile', 'buildscript-gradle.lockfile', 'pom.xml',
-                   'verification-metadata.xml'):
-        return 'kotlin'
-    if lowered in ('plan.json', 'tfplan.json', 'terraform-plan.json'):
-        return 'terraform'
-    return None
-
-
-def file_languages(files):
-    """Languages the tracked tree actually contains, by suffix and Dockerfile name."""
-    found = set()
-    for path in files:
-        p = Path(path)
-        lang = 'dockerfile' if p.name == 'Dockerfile' else EXTENSIONS.get(p.suffix.lower())
-        if lang in LANGUAGES:
-            found.add(lang)
-    return found
-
-
-def file_iac(files):
-    return {lang for lang, suffixes in IAC_FILES.items()
-            if any(Path(p).name == suffixes[0] or p.endswith(suffixes) for p in files)}
 
 
 def lint_config(tool):
@@ -95,7 +54,8 @@ def _static(tool, data):
         raise ValueError('incomplete scan')
     for row in _rows(data, 'results'):
         if tool == 'bandit':
-            yield row['test_id'], row['filename'], (row['line_number'], row['issue_text'], row['code'])
+            code = row['code'].replace('\r\n', '\n')
+            yield row['test_id'], row['filename'], (row['line_number'], row['issue_text'], code)
         else:
             yield row['check_id'], row['path'], (row['start']['line'], row['extra']['message'])
 
@@ -143,7 +103,10 @@ def _lint(tool, data):
         if data.get('Report', {}).get('Error'):
             raise ValueError('golangci-lint error')
         for row in _rows(data, 'Issues', nullable=True):
-            yield row['FromLinter'], row['Pos']['Filename'], (row['Pos']['Line'], row['Text'])
+            rule = row['FromLinter']
+            if rule == 'gosec' and (match := re.match(r'(G\d{3})\b', row['Text'])):
+                rule += '/' + match[1]
+            yield rule, row['Pos']['Filename'], (row['Pos']['Line'], row['Text'])
 
 
 def _checkov(data):
@@ -153,70 +116,42 @@ def _checkov(data):
     for report in reports:
         results = report['results']
         failed = _rows(results, 'failed_checks')
-        if (results.get('parsing_errors') or results.get('skipped_checks') or report['summary']['failed'] != len(failed)):
+        if (results['parsing_errors'] or results['skipped_checks'] or report['summary']['failed'] != len(failed)
+                or report['summary']['passed'] != len(_rows(results, 'passed_checks'))):
             raise ValueError('Checkov skipped or failed parsing resources')
         for row in failed:
-            yield row['check_id'], row['file_path'].lstrip('/'), (row['resource'], row.get('file_line_range'))
+            yield row['check_id'], row['file_path'], (row['resource'], row.get('file_line_range'))
 
 
-def _trivy(data):
-    if not data.get('SchemaVersion') or not data.get('ArtifactName'):
+def _trivy(data, filesystem=False):
+    if not data.get('SchemaVersion') or not data.get('ArtifactName') or (not filesystem and not data.get('Results')):
         raise ValueError('incomplete Trivy response')
-    for result in _rows(data, 'Results', nullable=True) if 'Results' in data else []:
+    for result in _rows(data, 'Results') if 'Results' in data else []:
+        if result.get('ExperimentalModifiedFindings'):
+            raise ValueError('Trivy suppressed findings')
         for key, code in [('Misconfigurations', 'ID'), ('Vulnerabilities', 'VulnerabilityID'), ('Secrets', 'RuleID')]:
             for row in _rows(result, key) if key in result else []:
+                if key == 'Misconfigurations':
+                    if not row.get('ID'):
+                        raise ValueError('missing Trivy check identity')
+                    if row['Status'] == 'PASS':
+                        continue
+                    if row['Status'] != 'FAIL':
+                        raise ValueError('Trivy skipped a check')
                 yield row[code], result['Target'], (row.get('CauseMetadata'), row.get('PkgName'),
                                                     row.get('InstalledVersion'), row.get('Message'))
 
 
-def parse(tool, text, path):
-    if tool == 'govulncheck':
-        return _govuln(text, path)
-    data = json.loads(text)
+def parse(tool, data, path, filesystem=False):
     if tool in ('semgrep', 'bandit'):
         return _static(tool, data)
     if tool in ('golangci', 'tflint'):
         return _lint(tool, data)
     if tool == 'pip-audit':
         return _audit(data, path)
-    return {'osv': _osv, 'checkov': _checkov, 'trivy': _trivy}[tool](data)
-
-
-def covered(tool, payloads, manifests, files):
-    """Languages this tool demonstrably inspected, from its own report plus its targets."""
-    langs = set()
-    if tool == 'osv':
-        for payload in payloads:
-            for source in _rows(payload, 'results', nullable=True):
-                src = source.get('source')
-                if isinstance(src, dict) and isinstance(src.get('path'), str):
-                    lang = manifest_language(Path(src['path']).name)
-                    if lang:
-                        langs.add(lang)
-    elif tool in ('pip-audit', 'govulncheck'):
-        langs |= {lang for lang in (manifest_language(Path(m).name) for m in manifests) if lang}
-    elif tool == 'golangci':
-        if any(Path(m).name == 'go.mod' for m in manifests):
-            langs.add('go')
-    elif tool == 'tflint':
-        if any(p.endswith('.tf') for p in files):
-            langs.add('terraform')
-    elif tool == 'bandit':
-        if any(p.endswith('.py') for p in files):
-            langs.add('python')
-    elif tool == 'semgrep':
-        langs |= file_languages(files)
-    elif tool == 'checkov':
-        for payload in payloads:
-            for report in (payload if isinstance(payload, list) else [payload]):
-                framework = str(report.get('framework') or '').lower()
-                if framework in FRAMEWORKS:
-                    langs.add(FRAMEWORKS[framework])
-        langs |= file_iac(files)
-    elif tool == 'trivy':
-        langs |= file_iac(files)
-        langs |= {lang for lang in (manifest_language(Path(m).name) for m in manifests) if lang}
-    return langs
+    if tool == 'trivy':
+        return _trivy(data, filesystem)
+    return {'osv': _osv, 'checkov': _checkov}[tool](data)
 
 
 def semgrep_rules(run, pin):
@@ -242,9 +177,9 @@ def semgrep_rules(run, pin):
 
 def commands(tool, root, files, run, pins):
     """Yield argv, cwd, manifest for the entire tracked snapshot, including nested modules."""
-    if any(Path(p).name in SUPPRESSION for p in files):
+    if any(Path(p).name.casefold() in SUPPRESSION for p in files):
         raise RuntimeError('untrusted suppression policy in the analyzed tree')
-    plans = [p for p in files if manifest_language(Path(p).name) == 'terraform']
+    plans = [p for p in files if Path(p).name.lower() in PLANS]
     if tool == 'semgrep':
         yield ['semgrep', 'scan', *semgrep_rules(run, pins['semgrep-rules']), '--metrics=off', '--json',
                '--disable-nosem', '--no-git-ignore', '--strict', '.'], root, ''
@@ -254,7 +189,7 @@ def commands(tool, root, files, run, pins):
     elif tool == 'pip-audit':
         manifests = [p for p in files if re.fullmatch(r'requirements.*\.txt', Path(p).name)]
         for path in manifests:
-            yield ['pip-audit', '--strict', '-f', 'json', '--no-deps', '--disable-pip', '-r', path], root, path
+            yield ['pip-audit', '--strict', '-f', 'json', '-r', path], root, path
         if not manifests:
             if 'pyproject.toml' in files:
                 yield ['pip-audit', '--strict', '-f', 'json', '.'], root, 'pyproject.toml'
@@ -262,8 +197,10 @@ def commands(tool, root, files, run, pins):
                 # Nothing to audit is not a clean dependency scan: no manifest means no coverage.
                 yield ['pip-audit', '--strict', '-f', 'json', '-r', os.devnull], root, ''
     elif tool == 'osv':
-        yield ['osv-scanner', 'scan', 'source', '--format=json', '--no-ignore',
-               '--config=' + str(policy_file('osv')), '-r', '.'], root, ''
+        for path in files:
+            if manifest_language(Path(path).name):
+                yield ['osv-scanner', 'scan', 'source', '--format=json', '--no-ignore', '--all-vulns',
+                       '--config=' + str(policy_file('osv')), '-L', path], root, path
     elif tool in ('govulncheck', 'golangci'):
         for path in files:
             if Path(path).name == 'go.mod':
@@ -281,18 +218,27 @@ def commands(tool, root, files, run, pins):
             yield ['checkov', '-f', path, '--framework', 'terraform_plan', '-o', 'json'], root, path
     elif tool == 'trivy':
         ignore = str(policy_file('trivy'))
-        yield ['trivy', 'config', '--format', 'json', '--ignorefile', ignore, '.'], root, ''
-        yield ['trivy', 'fs', '--scanners', 'vuln', '--format', 'json', '--no-progress',
+        config = ['trivy', 'config', '--format', 'json', '--include-non-failures',
+                  '--ignorefile', ignore]
+        yield [*config, '.'], root, ''
+        yield ['trivy', 'fs', '--scanners', 'vuln', '--format', 'json', '--no-progress', '--show-suppressed',
                '--ignorefile', ignore, '.'], root, ''
         for path in plans:
-            yield ['trivy', 'config', '--format', 'json', '--ignorefile', ignore, path], root, path
+            yield [*config, path], root, path
 
 
 def scan(tool, root, files, run, pins, entries):
     results = []
     codes = []
-    payloads = []
+    langs = set()
     manifests = []
+    tracked = set(files)
+    if tool in ('checkov', 'trivy', 'tflint', 'golangci'):
+        for name in files:
+            path = root / name
+            if (path.suffix.lower() in ('.tf', '.go', '.yaml', '.yml', '.sh') or path.name == 'Dockerfile'):
+                if path.is_file() and SKIP.search(path.read_text(encoding='utf-8')):
+                    raise RuntimeError('untrusted inline suppression')
     for argv, cwd, manifest in commands(tool, root, files, run, pins):
         proc = run(argv, cwd, check=False)
         code = proc.returncode
@@ -303,16 +249,36 @@ def scan(tool, root, files, run, pins, entries):
                  'checkov': (0, 1, 2)}.get(tool, (0, 1))
         if code not in valid:
             raise RuntimeError(f'scanner exited {code}')
-        rows = list(parse(tool, proc.stdout, manifest))
+        filesystem = tool == 'trivy' and argv[1] == 'fs'
+        if tool == 'govulncheck':
+            data = {}
+            rows = list(_govuln(proc.stdout, manifest))
+        else:
+            data = json.loads(proc.stdout)
+            rows = list(parse(tool, data, manifest, filesystem))
         if code and not rows:
             raise RuntimeError(f'no verified findings for exit {code}')
-        payloads.append(json.loads(proc.stdout) if tool != 'govulncheck' else {})
-        manifests.append(manifest)
+        if tool == 'osv':
+            osv_evidence(root, manifest, proc.stderr)
+            manifests.append(manifest)
+        elif not filesystem:
+            langs.update(inspected(tool, root, tracked, data, manifest))
         for rule, name, detail in rows:
             path = Path(name.replace('\\', '/'))
             base = root if tool == 'govulncheck' else cwd
+            if tool == 'checkov' and not path.is_relative_to(root):
+                path = Path(path.as_posix().lstrip('/'))
+            if tool in ('checkov', 'trivy') and manifest and path.as_posix() == Path(manifest).name:
+                path = Path(manifest)
             relative = (base / path).resolve().relative_to(root).as_posix()
-            results.append(finding(tool, rule, relative, detail, entries))
+            item = finding(tool, rule, relative, detail, entries)
+            if tool == 'checkov':
+                item['resource'] = detail[0]
+            elif tool == 'trivy' and isinstance(detail[0], dict):
+                item['resource'] = detail[0].get('Resource')
+            results.append(item)
     if not codes:
         raise RuntimeError('no scanner target')
-    return max(codes), results, covered(tool, payloads, manifests, files)
+    if tool == 'osv':
+        langs = sca_languages(manifests, files)
+    return max(codes), results, langs

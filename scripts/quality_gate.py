@@ -7,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from xml.etree.ElementTree import ParseError
 
 import factory_config
 import quality_coverage
@@ -18,13 +17,16 @@ from quality_policy import detect_languages, policy, required_tools
 
 HERE = Path(__file__).resolve().parent
 FAILURES = (OSError, RuntimeError, subprocess.SubprocessError, ValueError, TypeError,
-            KeyError, IndexError, AttributeError, ParseError)
+            KeyError, IndexError, AttributeError)
 
 
 def run(argv, cwd, check=True):
     # Do not expose the worker's credentials to a project's tests or scanners. Tools
     # receive the OS/toolchain environment, not the factory's tokens or live locations.
-    return subprocess.run(argv, cwd=cwd, env=quality_env.build(), stdin=subprocess.DEVNULL,
+    # Checkov searches the user's home after the target and current directory.
+    # Point all three at the disposable root checked for suppression policies.
+    extra = {'HOME': str(cwd), 'USERPROFILE': str(cwd)} if argv[0] == 'checkov' else {}
+    return subprocess.run(argv, cwd=cwd, env=quality_env.build(extra), stdin=subprocess.DEVNULL,
                           capture_output=True, encoding='utf-8', timeout=1800, check=check)
 
 
@@ -73,7 +75,7 @@ def reason(exc):
     return type(exc).__name__
 
 
-def check_tool(name, root, files, q, entries, report):
+def check_tool(name, root, files, q, entries, report, *, comparison_repo=None):
     ci = name == 'sonar' and not q['sonar_url']
     row = {'tool': name, 'mode': 'ci' if ci else 'local', 'exit_code': None,
            'findings': 0, 'status': 'blocked', 'covers': []}
@@ -84,7 +86,7 @@ def check_tool(name, root, files, q, entries, report):
         elif name == 'sonar':
             from quality_sonar import analyze
             if not analyze(root, report['head'], q, report['languages'],
-                           coverage_paths=report['coverage_paths']):
+                           coverage_paths=report['coverage_paths'], comparison_repo=comparison_repo):
                 raise Rejected('SonarQube gate failed')
             row.update(covers=sorted(report['languages']))
         else:
@@ -108,14 +110,22 @@ def check_tool(name, root, files, q, entries, report):
     return row
 
 
-def measure(root, files, report, q, artifacts):
-    """Coverage is only measured for a complete run; tests write into the snapshot."""
-    for language in report['languages']:
+def measure(root, files, report, q, languages, imported=None):
+    """Capture generated reports before running another project's tests."""
+    generated = {}
+    for language in languages:
         if language in q['iac_no_coverage']:
             report['coverage'][language] = 'exempt'
             continue
         try:
-            value, paths = quality_coverage.measure(language, root, files, run, artifacts)
+            value, paths = quality_coverage.measure(language, root, files, run, imported or {})
+            if imported is None:
+                for relative in paths:
+                    source = root / relative
+                    if (source.resolve() != source or relative in files or ',' in relative
+                            or not source.is_file()):
+                        raise RuntimeError('invalid generated coverage path')
+                    generated[relative] = source.read_bytes()
             report['coverage'][language] = value
             report['coverage_paths'][language] = paths
             if value < q['coverage_min']:
@@ -123,6 +133,7 @@ def measure(root, files, report, q, artifacts):
         except FAILURES as exc:
             report['coverage'][language] = None
             report['blockers'].append(f'{language} coverage: {reason(exc)}')
+    return generated
 
 
 def evaluate(repo, root, files, q, only, report):
@@ -139,19 +150,28 @@ def evaluate(repo, root, files, q, only, report):
     # across languages; keep a row per language but count each finding only once.
     rows = {name: check_tool(name, root, files, q, entries, report)
             for name in sorted(selected - {'sonar'})}
+    # Never run the credentialed scanner in a build's checkout. Even a clean git
+    # status can hide an ignored sonar-project.properties or a different commit.
+    imports = {'javascript', 'kotlin'} & set(report['languages'])
     if not partial:
-        head_time = int(git(repo, 'log', '-1', '--format=%ct', report['head']))
-        imported = quality_coverage.import_reports(repo, root, files, head_time)
-        report['coverage_paths'].update(imported)
-        measure(root, files, report, q, imported)
+        generated = measure(root, files, report, q, sorted(set(report['languages']) - imports))
+    clean = root.parent / 'analysis'
+    if not partial or 'sonar' in selected:
+        if snapshot(repo, report['head'], clean) != files or (clean / quality_coverage.IMPORT_DIR).exists():
+            raise RuntimeError('unexpected analysis tree')
+    if not partial:
+        for relative, data in generated.items():
+            with (clean / relative).open('xb') as target:
+                target.write(data)
+        if imports:
+            imported = quality_coverage.import_reports(repo, clean, files, report['head'])
+            measure(clean, files, report, q, sorted(imports), imported)
     if 'sonar' in selected:
-        # Tests can rewrite tracked sources or scanner settings; Sonar must see the
-        # bytes this head contains, not whatever the suite left behind.
-        drift = git(root, 'status', '--porcelain', '--untracked-files=no')
-        if drift:
+        if (git(root, 'rev-parse', 'HEAD') != report['head']
+                or git(root, 'status', '--porcelain', '--untracked-files=no')):
             report['blockers'].append('scan tree changed during analysis')
         else:
-            rows['sonar'] = check_tool('sonar', root, files, q, entries, report)
+            rows['sonar'] = check_tool('sonar', clean, files, q, entries, report, comparison_repo=repo)
     for lang in report['languages']:
         for name in q['tools'][lang]:
             if name not in rows:

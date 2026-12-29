@@ -1,0 +1,114 @@
+"""Scanner evidence is not inferred from the languages requested on the command line."""
+import re
+from pathlib import Path
+
+from quality_policy import EXTENSIONS
+
+FRAMEWORKS = {'terraform': 'terraform', 'dockerfile': 'dockerfile', 'kubernetes': 'yaml',
+              'openshift': 'yaml', 'github_actions': 'yaml', 'serverless': 'yaml',
+              'cloudformation': 'yaml', 'azurearm': 'yaml', 'azure-arm': 'yaml', 'azure_resource_manager': 'yaml',
+              'ansible': 'yaml', 'yaml': 'yaml', 'shell': 'shell', 'bash': 'shell'}
+PLANS = ('plan.json', 'tfplan.json', 'terraform-plan.json')
+LOCKS = {'python': ('pipfile.lock', 'poetry.lock', 'pdm.lock', 'uv.lock', 'pylock.toml'),
+         'javascript': ('package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock'),
+         'go': ('go.mod',),
+         'kotlin': ('gradle.lockfile', 'buildscript-gradle.lockfile', 'pom.xml', 'verification-metadata.xml')}
+
+
+def manifest_language(name):
+    name = name.lower()
+    if name.startswith('requirements') and name.endswith('.txt'):
+        return 'python'
+    return next((lang for lang, locks in LOCKS.items() if name in locks), None)
+
+
+def osv_evidence(root, manifest, text):
+    # v2.8.1 filters clean sources from results (even with --all-packages for
+    # dependency-free Go). One explicit -L invocation must acknowledge this path.
+    paths = re.findall(r'^Scanned (.+) file and found \d+ packages?\s*$', text, re.M)
+    if (len(paths) != 1 or (root / paths[0]).resolve() != (root / manifest).resolve()
+            or re.search(r'(?im)^(?:error|failed|skipped|could not|unable to)\b', text)):
+        raise RuntimeError('OSV did not confirm the requested manifest')
+
+
+def sca_languages(manifests, files):
+    """An unrelated module's lock cannot qualify an unlocked package."""
+    langs = {manifest_language(Path(p).name) for p in manifests} - {None}
+    for path in map(Path, files):
+        if path.name == 'package.json':
+            lang = 'javascript'
+        elif path.name in ('build.gradle', 'build.gradle.kts'):
+            lang = 'kotlin'
+        elif path.name == 'pyproject.toml':
+            lang = 'python'
+        else:
+            continue
+        if not any(manifest_language(Path(p).name) == lang and
+                   (Path(p).parent == path.parent or (lang == 'kotlin' and
+                    Path(p) == path.parent / 'gradle/verification-metadata.xml')) for p in manifests):
+            langs.discard(lang)
+    return langs
+
+
+def _tracked(root, raw, files):
+    """Handle Checkov's leading slash and absolute Windows paths without suffix guesses."""
+    name = raw.replace('\\', '/')
+    path = Path(name)
+    if path.is_absolute() and path.is_relative_to(root):
+        path = path.relative_to(root)
+    else:
+        path = Path(name.lstrip('/'))
+    return path.as_posix() if path.as_posix() in files else None
+
+
+def _language(path):
+    if path:
+        return 'dockerfile' if Path(path).name == 'Dockerfile' else EXTENSIONS.get(Path(path).suffix.lower())
+    return None
+
+
+def _iac_targets(tool, data):
+    if tool == 'checkov':
+        for report in data if isinstance(data, list) else [data]:
+            kind = report['check_type'].lower()
+            for key in ('passed_checks', 'failed_checks'):
+                for row in report['results'][key]:
+                    if not row.get('check_id'):
+                        raise ValueError('missing Checkov check identity')
+                    yield kind, row['file_path']
+    else:
+        for row in data['Results']:
+            if row.get('Misconfigurations'):
+                yield row['Type'].lower(), row['Target']
+
+
+def inspected(tool, root, files, data, manifest):
+    """Return languages backed by actual scan paths. Plans never qualify source scans."""
+    langs = set()
+    if tool == 'semgrep':
+        for name in data['paths']['scanned']:
+            langs.add(_language(_tracked(root, name, files)))
+    elif tool == 'bandit':
+        for name in data['metrics']:
+            if _language(_tracked(root, name, files)) == 'python':
+                langs.add('python')
+    elif tool in ('checkov', 'trivy'):
+        plan_type = 'terraform_plan' if tool == 'checkov' else 'terraformplan'
+        found = False
+        for kind, raw in _iac_targets(tool, data):
+            path = _tracked(root, raw, files)
+            if manifest:
+                # A single-file invocation may report a basename relative to its own root.
+                if kind == plan_type and (path == manifest or raw.lstrip('/') == Path(manifest).name):
+                    found = True
+            elif path and kind in FRAMEWORKS and FRAMEWORKS[kind] == _language(path):
+                langs.add(FRAMEWORKS[kind])
+        if manifest and not found:
+            raise RuntimeError(f'{tool} did not inspect the requested plan')
+    elif tool in ('golangci', 'govulncheck') and Path(manifest).name == 'go.mod':
+        langs.add('go')
+    elif tool == 'tflint':
+        langs.add('terraform')
+    elif tool == 'pip-audit' and manifest:
+        langs.add('python')
+    return langs - {None}

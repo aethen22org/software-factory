@@ -26,7 +26,10 @@ wrong checkout or unexpected local changes: preserve work and report blocked.
 3. Before declaring success, run the trusted factory `python scripts/quality_gate.py
    --repo-path <target> --head <full pushed oid> --key <repo#issue> --attempt <attempt>`
    for every detected language, never `--only`. Use the approved factory config, not
-   a product's config. Wait for the head's `sonar` job if CI provides analysis.
+   a product's config. For LCOV and JaCoCo/Kover use the trusted build's fresh
+   untracked reports and `<report>.factory` head/digest sidecars described in
+   `docs/QUALITY-GATES.md`. Never stamp a pre-existing artifact retroactively.
+   Wait for the head's `sonar` job if CI provides analysis.
    Post the generated `Factory quality: <status> N=<oid>` issue comment unchanged,
    including `Factory head`, languages, coverage, tools, exceptions, commands, risks
    and the final bot marker. Read back the exact comment ID, author, timestamps and

@@ -10,7 +10,9 @@ ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / 'scripts/quality_gate.py'
 FIXTURES = ROOT / 'tests/fixtures'
 sys.path.insert(0, str(ROOT / 'scripts'))
+import quality_gate as gate  # noqa: E402
 from quality_tools import LINT_CONFIGS, SUPPRESSION  # noqa: E402
+sys.path.pop(0)
 
 
 def command(root, *argv):
@@ -27,7 +29,7 @@ def trusted_setup(root):
             raise RuntimeError(f'untrusted suppression policy in fixture: {path.name}')
 
 
-def verify(root, tools, expected):
+def verify(root, tools, expected=None):
     trusted_setup(root)
     command(root, 'git', 'add', '--all')
     command(root, 'git', '-c', 'user.name=CI', '-c', 'user.email=ci@example.invalid',
@@ -38,29 +40,84 @@ def verify(root, tools, expected):
                            '--json-out', str(report)], cwd=ROOT).returncode
     data = json.loads(report.read_text(encoding='utf-8'))
     rows = {r['tool']: r['status'] for r in data['tools']}
-    target = {'ok': 'pass', 'fail': 'fail', 'blocked': 'blocked'}[expected]
-    if (code != {'ok': 0, 'fail': 1, 'blocked': 2}[expected] or data['status'] != expected
-            or rows != dict.fromkeys(tools, target)):
+    # A corrected single control can still fail unrelated checks. Missing evidence
+    # or a blocked run is never a successful correction.
+    if (code not in (0, 1) or data['status'] != ('ok' if code == 0 else 'fail')
+            or set(rows) != set(tools) or not set(rows.values()) <= {'pass', 'fail'}
+            or (expected and (data['status'] != expected
+                              or rows != dict.fromkeys(tools, 'pass' if expected == 'ok' else 'fail')))):
         raise RuntimeError(f'{tools}: expected {expected}, got {rows}: {data["blockers"]}, {data["failures"]}')
-    print(expected, rows, data['coverage'])
+    print(data['status'], rows, data['coverage'])
+    return data['findings']
+
+
+def expect(rows, tool, rule, path, resource=None, *, present=True):
+    matches = [r for r in rows if r['tool'] == tool and r['path'] == path and not r['exception']
+               and r['rule'].removeprefix('AVD-') == rule
+               and (resource is None or r.get('resource') == resource)]
+    if bool(matches) != present:
+        raise RuntimeError(f'{tool}: expected {rule} on {path} {resource} present={present}')
+    print(tool, rule, path, resource, 'detected' if present else 'corrected')
 
 
 def go(root):
+    q = gate.policy(gate.factory_config.parse_config(ROOT / 'config.yaml'))
+    value, _ = gate.quality_coverage.measure('go', root, ['go.mod'], gate.run, {})
+    if value < q['coverage_min']:
+        raise RuntimeError(f'Go statement coverage too low: {value}')
+    print('Go statement coverage:', value)
+    (root / 'coverage.out').unlink()
     verify(root, ['golangci', 'govulncheck', 'osv'], 'ok')
     bad = root / 'negative.go'
     shutil.copyfile(root / 'dirty.go.txt', bad)
-    verify(root, ['golangci'], 'fail')
+    expect(verify(root, ['golangci'], 'fail'), 'golangci', 'gosec/G302', bad.name)
     bad.unlink()
     shutil.copyfile(root / 'vulnerable.mod.txt', root / 'go.mod')
     command(root, 'go', 'mod', 'download')
-    verify(root, ['govulncheck', 'osv'], 'fail')
+    rows = verify(root, ['govulncheck', 'osv'], 'fail')
+    for tool in ('govulncheck', 'osv'):
+        expect(rows, tool, 'GO-2022-1059', 'go.mod')
+
+    def offline(argv, cwd, **kw):
+        return gate.run([*argv, '-db=http://127.0.0.1:1'], cwd, **kw)
+
+    try:
+        gate.quality_tools.scan('govulncheck', root, ['go.mod'], offline, q['tool_versions'], {})
+    except RuntimeError as error:
+        if 'database or network unavailable' not in str(error):
+            raise
+        print('govulncheck unavailable DB: blocked')
+    else:
+        raise RuntimeError('unreachable DB was not blocked')
 
 
 def terraform(root):
     tools = ['tflint', 'checkov', 'trivy']
     verify(root, tools, 'ok')
-    shutil.copyfile(root / 'dirty.tf.txt', root / 'negative.tf')
-    verify(root, tools, 'fail')
+    negative = root / 'negative.tf'
+    ingress, bucket = (root / 'dirty.tf.txt').read_text().split('\n\n')
+    negative.write_text(ingress + '\n')
+    rows = verify(root, tools, 'fail')
+    expect(rows, 'tflint', 'aws_security_group_inline_rules', negative.name)
+    negative.write_text(ingress.replace('0.0.0.0/0', '10.0.0.0/24') + '\n')
+    corrected = verify(root, tools)
+    # The plugin also flags PRIVATE inline ingress. This proves it ran, not that
+    # it detected a public CIDR. Keep the two security checks independent.
+    expect(corrected, 'tflint', 'aws_security_group_inline_rules', negative.name)
+    for tool, rule in [('checkov', 'CKV_AWS_24'), ('trivy', 'AWS-0107')]:
+        expect(rows, tool, rule, negative.name, 'aws_security_group.wide')
+        expect(corrected, tool, rule, negative.name, present=False)
+
+    negative.write_text(bucket)
+    rows = verify(root, ['checkov', 'trivy'], 'fail')
+    negative.write_text(bucket + (root / 'encryption.tf.txt').read_text())
+    corrected = verify(root, ['checkov', 'trivy'])
+    # Checkov 3.4.18 assumes default SSE-S3 for CKV_AWS_19, not KMS.
+    for tool, rule in [('checkov', 'CKV_AWS_145'), ('trivy', 'AWS-0088')]:
+        expect(rows, tool, rule, negative.name, 'aws_s3_bucket.unencrypted')
+        expect(corrected, tool, rule, negative.name, present=False)
+    negative.unlink()
+    verify(root, tools, 'ok')
 
 
 def python(root):

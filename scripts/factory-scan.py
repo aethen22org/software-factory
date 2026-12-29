@@ -1642,6 +1642,10 @@ def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=Non
                 return True
         return False
     if stage == "coding":
+        if "quality" in cfg:
+            comments = issue_comments if strict else _UNREAD
+            delivery = _coding_delivery(cfg, repo, num, entry, comments)
+            return not strict if delivery is None else bool(delivery)
         branch = entry.get("branch") or f"factory-{repo.rsplit('/', 1)[-1]}-{num}"
         ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "open",
                        "--json", "headRefName"])
@@ -2246,6 +2250,21 @@ def rerun_delivered(cfg, repo, num, stage, labels, entry, comments=_UNREAD):
                 return True
         return False
     if stage == "coding":
+        if "quality" in cfg:
+            proof = entry.get("rerun_proof") or {}
+            signal = entry.get("rerun_signal_id")
+            attempt = entry.get("rerun_attempt")
+            if (signal and proof.get("kind") == "quality" and proof.get("signal_id") == signal
+                    and proof.get("attempt") == attempt and _oid(proof.get("head"))):
+                # This consumes only the operator command, never evidence for a later head.
+                return True
+            delivery = _coding_delivery(cfg, repo, num, entry, comments)
+            if not delivery:
+                return delivery
+            if signal and attempt:
+                entry["rerun_proof"] = {"kind": "quality", "stage": stage, "signal_id": signal,
+                                        "attempt": attempt, "head": delivery}
+            return True
         branch = entry.get("branch") or f"factory-{repo.rsplit('/', 1)[-1]}-{num}"
         ok, prs = run(["gh", "pr", "list", "--repo", repo, "--state", "open",
                        "--json", "headRefName"])
@@ -2296,8 +2315,6 @@ def _capture_rerun_proof(entry, stage, repo, num, labels):
             entry["rerun_proof"] = {"kind": "comment", "attempt": attempt, "stage": stage,
                                     "signal_id": signal,
                                     "comment_id": comment[len(prefix):]}
-    elif stage == "coding" and entry.get("branch"):
-        entry["rerun_proof"] = {"kind": "branch", "attempt": attempt, "branch": entry["branch"]}
     elif stage == "triage" and "factory:awaiting-approval" in (labels or []):
         entry["rerun_proof"] = {"kind": "labels", "attempt": attempt}
 
@@ -2726,7 +2743,8 @@ def _next_review(cfg, entry, snapshot, comments):
             receipt = re.fullmatch(rf"Factory repair: H={repair['H']} B=(\w+) N=(\w+)", lines[0])
             if (receipt and _oid(receipt[1]) and _oid(receipt[2]) and receipt[2] != repair["H"]
                     and lines[1].startswith("Tests passed: ")):
-                next_action = "coding-delivered->review"
+                # A repair proves the rewrite, not a coding delivery on the new tip.
+                next_action = "none" if "quality" in cfg else "coding-delivered->review"
                 upstream = created
             continue
         receipt = re.fullmatch(r"Factory (coding|review|adversary): N=(\w+)", lines[0])
@@ -2747,9 +2765,10 @@ def _next_review(cfg, entry, snapshot, comments):
                 or lines[1] != f"Attempt {attempt}: PR #{pr}"):
             continue
         if stage == "coding":
-            # Once review has started, a follow-up push needs review again, not a
-            # duplicate coding run. A new coding launch clears both downstream clocks.
-            if repair or (tip != head and "review" not in runs):
+            if "quality" in cfg:
+                if tip != head or (repair and (not upstream or started < upstream)):
+                    continue
+            elif repair or (tip != head and "review" not in runs):
                 continue
             next_action = "coding-delivered->review"
         elif (not upstream or started < upstream or tip != head or run.get("head") not in (None, head)
@@ -2825,26 +2844,55 @@ def pr_checks(cfg, repo, pr, passed_jobs=None):
     return True, "pass"
 
 
+def _coding_delivery(cfg, repo, num, entry, comments):
+    """An existing branch is not delivery. Return the qualified tip, False or unreadable."""
+    snapshot = {}
+    ok, pr, merged = pr_for_issue(cfg, repo, num, entry, snapshot)
+    if not ok:
+        return None
+    if merged or not _open_identity(snapshot, repo, num):
+        return False
+    if comments is _UNREAD:
+        comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
+    head = snapshot["headRefOid"]
+    error = _quality_check(cfg, repo, num, entry, pr, head, comments, "coding")
+    if not isinstance(comments, list) or "unreadable" in error:
+        return None
+    return False if error else head
+
+
 def _quality_receipt(cfg, entry, pr, head, comments):
-    """Use one complete, unedited worker report. Never splice in an earlier green line."""
-    run_info = (entry.get("review_runs") or {}).get("coding") or {}
-    started = _utc(run_info.get("started")) or _utc(entry.get("run_started_at"))
-    if not started or run_info.get("pr") not in (None, pr) or not isinstance(comments, list):
+    """Bind the quality post to the delivery, not the pre-push tip or another run's clock."""
+    runs = entry.get("review_runs") or {}
+    run_info = runs.get("coding") or {}
+    started = _utc(run_info.get("started"))
+    attempt = stage_attempt(entry, "coding")
+    end = _utc(run_window_end(entry))
+    if (not started or not end or attempt < 1 or run_info.get("pr") not in (None, pr)
+            or not isinstance(comments, list)):
         raise ValueError("unreadable coding window or comments")
+    review_start = _utc((runs.get("review") or {}).get("started"))
+    delivered = False
     selected = None
     for row in comments:
         if not isinstance(row, dict) or not isinstance(row.get("user"), dict):
             raise ValueError("unreadable comments")
         body = row.get("body")
-        if not isinstance(body, str) or not body.startswith("Factory quality:"):
+        if not isinstance(body, str) or not body.startswith(("Factory quality:", "Factory coding:")):
             continue
         if not same_login(row["user"].get("login"), factory_config.worker_login(cfg)):
             continue
         at = _utc(row.get("created_at"))
-        if (not at or not started < at <= _utc(run_window_end(entry)) or row.get("updated_at") != row.get("created_at")
+        if (not at or not started < at <= end or row.get("updated_at") != row.get("created_at")
                 or not _parsable_report(body)):
             continue
         lines = body.rstrip().splitlines()
+        if lines[0].startswith("Factory coding:"):
+            if len(lines) >= 4 and lines[1] == f"Attempt {attempt}: PR #{pr}":
+                delivered = (lines[0] == f"Factory coding: N={head}" and selected is not None
+                             and selected[2] <= at and (not review_start or at <= review_start)
+                             and any(s.strip() for s in lines[2:-1]))
+            continue
         match = _QUALITY_LINE.fullmatch(lines[0])
         if not match or match[2] != head:
             continue
@@ -2852,11 +2900,14 @@ def _quality_receipt(cfg, entry, pr, head, comments):
         if (len(lines) < 8 or lines[1] != f"Factory head: {head}" or not any(s.strip() for s in lines[6:-1])
                 or any(s.strip().startswith(headers) for s in lines[6:-1])):
             raise ValueError("ambiguous receipt")
-        selected = match[1], lines
+        selected = match[1], lines, at
+        delivered = False
     if not selected:
         raise ValueError("missing current receipt")
     if selected[0] != "ok":
         raise ValueError(f"receipt {selected[0]}")
+    if not delivered:
+        raise ValueError("missing coding delivery for qualified head")
     return selected[1]
 
 
@@ -3131,6 +3182,9 @@ def _review_gate(cfg, repo, num, labels, entry, phase, snapshot=None, comments=N
         # The shared comments read failed: _next_review reports 'none', so readiness would be
         # withheld without recording the quality failure the spec requires (#53 review F17).
         _quality_check(cfg, repo, num, entry, pr, snapshot.get("headRefOid"), None, "review")
+        return "none", None, None
+    if (action == "coding-delivered->review" and "quality" in cfg
+            and _quality_check(cfg, repo, num, entry, pr, head, comments, "coding")):
         return "none", None, None
     if action or handoff:
         return action or "none", stage_from_action(action) or None, None
@@ -3514,7 +3568,9 @@ def _handoff_current(cfg, item, led):
     ok, pr, merged = pr_for_issue(cfg, repo, num, entry, snapshot, with_reviews=True)
     return (ok and not merged and item["phase"] == "review" and pr == item.get("pr")
             and _open_identity(snapshot, repo, num) and snapshot["headRefOid"] == item.get("head")
-            and not _conflicting(snapshot) and _next_review(cfg, entry, snapshot, comments) == action)
+            and not _conflicting(snapshot) and _next_review(cfg, entry, snapshot, comments) == action
+            and (action != "coding-delivered->review" or "quality" not in cfg
+                 or not _quality_check(cfg, repo, num, entry, pr, item["head"], comments, "coding")))
 
 
 def launch_pending(cfg, key, action):

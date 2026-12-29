@@ -38,11 +38,20 @@ def status_result(result, rules):
     """Every configured condition must be measured and green, overall and on new code."""
     if result['status'] == 'ERROR':
         return False
-    evaluated = {row['metricKey']: row['status'] for row in result['conditions']}
-    if result.get('ignoredConditions') or set(rules) - set(evaluated) or any(
-            evaluated[key] not in ('OK', 'ERROR') for key in rules):
+    period = result.get('period') or {}
+    evaluated = {row['metricKey']: row for row in result['conditions']}
+    if (result['status'] != 'OK' or result.get('ignoredConditions') or set(evaluated) != set(rules)
+            or period.get('mode') != 'PREVIOUS_VERSION' or not period.get('date')
+            or any(row['status'] not in ('OK', 'ERROR') for row in evaluated.values())):
         raise RuntimeError('incomplete Sonar evidence')
-    return all(evaluated[key] == 'OK' for key in rules)
+    for key in ('coverage', 'new_coverage'):
+        if key in rules:
+            value = float(evaluated[key]['actualValue'])
+            if not 0 <= value <= 100:
+                raise RuntimeError('invalid Sonar coverage')
+            if value < rules[key][1]:
+                return False
+    return all(row['status'] == 'OK' for row in evaluated.values())
 
 
 class Server:
@@ -98,6 +107,8 @@ class Server:
         gate = 'Factory strict ' + ('coverage' if 'coverage' in rules else 'IaC')
         if not any(row['key'] == project for row in self.api('projects/search', projects=project)['components']):
             self.api('projects/create', True, project=project, name=project)
+        self.api('new_code_periods/set', True, project=project, type='PREVIOUS_VERSION')
+        self.api('settings/set', True, component=project, key='sonar.qualitygate.ignoreSmallChanges', value='false')
         for lang in sorted(languages):
             for key in PROFILES.get(lang, ()):
                 self.api('qualityprofiles/add_project', True, project=project, language=key, qualityProfile='Sonar way')
@@ -128,6 +139,14 @@ class Server:
         if self.api('qualitygates/get_by_project', project=project)['qualityGate']['name'] != gate:
             raise RuntimeError('Sonar project gate mismatch')
 
+    def measured_lines(self, project, coverage):
+        keys = ['new_lines', 'new_lines_to_cover'] if coverage else ['new_lines']
+        component = self.api('measures/component', component=project, metricKeys=','.join(keys))['component']
+        values = {row['metric']: int(row['period']['value']) for row in component['measures']}
+        if component['key'] != project or any(values.get(k, 0) <= 0 for k in keys):
+            raise RuntimeError('missing measured new lines')
+        return values
+
     def result(self, task_id, project):
         for _ in range(150):
             task = self.api('ce/task', id=task_id)['task']
@@ -141,36 +160,43 @@ class Server:
         raise RuntimeError('Sonar compute timeout')
 
 
+def command(argv, cwd, *, token=None, check=True):
+    return subprocess.run(argv, cwd=cwd, env=quality_env.build({'SONAR_TOKEN': token}), check=check,
+                          stdin=subprocess.DEVNULL, capture_output=True, encoding='utf-8', timeout=1200)
+
+
 def scan(server, token, root, sha, project, options):
     """Run the scanner with a restricted environment and verify what it reported."""
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp, 'task.txt')
-        args = ['sonar-scanner', '-Dsonar.host.url=' + server.url, '-Dsonar.projectKey=' + project,
-                '-Dsonar.scm.revision=' + sha, '-Dsonar.scanner.metadataFilePath=' + str(report), *options]
-        subprocess.run(args, cwd=root, env=quality_env.build({'SONAR_TOKEN': token}), check=True,
-                       stdin=subprocess.DEVNULL, capture_output=True, timeout=1200)
+        # Without blame, Community Build carries forward unchanged line dates from
+        # the previous analysis and dates changed lines at analysis time. Actual
+        # commit timestamps can predate both analyses of an already-pushed branch.
+        args = ['-Dsonar.host.url=' + server.url, '-Dsonar.projectKey=' + project,
+                '-Dsonar.scm.disabled=true', '-Dsonar.scm.revision=' + sha,
+                '-Dsonar.projectVersion=' + sha, '-Dsonar.scanner.metadataFilePath=' + str(report), *options]
+        command(quality_env.sonar_command(args, root), root, token=token)
         metadata = dict(line.split('=', 1) for line in report.read_text(encoding='utf-8').splitlines())
     if metadata['projectKey'] != project or metadata['serverUrl'].rstrip('/') != server.url:
         raise RuntimeError('Sonar scanner identity changed')
     return server.result(metadata['ceTaskId'], project)
 
 
-def reference(server, token, root, sha, project, options):
+def reference(server, token, root, sha, project):
     """A first analysis establishes the new-code comparison period the gate needs."""
     with tempfile.TemporaryDirectory(prefix='factory-quality-base-') as tmp:
         tree = Path(tmp, 'src')
-        subprocess.run(['git', 'clone', '--quiet', '--no-checkout', '--no-hardlinks', '--',
-                        str(root), str(tree)], env=quality_env.build(), check=True,
-                       stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
-        subprocess.run(['git', 'checkout', '--quiet', '--detach', sha], cwd=tree,
-                       env=quality_env.build(), check=True, stdin=subprocess.DEVNULL,
-                       capture_output=True, timeout=300)
+        command(['git', 'clone', '--quiet', '--no-checkout', '--no-hardlinks', '--', str(root), str(tree)], root)
+        command(['git', 'checkout', '--quiet', '--detach', sha], tree)
+        options = [] if (tree / 'sonar-project.properties').is_file() else ['-Dsonar.sources=.']
         scan(server, token, tree, sha, project, options)
 
 
-def execute(server, token, root, sha, project, rules, languages, options):
-    server.configure(project, rules, languages)
-    return status_result(scan(server, token, root, sha, project, options), rules)
+def execute(server, token, root, sha, project, rules, options):
+    if not status_result(scan(server, token, root, sha, project, options), rules):
+        return False
+    server.measured_lines(project, 'coverage' in rules)
+    return True
 
 
 def coverage_options(paths):
@@ -189,14 +215,44 @@ def coverage_options(paths):
 
 def base_commit(root):
     for ref in BASE_REFS:
-        result = subprocess.run(['git', 'merge-base', ref, 'HEAD'], cwd=root, env=quality_env.build(),
-                                capture_output=True, encoding='utf-8', timeout=120)
+        result = command(['git', 'merge-base', ref, 'HEAD'], root, check=False)
         if result.returncode == 0 and re.fullmatch('[a-f0-9]{40}', result.stdout.strip()):
             return result.stdout.strip()
     raise RuntimeError('no new-code comparison period')
 
 
-def analyze(root, head, q, languages, *, smoke=False, coverage_paths=None):
+def coverage_canary(server, token, project, q, base, head):
+    """Use real coverage data: only the newly added function changes test coverage."""
+    rules = conditions(q, True)
+    server.configure(project, rules, ['python'])
+    with tempfile.TemporaryDirectory(prefix='factory-quality-canary-') as tmp:
+        tree = Path(tmp)
+        source = tree / 'sample.py'
+        source.write_text('def describe(values):\n    smallest = min(values)\n    largest = max(values)\n'
+                          '    span = largest - smallest\n    count = len(values)\n    total = sum(values)\n'
+                          '    mean = total / count\n    return mean, span\n', encoding='utf-8')
+        options = ['-Dsonar.sources=sample.py']
+        scan(server, token, tree, base, project, options)
+        with source.open('a', encoding='utf-8') as out:
+            out.write('\n\ndef double(value):\n    return value * 2\n')
+        for covered in (False, True):
+            exercise = 'import sample\nsample.describe([1, 2, 3])\n'
+            (tree / 'exercise.py').write_text(exercise + ('sample.double(4)\n' if covered else ''), encoding='utf-8')
+            command([sys.executable, '-m', 'coverage', 'run', 'exercise.py'], tree)
+            command([sys.executable, '-m', 'coverage', 'xml', '--include=sample.py'], tree)
+            result = scan(server, token, tree, head, project, options + ['-Dsonar.python.coverage.reportPaths=coverage.xml'])
+            lines = server.measured_lines(project, True)
+            rows = {r['metricKey']: r for r in result['conditions']}
+            if (rows['coverage']['status'] != 'OK' or float(rows['coverage']['actualValue']) < rules['coverage'][1]
+                    or rows['new_coverage']['status'] != ('OK' if covered else 'ERROR')
+                    or (float(rows['new_coverage']['actualValue']) >= rules['new_coverage'][1]) != covered
+                    or result['status'] != ('OK' if covered else 'ERROR') or result.get('ignoredConditions')
+                    or status_result(result, rules) != covered):
+                raise RuntimeError('new-code coverage canary mismatch')
+            print('Coverage canary:', result['status'], lines, rows['new_coverage']['actualValue'])
+
+
+def analyze(root, head, q, languages, *, smoke=False, coverage_paths=None, comparison_repo=None):
     token = os.environ.get(q['sonar_token_env'], '')
     server = Server(q['sonar_url'], token)
     server.wait()
@@ -205,35 +261,26 @@ def analyze(root, head, q, languages, *, smoke=False, coverage_paths=None):
             raise RuntimeError('missing Sonar token')
         token = server.bootstrap()
     options = coverage_options(coverage_paths or {})
-    if not (root / 'sonar-project.properties').is_file() and not options:
-        options = ['-Dsonar.sources=.']
-    project = 'factory-' + head
-    if smoke:
-        # A deliberately dirty tree must be rejected by the gate, not by a scanner crash.
-        canary_rules = conditions(q, False)
-        with tempfile.TemporaryDirectory(prefix='factory-quality-canary-') as tmp:
-            tree = Path(tmp)
-            Path(tree, 'clean.py').write_text('def example():\n    return 1\n', encoding='utf-8')
-            server.configure(project + '-canary', canary_rules, ['python'])
-            scan(server, token, tree, head, project + '-canary', ['-Dsonar.sources=.'])
-            Path(tree, 'dirty.py').write_text('def example():\n    return 1\n    return 2\n', encoding='utf-8')
-            if execute(server, token, tree, head, project + '-canary', canary_rules, ['python'],
-                       ['-Dsonar.sources=.']):
-                raise RuntimeError('dirty Sonar canary passed')
-            print('Dirty canary: rejected by quality gate')
-    rules = conditions(q, bool(set(languages) - IAC))
-    base = base_commit(root)
+    if not (root / 'sonar-project.properties').is_file():
+        options.append('-Dsonar.sources=.')
+    base = base_commit(comparison_repo or root)
     if base == head:
         raise RuntimeError('no new-code comparison period')
-    reference(server, token, root, base, project, options)
-    return execute(server, token, root, head, project, rules, languages, options)
+    # Isolate a rerun of the same head from the previous pair of analyses.
+    project = 'factory-' + head + '-' + secrets.token_hex(6)
+    if smoke:
+        coverage_canary(server, token, project + '-canary', q, base, head)
+    rules = conditions(q, bool(set(languages) - IAC))
+    server.configure(project, rules, languages)
+    reference(server, token, root, base, project)
+    return execute(server, token, root, head, project, rules, options)
 
 
 def main():
     root = Path.cwd()
     cfg = factory_config.parse_config(root / 'config.yaml')
     cfg['quality']['sonar_url'] = 'http://127.0.0.1:9000'
-    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+    head = command(['git', 'rev-parse', 'HEAD'], root).stdout.strip()
     if not re.fullmatch('[a-f0-9]{40}', head) or head != os.environ.get('FACTORY_EXPECTED_HEAD'):
         raise RuntimeError('CI checkout is not the event head')
     if not analyze(root, head, policy(cfg), ['python', 'go', 'terraform', 'yaml'], smoke=True):

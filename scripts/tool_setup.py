@@ -12,6 +12,7 @@ import zipfile
 from pathlib import Path
 
 import factory_config
+import quality_env
 from quality_policy import policy
 
 HERE = Path(__file__).resolve().parent
@@ -49,7 +50,9 @@ def probe(name, pin, base):
     cmd = {'go': ['go', 'version'], 'govulncheck': ['govulncheck', '-version'],
            'tflint-aws': ['tflint', '--version', '--config', str(HERE / 'quality.tflint.hcl')],
            'golangci-lint': ['golangci-lint', 'version']}.get(name, [name, '--version'])
-    result = call(cmd)
+    if name == 'sonar-scanner':
+        cmd = quality_env.sonar_command(['--version'], Path.cwd())
+    result = call(cmd, env=quality_env.build())
     text = result.stdout + '\n' + result.stderr
     if name == 'tflint-aws':
         text = '\n'.join(line for line in text.splitlines() if 'aws' in line.lower())
@@ -63,7 +66,7 @@ def inventory(pins, state):
             status = 'ok' if probe(key, pin, state / 'tools') else 'mismatch'
         except FileNotFoundError:
             status = 'missing'
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, ValueError, subprocess.SubprocessError):
             status = 'unavailable'
         result[key] = {'expected': pin, 'status': status}
     state.mkdir(parents=True, exist_ok=True)
