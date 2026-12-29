@@ -2,11 +2,13 @@
 import json
 import os
 import re
+import tomllib
 from collections import Counter
 from pathlib import Path
 
 from quality_exceptions import finding
-from quality_targets import PLANS, inspected, manifest_language, osv_evidence, sca_languages
+from quality_targets import (PLANS, check_pins, inspected, manifest_language, osv_evidence,
+                             requirements_file, sca_languages)
 
 HERE = Path(__file__).resolve().parent
 DB_ERROR = re.compile(r'(?i)unreachable|connection (?:refused|reset)|timed? out|timeout|'
@@ -207,20 +209,23 @@ def commands(tool, root, files, run, pins):
         yield ['bandit', '-q', '--ignore-nosec', '-r', '-f', 'json',
                'scripts' if (root / 'scripts').is_dir() else '.'], root, ''
     elif tool == 'pip-audit':
-        manifests = [p for p in files if re.fullmatch(r'requirements.*\.txt', Path(p).name)]
-        for path in manifests:
-            yield ['pip-audit', '--strict', '-f', 'json', '-r', path], root, path
-        if not manifests:
-            if 'pyproject.toml' in files:
-                yield ['pip-audit', '--strict', '-f', 'json', '.'], root, 'pyproject.toml'
-            else:
-                # Nothing to audit is not a clean dependency scan: no manifest means no coverage.
-                yield ['pip-audit', '--strict', '-f', 'json', '-r', os.devnull], root, ''
+        audit = ['pip-audit', '--strict', '-f', 'json']
+        for path in files:
+            if requirements_file(path):
+                yield [*audit, '-r', path], root, path
+            elif Path(path).name == 'pyproject.toml':
+                # Tool-only TOML is not a project. A requirements file elsewhere
+                # must not suppress the audit of a project in this directory.
+                with (root / path).open('rb') as stream:
+                    if 'project' not in tomllib.load(stream):
+                        continue
+                yield [*audit, '--', str(Path(path).parent)], root, path
     elif tool == 'osv':
         for path in files:
             if manifest_language(Path(path).name):
+                inventory = ['--all-packages'] if requirements_file(path) else []
                 yield ['osv-scanner', 'scan', 'source', '--format=json', '--no-ignore', '--all-vulns',
-                       '--config=' + str(policy_file('osv')), '-L', path], root, path
+                       *inventory, '--config=' + str(policy_file('osv')), '-L', path], root, path
     elif tool in ('govulncheck', 'golangci'):
         for path in files:
             if Path(path).name == 'go.mod':
@@ -279,6 +284,8 @@ def scan(tool, root, files, run, pins, entries):
             rows = list(parse(tool, data, manifest, filesystem))
         if code and not rows:
             raise RuntimeError(f'no verified findings for exit {code}')
+        if tool in ('osv', 'pip-audit') and requirements_file(manifest):
+            check_pins(tool, root, manifest, data)
         if tool == 'osv':
             osv_evidence(root, manifest, proc.stderr)
             manifests.append(manifest)

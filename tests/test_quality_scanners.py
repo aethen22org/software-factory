@@ -10,10 +10,26 @@ from unittest import mock
 
 from tests.test_quality_gate import CFG, ROOT, exceptions, gate, tools
 from tests.test_quality_provisioning import measured_conditions, sonar
+from tests import quality_fixtures
 from tests.quality_fixtures import expect
 
 
 class CanaryEvidenceTest(unittest.TestCase):
+    def test_python_canary_needs_the_expected_advisory_from_both_scanners(self):
+        findings = [dict(tool=tool, path='requirements.txt', rule='PYSEC-2018-28', exception=None)
+                    for tool in ('osv', 'pip-audit')]
+        for missing in ('osv', 'pip-audit', None):
+            rows = [dict(row, rule='unrelated') if row['tool'] == missing else row for row in findings]
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(quality_fixtures, 'verify', return_value=rows), mock.patch('builtins.print'):
+                root = Path(tmp)
+                shutil.copyfile(ROOT / 'tests/fixtures/python/vulnerable.txt', root / 'vulnerable.txt')
+                if missing:
+                    with self.assertRaisesRegex(RuntimeError, 'PYSEC-2018-28'):
+                        quality_fixtures.python(root)
+                else:
+                    quality_fixtures.python(root)
+
     def test_exact_rule_and_resource_not_just_any_failure(self):
         row = dict(tool='trivy', rule='AVD-AWS-0107', resource='aws_security_group.wide',
                    path='negative.tf', exception=None)
@@ -98,6 +114,7 @@ class ScannerIntegrationTest(unittest.TestCase):
             self.assertEqual(inspected, {'go', 'python'})
             self.assertEqual({row['path'] for row in rows}, {'go.mod', 'requirements.txt'})
             self.assertIn('GO-2022-1059', {row['rule'] for row in rows})
+            expect(rows, 'osv', 'PYSEC-2018-28', 'requirements.txt')
 
     @unittest.skipUnless(os.environ.get('FACTORY_TEST_BANDIT'), 'requires the pinned Bandit module')
     def test_real_bandit_matches_the_current_registry(self):

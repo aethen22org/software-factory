@@ -14,7 +14,9 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 import factory_config
+import quality_coverage
 import quality_env
+from quality_gate import snapshot
 from quality_policy import IAC, policy
 
 PROFILES = {'python': ('py',), 'javascript': ('js', 'ts'), 'go': ('go',), 'kotlin': ('kotlin',),
@@ -292,15 +294,42 @@ def analyze(root, head, q, languages, *, smoke=False, coverage_paths=None, compa
     return execute(server, token, root, head, project, rules, options)
 
 
+def ci_reports(root, tree, minimum):
+    """The aggregate Sonar percentage cannot prove both fixture reports were produced."""
+    python = 'coverage.xml'
+    go = 'tests/fixtures/go_module/coverage.out'
+    for relative in (python, go):
+        source = root / relative
+        if not source.is_file() or source.resolve() != source:
+            raise RuntimeError('missing or unsafe CI coverage report')
+        # Exclusive creation also rejects reports already tracked at the analyzed head.
+        with (tree / relative).open('xb') as target:
+            target.write(source.read_bytes())
+    py_value = quality_coverage.python_report(tree / python, root)
+    total = command(['go', 'tool', 'cover', '-func=coverage.out'], (tree / go).parent)
+    if min(py_value, quality_coverage.go_total(total.stdout)) < minimum:
+        raise RuntimeError('CI coverage below the per-language minimum')
+    return {'python': [python], 'go': [go]}
+
+
 def main():
-    root = Path.cwd()
-    cfg = factory_config.parse_config(root / 'config.yaml')
-    cfg['quality']['sonar_url'] = 'http://127.0.0.1:9000'
+    root = Path.cwd().resolve()
     head = command(['git', 'rev-parse', 'HEAD'], root).stdout.strip()
     if not re.fullmatch('[a-f0-9]{40}', head) or head != os.environ.get('FACTORY_EXPECTED_HEAD'):
         raise RuntimeError('CI checkout is not the event head')
-    if not analyze(root, head, policy(cfg), ['python', 'go', 'terraform', 'yaml'], smoke=True):
-        raise RuntimeError('control plane did not pass the custom gate')
+    if command(['git', 'status', '--porcelain', '--untracked-files=no'], root).stdout:
+        raise RuntimeError('CI tracked files changed during the build')
+    # As in the local gate, never analyze the build directory with a credential.
+    with tempfile.TemporaryDirectory(prefix='factory-quality-ci-') as tmp:
+        tree = Path(tmp).resolve() / 'src'
+        snapshot(root, head, tree)
+        cfg = factory_config.parse_config(tree / 'config.yaml')
+        cfg['quality']['sonar_url'] = 'http://127.0.0.1:9000'
+        q = policy(cfg)
+        paths = ci_reports(root, tree, q['coverage_min'])
+        if not analyze(tree, head, q, ['python', 'go', 'terraform', 'yaml'], smoke=True,
+                       coverage_paths=paths, comparison_repo=root):
+            raise RuntimeError('control plane did not pass the custom gate')
     print('Sonar gate verified:', head)
 
 

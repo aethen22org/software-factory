@@ -13,11 +13,17 @@ LOCKS = {'python': ('pipfile.lock', 'poetry.lock', 'pdm.lock', 'uv.lock', 'pyloc
          'javascript': ('package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock'),
          'go': ('go.mod',),
          'kotlin': ('gradle.lockfile', 'buildscript-gradle.lockfile', 'pom.xml', 'verification-metadata.xml')}
+PIN = re.compile(r'([A-Za-z0-9._-]+)\s*==\s*(\d+(?:\.\d+)*)')
+
+
+def requirements_file(path):
+    name = Path(path).name.lower()
+    return name.startswith('requirements') and name.endswith('.txt')
 
 
 def manifest_language(name):
     name = name.lower()
-    if name.startswith('requirements') and name.endswith('.txt'):
+    if requirements_file(name):
         return 'python'
     return next((lang for lang, locks in LOCKS.items() if name in locks), None)
 
@@ -29,6 +35,31 @@ def osv_evidence(root, manifest, text):
     if (len(paths) != 1 or (root / paths[0]).resolve() != (root / manifest).resolve()
             or re.search(r'(?im)^(?:error|failed|skipped|could not|unable to)\b', text)):
         raise RuntimeError('OSV did not confirm the requested manifest')
+
+
+def _package(name, version):
+    return re.sub(r'[-_.]+', '-', name.lower()), version
+
+
+def check_pins(tool, root, manifest, data):
+    """Cross-check simple unconditional release pins, not markers or version ranges."""
+    path = root / manifest
+    lines = path.read_text(encoding='utf-8-sig').splitlines()
+    pins = {_package(*match.groups()) for line in lines
+            if (match := PIN.fullmatch(line.partition('#')[0].strip()))}
+    if not pins:
+        return
+    if tool == 'osv':
+        # Only --all-packages includes clean direct pins. Resolved dependencies
+        # can appear under a second source with the same path and type 'unknown'.
+        packages = (row['package'] for result in data['results']
+                    if result['source']['type'] == 'lockfile'
+                    and (root / result['source']['path']).resolve() == path.resolve()
+                    for row in result['packages'] if row['package']['ecosystem'] == 'PyPI')
+    else:
+        packages = data['dependencies']
+    if not pins <= {_package(dep['name'], dep['version']) for dep in packages}:
+        raise RuntimeError('incomplete pinned dependency inventory')
 
 
 def sca_languages(manifests, files):

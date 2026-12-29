@@ -439,6 +439,74 @@ class SonarGateTest(unittest.TestCase):
                 self.assertTrue(sonar.analyze(Path(self.tmp), 'a' * 40, CFG, ['python'], smoke=False))
         self.assertEqual(seen, ['configure', 'e' * 40, 'a' * 40])
 
+    def test_ci_isolates_the_head_and_requires_both_coverage_inputs(self):
+        root = Path(self.tmp, 'build').resolve()
+        module = root / 'tests/fixtures/go_module'
+        module.mkdir(parents=True)
+        (root / 'scripts').mkdir()
+        source = root / 'scripts/example.py'
+        source.write_text('VALUE = 1\n')
+        (root / 'config.yaml').write_bytes((ROOT / 'config.yaml').read_bytes())
+        (module / 'go.mod').write_text('module example.org/fixture\n')
+        (module / 'value.go').write_text('package fixture\n')
+        commit = ['-c', 'user.name=CI', '-c', 'user.email=ci@example.invalid', 'commit', '-qm', 'sample']
+        for args in (['init', '-q'], ['add', '.'], commit):
+            sonar.command(['git', *args], root)
+        head = sonar.command(['git', 'rev-parse', 'HEAD'], root).stdout.strip()
+        self.enterContext(mock.patch.dict(os.environ, {'FACTORY_EXPECTED_HEAD': head}))
+        self.enterContext(mock.patch.object(Path, 'cwd', return_value=root))
+        (root / 'scripts/generated.py').write_text('VALUE = 2\n')
+        report = root / 'coverage.xml'
+        profile = module / 'coverage.out'
+        report.write_text(f'<coverage lines-covered="90" lines-valid="100"><sources>'
+                          f'<source>{root / "scripts"}</source></sources></coverage>')
+        run = sonar.command
+        go = mock.Mock(stdout='total: (statements) 100.0%\n')
+
+        def command(argv, cwd, **kw):
+            if argv[0] == 'go':
+                self.assertEqual(argv[1:], ['tool', 'cover', '-func=coverage.out'])
+                self.assertEqual((cwd / 'coverage.out').read_bytes(), profile.read_bytes())
+                return go
+            return run(argv, cwd, **kw)
+
+        def analyze(tree, sha, q, languages, *, smoke, coverage_paths, comparison_repo):
+            self.assertTrue(smoke)
+            self.assertEqual((sha, comparison_repo), (head, root))
+            self.assertNotEqual(tree, root)
+            self.assertFalse((tree / 'scripts/generated.py').exists())
+            self.assertEqual(coverage_paths, {'python': ['coverage.xml'], 'go': ['tests/fixtures/go_module/coverage.out']})
+            self.assertIn('<source>scripts</source>', (tree / 'coverage.xml').read_text())
+            self.assertEqual((tree / coverage_paths['go'][0]).read_bytes(), profile.read_bytes())
+            return True
+
+        with mock.patch.object(sonar, 'command', command), mock.patch.object(sonar, 'analyze') as scan, \
+                mock.patch('builtins.print'):
+            with self.assertRaisesRegex(RuntimeError, 'coverage'):
+                sonar.main()  # No Go profile; aggregate Python coverage must not be enough.
+            profile.write_text('mode: set\nexample.org/fixture/value.go:2.1,2.2 1 1\n')
+            source.write_text('VALUE = 2\n')
+            with self.assertRaisesRegex(RuntimeError, 'changed'):
+                sonar.main()
+            run(['git', 'restore', 'scripts/example.py'], root)
+            go.stdout = 'total: (statements) 79.9%\n'
+            with self.assertRaisesRegex(RuntimeError, 'coverage'):
+                sonar.main()
+            go.stdout = 'total: (statements) 100.0%\n'
+            original = report.read_bytes()
+            report.unlink()
+            with self.assertRaisesRegex(RuntimeError, 'coverage'):
+                sonar.main()
+            report.write_text('<coverage lines-covered="79" lines-valid="100"/>')
+            with self.assertRaisesRegex(RuntimeError, 'coverage'):
+                sonar.main()
+            scan.assert_not_called()
+            report.write_bytes(original)
+            scan.side_effect = analyze
+            sonar.main()
+            scan.assert_called_once()
+            self.assertEqual(report.read_bytes(), original)
+
 
 class ProvisioningTest(unittest.TestCase):
     def setUp(self):
@@ -659,6 +727,8 @@ class PolicyDocumentTest(unittest.TestCase):
                 command, = tools.commands(tool, ROOT, [manifest], None, CFG['tool_versions'])
                 argv, cwd, target = command
                 self.assertEqual((argv[-2:], cwd, target), ([flag, manifest], ROOT, manifest))
+                if tool == 'osv':
+                    self.assertIn('--all-packages', argv)
 
     def test_policy_doc_has_only_complete_specific_exception_identities(self):
         exceptions = load('quality_exceptions')

@@ -128,7 +128,10 @@ def python(root):
                                               'class Canary(unittest.TestCase):\n'
                                               '    def test_value(self):\n        self.assertEqual(VALUE, 1)\n')
     shutil.copyfile(root / 'vulnerable.txt', root / 'requirements.txt')
-    verify(root, ['osv', 'pip-audit'], 'fail')
+    tools = ['osv', 'pip-audit']
+    rows = verify(root, tools, 'fail')
+    for tool in tools:
+        expect(rows, tool, 'PYSEC-2018-28', 'requirements.txt')
 
 
 if __name__ == '__main__':

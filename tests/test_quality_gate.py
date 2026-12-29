@@ -297,6 +297,51 @@ class StaticIdentityTest(unittest.TestCase):
 
 
 class AdapterTest(unittest.TestCase):
+    def test_both_auditors_must_account_for_each_unconditional_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            manifest = 'requirements-tools.txt'
+            (root / manifest).write_text('First_Pkg==1.0.0\nsecond == 2.0.0  # exact\n'
+                                         'other==3.0.0; python_version < "3"\n', encoding='utf-8')
+            pins = [('first-pkg', '1.0.0'), ('second', '2.0.0')]
+
+            def scan(tool, reported, source=manifest):
+                def run(argv, cwd, **kw):
+                    if tool == 'osv':
+                        packages = [{'package': {'name': name, 'version': version, 'ecosystem': 'PyPI'}}
+                                    for name, version in reported]
+                        data = {'results': [{'source': {'path': source, 'type': 'lockfile'},
+                                             'packages': packages}]}
+                        return process(0, json.dumps(data), f'Scanned {manifest} file and found 2 packages')
+                    return process(0, json.dumps({'dependencies': [
+                        {'name': name, 'version': version, 'vulns': []} for name, version in reported]}))
+                return tools.scan(tool, root, [manifest], run, CFG['tool_versions'], {})
+
+            for tool in ('osv', 'pip-audit'):
+                for reported in ([], pins[:1], [pins[0], ('second', '2.1.0')]):
+                    with self.subTest(tool=tool, reported=reported), self.assertRaisesRegex(RuntimeError, 'pin'):
+                        scan(tool, reported)
+                self.assertEqual(scan(tool, pins + [('transitive', '1.2.3')]), (0, [], {'python'}))
+            with self.assertRaisesRegex(RuntimeError, 'pin'):
+                scan('osv', pins, 'other/requirements-tools.txt')
+
+    def test_pip_audit_does_not_skip_projects_beside_requirements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / 'lib').mkdir()
+            (root / 'lib/pyproject.toml').write_text('[project]\nname="lib"\ndependencies=["requests"]\n')
+            (root / 'pyproject.toml').write_text('[tool.formatter]\n')
+            files = ['requirements-tools.txt', 'lib/pyproject.toml', 'pyproject.toml']
+            commands = list(tools.commands('pip-audit', root, files, None, CFG['tool_versions']))
+            targets = {manifest: (argv, cwd) for argv, cwd, manifest in commands}
+            self.assertCountEqual(targets, files[:2])
+            argv, cwd = targets['lib/pyproject.toml']
+            self.assertEqual((cwd / argv[-1]).resolve(), root / 'lib')
+            self.assertIn('--strict', argv)
+            self.assertIn('--', argv)
+            with self.assertRaisesRegex(RuntimeError, 'no scanner target'):
+                tools.scan('pip-audit', root, ['pyproject.toml'], None, CFG['tool_versions'], {})
+
     def test_trivy_and_checkov_plan(self):
         trivy = {'SchemaVersion': 2, 'ArtifactName': 'plan.json',
                  'Results': [{'Target': 'plan.json', 'Type': 'terraformplan', 'Misconfigurations': [
