@@ -156,9 +156,17 @@ class DriftDetailTest(unittest.TestCase):
 
     def test_values_and_multiline_credential_tails_are_not_identifiers(self):
         for prefix, extra in [(b"", b"'quoted value'"), (b"", b"ghp_" + b"x" * 40),
-                              (b'API_KEY="start\n', b'tail-value"'), (b"token: |\n", b"  tail-value")]:
+                              (b'API_KEY="start\n', b'tail-value"'), (b"token: |\n", b"  tail-value"),
+                              (b'key = """start\n', b'tail-value"""'), (b"password:\n", b"  tail-value"),
+                              (b'"tokens":\n- first\n', b"- tail-value"),
+                              (b"payload: >-\n  first\n\n", b"  tail-value: private")]:
             with self.subTest(prefix=prefix):
                 self.assertEqual(sync_mod._drift_detail(prefix, prefix + extra), (1, 0, "unnamed"))
+                self.assertEqual(sync_mod._drift_detail(prefix + extra, prefix), (0, 1, "unnamed"))
+
+    def test_nested_keys_are_still_identifiers(self):
+        prefix = b"agent:\n"
+        self.assertEqual(sync_mod._drift_detail(prefix, prefix + b"  model: private\n"), (1, 0, "model:"))
 
 
 class SyncFromDefaultBranchTest(unittest.TestCase):

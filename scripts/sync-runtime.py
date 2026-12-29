@@ -57,6 +57,7 @@ JUNK_DIRS = {"__pycache__", ".git"}
 PROTECTED_DESTINATIONS = {"config.yaml", ".env", "cron", "runtime"}
 RUNTIME_EXCEPTION = ("runtime", "software-factory")
 DRIFT_DETAIL_LIMIT = 20
+_YAML_KEY = re.compile(r'''(?:-\s+)?(?:[\w.-]+|"[^"]*"|'[^']*'):(?:\s|$)''')
 
 
 class SyncRefusedError(RuntimeError):
@@ -725,6 +726,29 @@ def _validate_progress(paths):
         raise SyncRefusedError(f"DESTINATION-PROTECTED progress {paths['progress']}")
 
 
+def _yaml_value(lines, index):
+    """An indented scalar is data, even when its parent isn't a known secret key."""
+    def level(line):
+        # A sequence can start at the same indent as its key.
+        return len(line) - len(line.lstrip().removeprefix("- "))
+
+    indent = level(lines[index])
+    key = _YAML_KEY.match(lines[index].lstrip())
+    for i in range(index - 1, -1, -1):
+        if not indent:
+            break
+        parent = lines[i].lstrip()
+        if not parent or parent.startswith("#") or level(lines[i]) >= indent:
+            continue
+        # A literal or folded block can itself contain key-looking text.
+        if re.search(r"(?:^-?|:)\s*[|>][+0-9-]*\s*(?:#.*)?$", parent):
+            return True
+        if not key and _YAML_KEY.match(parent):
+            return True
+        indent = level(lines[i])
+    return False
+
+
 def _drift_token(lines, index):
     """Look for a leading name, not a match inside a quoted string or assignment value."""
     match = re.match(r"[ \t#*-]*([A-Za-z_][A-Za-z0-9_.:#-]{0,31})", lines[index])
@@ -735,6 +759,8 @@ def _drift_token(lines, index):
     # A short, innocent-looking name can continue a multiline credential. Check it in
     # context, stopping before any assignment on this line so we can still name its key.
     prefix = "".join(lines[:index]) + lines[index][:match.start(1)]
+    if any(prefix.count(q) % 2 for q in ('"""', "'''")) or _yaml_value(lines, index):
+        return "unnamed"
     if not log_enrich.strip_credentials(prefix + token).endswith(token):
         return "unnamed"
     return token if log_enrich.sanitize(token, 32) == token else "unnamed"
