@@ -1,0 +1,2 @@
+# Trusted factory OSV policy: no ignored vulnerabilities, no package overrides.
+# Waivers belong to docs/QUALITY-GATES.md (tool, rule, path, hash, reason, expiry).

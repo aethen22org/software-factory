@@ -14,10 +14,12 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 import factory_config
+import quality_env
 from quality_policy import IAC, policy
 
 PROFILES = {'python': ('py',), 'javascript': ('js', 'ts'), 'go': ('go',), 'kotlin': ('kotlin',),
             'terraform': ('terraform',), 'dockerfile': ('docker',), 'yaml': ('kubernetes',)}
+BASE_REFS = ('origin/main', 'main', 'refs/remotes/origin/main')
 
 
 def conditions(q, coverage):
@@ -30,6 +32,17 @@ def conditions(q, coverage):
         rules['coverage'] = ('LT', q['coverage_min'])
         rules['new_coverage'] = ('LT', q['new_code_coverage_min'])
     return rules
+
+
+def status_result(result, rules):
+    """Every configured condition must be measured and green, overall and on new code."""
+    if result['status'] == 'ERROR':
+        return False
+    evaluated = {row['metricKey']: row['status'] for row in result['conditions']}
+    if result.get('ignoredConditions') or set(rules) - set(evaluated) or any(
+            evaluated[key] not in ('OK', 'ERROR') for key in rules):
+        raise RuntimeError('incomplete Sonar evidence')
+    return all(evaluated[key] == 'OK' for key in rules)
 
 
 class Server:
@@ -81,6 +94,7 @@ class Server:
         return token
 
     def configure(self, project, rules, languages):
+        """A new gate arrives with AI-code-assurance defaults; reconcile by condition id."""
         gate = 'Factory strict ' + ('coverage' if 'coverage' in rules else 'IaC')
         if not any(row['key'] == project for row in self.api('projects/search', projects=project)['components']):
             self.api('projects/create', True, project=project, name=project)
@@ -89,11 +103,26 @@ class Server:
                 self.api('qualityprofiles/add_project', True, project=project, language=key, qualityProfile='Sonar way')
         if gate not in {g['name'] for g in self.api('qualitygates/list')['qualitygates']}:
             self.api('qualitygates/create', True, name=gate)
-            for metric, (op, threshold) in rules.items():
-                self.api('qualitygates/create_condition', True, gateName=gate, metric=metric, op=op, error=threshold)
-        current = self.api('qualitygates/show', name=gate)['conditions']
-        actual = {c['metric']: (c['op'], float(c['error'])) for c in current}
-        if actual != rules or len(current) != len(rules):
+        current = {}
+        for row in self.api('qualitygates/show', name=gate)['conditions']:
+            if (not isinstance(row, dict) or not isinstance(row.get('id'), str)
+                    or not isinstance(row.get('metric'), str)):
+                raise RuntimeError('unreadable Sonar gate condition')
+            current[row['metric']] = row
+        for metric, (op, threshold) in sorted(rules.items()):
+            row = current.get(metric)
+            if row is None:
+                self.api('qualitygates/create_condition', True, gateName=gate, metric=metric,
+                         op=op, error=threshold)
+            elif row.get('op') != op or float(row.get('error')) != float(threshold):
+                self.api('qualitygates/update_condition', True, id=row['id'], metric=metric,
+                         op=op, error=threshold)
+        for metric, row in sorted(current.items()):
+            if metric not in rules:
+                self.api('qualitygates/delete_condition', True, id=row['id'])
+        actual = {c['metric']: (c['op'], float(c['error']))
+                  for c in self.api('qualitygates/show', name=gate)['conditions']}
+        if actual != rules:
             raise RuntimeError('Sonar gate condition mismatch')
         self.api('qualitygates/select', True, projectKey=project, gateName=gate)
         if self.api('qualitygates/get_by_project', project=project)['qualityGate']['name'] != gate:
@@ -112,28 +141,62 @@ class Server:
         raise RuntimeError('Sonar compute timeout')
 
 
-def execute(server, token, root, head, project, rules, languages, options):
-    server.configure(project, rules, languages)
+def scan(server, token, root, sha, project, options):
+    """Run the scanner with a restricted environment and verify what it reported."""
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp, 'task.txt')
         args = ['sonar-scanner', '-Dsonar.host.url=' + server.url, '-Dsonar.projectKey=' + project,
-                '-Dsonar.scm.revision=' + head, '-Dsonar.scanner.metadataFilePath=' + str(report), *options]
-        subprocess.run(args, cwd=root, env=dict(os.environ, SONAR_TOKEN=token), check=True,
+                '-Dsonar.scm.revision=' + sha, '-Dsonar.scanner.metadataFilePath=' + str(report), *options]
+        subprocess.run(args, cwd=root, env=quality_env.build({'SONAR_TOKEN': token}), check=True,
                        stdin=subprocess.DEVNULL, capture_output=True, timeout=1200)
         metadata = dict(line.split('=', 1) for line in report.read_text(encoding='utf-8').splitlines())
     if metadata['projectKey'] != project or metadata['serverUrl'].rstrip('/') != server.url:
         raise RuntimeError('Sonar scanner identity changed')
-    result = server.result(metadata['ceTaskId'], project)
-    if result['status'] == 'ERROR':
-        return False
-    evaluated = {row['metricKey'] for row in result['conditions'] if row['status'] == 'OK'}
-    if (result['status'] != 'OK' or result.get('ignoredConditions')
-            or not {key for key in rules if not key.startswith('new_')} <= evaluated):
-        raise RuntimeError('incomplete Sonar evidence')
-    return True
+    return server.result(metadata['ceTaskId'], project)
 
 
-def analyze(root, head, q, languages, *, smoke=False):
+def reference(server, token, root, sha, project, options):
+    """A first analysis establishes the new-code comparison period the gate needs."""
+    with tempfile.TemporaryDirectory(prefix='factory-quality-base-') as tmp:
+        tree = Path(tmp, 'src')
+        subprocess.run(['git', 'clone', '--quiet', '--no-checkout', '--no-hardlinks', '--',
+                        str(root), str(tree)], env=quality_env.build(), check=True,
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+        subprocess.run(['git', 'checkout', '--quiet', '--detach', sha], cwd=tree,
+                       env=quality_env.build(), check=True, stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=300)
+        scan(server, token, tree, sha, project, options)
+
+
+def execute(server, token, root, sha, project, rules, languages, options):
+    server.configure(project, rules, languages)
+    return status_result(scan(server, token, root, sha, project, options), rules)
+
+
+def coverage_options(paths):
+    """Sonar must import the very reports the measurement read."""
+    options = []
+    if paths.get('python'):
+        options.append('-Dsonar.python.coverage.reportPaths=' + ','.join(paths['python']))
+    if paths.get('go'):
+        options.append('-Dsonar.go.coverage.reportPaths=' + ','.join(paths['go']))
+    if paths.get('javascript'):
+        options.append('-Dsonar.javascript.lcov.reportPaths=' + ','.join(paths['javascript']))
+    if paths.get('kotlin'):
+        options.append('-Dsonar.coverage.jacoco.xmlReportPaths=' + ','.join(paths['kotlin']))
+    return options
+
+
+def base_commit(root):
+    for ref in BASE_REFS:
+        result = subprocess.run(['git', 'merge-base', ref, 'HEAD'], cwd=root, env=quality_env.build(),
+                                capture_output=True, encoding='utf-8', timeout=120)
+        if result.returncode == 0 and re.fullmatch('[a-f0-9]{40}', result.stdout.strip()):
+            return result.stdout.strip()
+    raise RuntimeError('no new-code comparison period')
+
+
+def analyze(root, head, q, languages, *, smoke=False, coverage_paths=None):
     token = os.environ.get(q['sonar_token_env'], '')
     server = Server(q['sonar_url'], token)
     server.wait()
@@ -141,20 +204,28 @@ def analyze(root, head, q, languages, *, smoke=False):
         if not smoke:
             raise RuntimeError('missing Sonar token')
         token = server.bootstrap()
-    rules = conditions(q, bool(set(languages) - IAC))
+    options = coverage_options(coverage_paths or {})
+    if not (root / 'sonar-project.properties').is_file() and not options:
+        options = ['-Dsonar.sources=.']
     project = 'factory-' + head
     if smoke:
-        with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, 'dirty.py').write_text('def example():\n    return 1\n    return 2\n', encoding='utf-8')
-            if execute(server, token, tmp, head, project + '-canary', rules, ['python'], ['-Dsonar.sources=.']):
+        # A deliberately dirty tree must be rejected by the gate, not by a scanner crash.
+        canary_rules = conditions(q, False)
+        with tempfile.TemporaryDirectory(prefix='factory-quality-canary-') as tmp:
+            tree = Path(tmp)
+            Path(tree, 'clean.py').write_text('def example():\n    return 1\n', encoding='utf-8')
+            server.configure(project + '-canary', canary_rules, ['python'])
+            scan(server, token, tree, head, project + '-canary', ['-Dsonar.sources=.'])
+            Path(tree, 'dirty.py').write_text('def example():\n    return 1\n    return 2\n', encoding='utf-8')
+            if execute(server, token, tree, head, project + '-canary', canary_rules, ['python'],
+                       ['-Dsonar.sources=.']):
                 raise RuntimeError('dirty Sonar canary passed')
             print('Dirty canary: rejected by quality gate')
-    options = []
-    if not (root / 'sonar-project.properties').is_file():
-        options = ['-Dsonar.sources=.', '-Dsonar.python.coverage.reportPaths=coverage.xml',
-                   '-Dsonar.go.coverage.reportPaths=**/coverage.out', '-Dsonar.terraform.provider.aws.version=5.100.0',
-                   '-Dsonar.javascript.lcov.reportPaths=**/lcov.info',
-                   '-Dsonar.coverage.jacoco.xmlReportPaths=**/jacoco*.xml,**/kover*.xml']
+    rules = conditions(q, bool(set(languages) - IAC))
+    base = base_commit(root)
+    if base == head:
+        raise RuntimeError('no new-code comparison period')
+    reference(server, token, root, base, project, options)
     return execute(server, token, root, head, project, rules, languages, options)
 
 

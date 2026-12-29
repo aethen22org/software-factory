@@ -69,6 +69,8 @@ class Harness(unittest.TestCase):
         self.files = {'headRefOid': HEAD, 'changedFiles': 2, 'files': [
             {'path': 'go.mod', 'changeType': 'ADD'}, {'path': 'main.go', 'changeType': 'ADD'}]}
         self.checks = CHECKS
+        self.job = {'check_runs': [{'name': 'sonar', 'head_sha': HEAD, 'status': 'completed',
+                                    'conclusion': 'success'}], 'total_count': 1}
         self.comments = CHAIN + [QUALITY_ROW]
         self.entry = {'run_started_at': '2026-01-01T08:00:00Z', 'coding_attempt': 1, 'review_attempt': 1,
                       'adversary_attempt': 1, 'pr': 7,
@@ -89,6 +91,8 @@ class Harness(unittest.TestCase):
             return (True, self.comments) if self.comments_read else (False, 'network unavailable')
         if args[:2] == ['gh', 'api'] and '/git/trees/' in joined:
             return True, self.tree
+        if args[:2] == ['gh', 'api'] and 'check-runs' in joined:
+            return (True, self.job) if self.job is not None else (False, 'job unreadable')
         if 'pr checks' in joined:
             return (False, 'checks failed') if self.checks is None else (True, self.checks)
         if args[:3] == ['gh', 'pr', 'view'] and 'files' in args[-1]:
@@ -131,6 +135,8 @@ class Harness(unittest.TestCase):
                 return True, CHAIN + comments
             if args[:2] == ['gh', 'api'] and '/git/trees/' in joined:
                 return True, self.tree
+            if args[:2] == ['gh', 'api'] and 'check-runs' in joined:
+                return (True, self.job) if self.job is not None else (False, 'job unreadable')
             if args[:3] == ['gh', 'pr', 'list']:
                 return True, [pr]
             if args[:3] == ['gh', 'pr', 'checks']:
@@ -160,25 +166,47 @@ class Harness(unittest.TestCase):
             ok, message = scan.merge_stage(cfg, item, led)
         return ok, message
 
-    def scan_lines(self, cfg, comments=()):
+    def scan_lines(self, cfg, comments=(), entry=UNSET, logs=None, comments_read=True):
+        """End-to-end tick path: the digest must come from a real reviewable item (#53 review F18)."""
+        collected = [] if logs is None else logs
+
         def gh(args, timeout=60):
             joined = ' '.join(args)
-            if '/issues?' in joined:
-                return True, [{'number': 1, 'pull_request': None,
-                               'labels': [{'name': 'factory:review'}],
+            self.calls.append(args)
+            if '/issues/1/comments' in joined:
+                return (True, comments) if comments_read else (False, 'network unavailable')
+            if args[:2] == ['gh', 'api'] and '/pulls/7/comments' in joined:
+                return True, []
+            if args[:2] == ['gh', 'api'] and '/pulls/7/reviews' in joined:
+                return True, REVIEWS
+            if args[:2] == ['gh', 'api'] and '/git/trees/' in joined:
+                return True, self.tree
+            if args[:2] == ['gh', 'api'] and 'check-runs' in joined:
+                return (True, self.job) if self.job is not None else (False, 'job unreadable')
+            if 'pr checks' in joined:
+                return (False, 'checks failed') if self.checks is None else (True, self.checks)
+            if args[:3] == ['gh', 'pr', 'view'] and 'files' in args[-1]:
+                return True, self.files
+            if args[:3] == ['gh', 'pr', 'view']:
+                return True, {'number': 7, 'state': 'OPEN', 'headRefName': 'factory-software-factory-1',
+                              'headRefOid': HEAD, 'baseRefName': 'main', 'isCrossRepository': False,
+                              'mergeable': 'MERGEABLE', 'mergeStateStatus': 'CLEAN', 'reviews': REVIEWS}
+            if args[:2] == ['gh', 'api'] and '/issues' in joined:
+                return True, [{'number': 1, 'pull_request': None, 'labels': [{'name': 'factory:review'}],
                                'user': {'login': 'Aethen22'}, 'title': 'x',
                                'created_at': '2026-01-01T08:00:00Z', 'updated_at': '2026-01-01T08:00:00Z'}]
-            if '/comments' in joined:
-                return True, comments
             return True, []
-        with patch.multiple(scan, run=gh, log_progress=lambda event: None,
+        entry = dict(self.entry, branch='factory-software-factory-1', spawn_head=HEAD) if entry is UNSET else entry
+        with patch.multiple(scan, run=gh, log_progress=lambda event: collected.append(event),
                             scan_projects=lambda config, led: ([], []), collect_summary=lambda *args, **kw: '',
                             repo_list=lambda config: ([REPO], []), _LIVENESS_CHANGED=[], _REWRITE_CHANGED=[],
-                            CONFIG=str(self.tmp / 'config.yaml'),
-                            save_ledger=lambda ledger: None,
+                            add_label=lambda repo, num, label: (True, ''),
+                            remove_labels=lambda repo, num, labels: (True, ''),
+                            push_proof=lambda *args, **kw: True, _remote_head=lambda *args, **kw: HEAD,
+                            CONFIG=str(self.tmp / 'config.yaml'), save_ledger=lambda ledger: None,
                             **self.scan_state):
-            lines, _ = scan.scan_issues(cfg, [REPO], {})
-        return '\n'.join(lines)
+            lines, _ = scan.scan_issues(cfg, [REPO], {KEY: entry})
+        return '\n'.join(lines), collected
 
 
 class ReceiptGateTest(Harness):
@@ -263,18 +291,78 @@ class ReceiptGateTest(Harness):
 
     def test_digest_bytes_stable_with_quality_contract(self):
         outputs = []
-        outputs = [self.scan_lines(cfg) for cfg in (CFG, CFG_Q)]
+        for cfg, expected in ((CFG, []), (CFG_Q, ['fail'])):
+            text, logs = self.scan_lines(cfg, CHAIN)
+            outputs.append(text)
+            self.assertEqual([row['status'] for row in logs if row['kind'] == 'quality'], expected,
+                             f'digest={text!r} logs={logs}')
+        self.assertTrue(outputs[0], 'an empty digest proves the fake never scanned')
         self.assertEqual(*outputs)
         for text in outputs:
-            for token in ('quality', HEAD, 'runs/', 'state/'):
+            for token in ('quality', HEAD, 'runs/', 'state/', 'toolset'):
                 self.assertNotIn(token, text)
 
     def test_digest_unchanged_when_receipt_missing_or_present(self):
-        outputs = []
         receipt = [{'id': 11, 'user': {'login': 'Aethen22'}, 'created_at': '2026-01-01T08:35:00Z',
                    'updated_at': '2026-01-01T08:35:00Z', 'body': BODY}]
-        outputs = [self.scan_lines(CFG_Q, c) for c in ([], receipt)]
-        self.assertEqual(*outputs)
+        self.calls.clear()
+        missing, missing_logs = self.scan_lines(CFG_Q, CHAIN)
+        self.calls.clear()
+        present, present_logs = self.scan_lines(CFG_Q, CHAIN + receipt)
+        self.assertTrue(missing)
+        self.assertEqual(missing, present)
+        self.assertEqual([row['status'] for row in missing_logs if row['kind'] == 'quality'], ['fail'])
+        self.assertEqual([row['status'] for row in present_logs if row['kind'] == 'quality'], ['ok'],
+                         f'quality events={present_logs}')
+        reads = [' '.join(c) for c in self.calls]
+        for token in ('/git/trees/', 'check-runs'):
+            self.assertIn(token, ' '.join(reads))
+
+    def test_failed_comment_read_logs_quality_failure_through_the_tick(self):
+        """READFAIL53: the withheld readiness must still record the failure (#53 review F17)."""
+        text, logs = self.scan_lines(CFG_Q, comments=(), comments_read=False)
+        self.assertTrue(text)
+        events = [row for row in logs if row['kind'] == 'quality']
+        self.assertEqual([row['status'] for row in events], ['fail'],
+                         f'digest={text!r} logs={logs}')
+        self.assertEqual(events[0]['item'], KEY)
+        self.assertEqual(events[0]['head'], HEAD)
+
+    def test_ci_receipt_requires_a_completed_job_for_this_head(self):
+        """A sonar=ci receipt needs a completed check run for the exact SHA (#53 review F4)."""
+        for job in ({'check_runs': [], 'total_count': 0},
+                    {'check_runs': [{'name': 'sonar', 'head_sha': 'c' * 40, 'status': 'completed',
+                                     'conclusion': 'success'}], 'total_count': 1},
+                    {'check_runs': [{'name': 'sonar', 'head_sha': HEAD, 'status': 'completed',
+                                     'conclusion': 'failure'}], 'total_count': 1},
+                    {'check_runs': [{'name': 'python', 'head_sha': HEAD, 'status': 'completed',
+                                     'conclusion': 'success'}], 'total_count': 1},
+                    {'check_runs': [{'name': 'sonar', 'head_sha': HEAD, 'status': 'in_progress',
+                                     'conclusion': None}], 'total_count': 1},
+                    None):
+            self.job = job
+            self.logs.clear()
+            ok, add, reason = self.readiness()
+            with self.subTest(job=job):
+                self.assertTrue(ok)
+                self.assertFalse(add)
+                self.assertIn('quality', reason)
+                self.assertEqual([l['status'] for l in self.logs if l['kind'] == 'quality'], ['fail'])
+
+    def test_legacy_bucket_status_is_not_a_job(self):
+        """gh pr checks rows alone cannot authorize a ci receipt."""
+        self.job = None
+        ok, add, reason = self.readiness()
+        self.assertFalse(add)
+        self.assertIn('quality', reason)
+
+    def test_merge_refuses_a_receipt_without_its_job(self):
+        self.job = {'check_runs': [], 'total_count': 0}
+        ok, message = self.merge()
+        self.assertFalse(ok)
+        self.assertIn('quality', message)
+        self.assertEqual([l['status'] for l in self.logs if l['kind'] == 'quality'], ['fail'])
+        self.assertFalse(any('pr merge' in ' '.join(c) for c in self.calls))
 
     def test_checks_and_merge_require_green_ci_and_current_receipt(self):
         ok, message = self.merge()

@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Test pure policy, coverage parsers and receipts with deterministic fake tools."""
+import contextlib
 import datetime
 import importlib.util
+import io
 import json
 import os
+import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -34,8 +38,27 @@ gate = load('quality_gate')
 CFG = policy.policy(config.parse_config(str(ROOT / 'config.yaml')))
 
 
+def utc_today():
+    """Exception expiry is a UTC date; a local midnight must not extend or shorten it."""
+    return datetime.datetime.now(datetime.timezone.utc).date()
+
+
 def process(code, stdout='', stderr=''):
     return mock.Mock(returncode=code, stdout=stdout, stderr=stderr, args=[], cwd='')
+
+
+def subprocess_run(argv, cwd, check=True):
+    import subprocess
+    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL, check=check)
+
+
+def git_repo(repo, *args):
+    return subprocess_run(['git', *args], repo)
+
+
+def head_of(repo):
+    return git_repo(repo, 'rev-parse', 'HEAD').stdout.strip()
 
 
 class PolicyTest(unittest.TestCase):
@@ -57,6 +80,29 @@ class PolicyTest(unittest.TestCase):
         lines[3] = 'Coverage: python=79.99,go=81'
         with self.assertRaisesRegex(ValueError, r"invalid quality\.Coverage"):
             policy.validate_evidence(lines, {'python', 'go'}, CFG, {'sonar'})
+
+    def test_shell_only_receipt_omits_sonar(self):
+        """A shell tree has no Sonar analyzer: no KeyError, and a sonar entry is invalid."""
+        lines = ['Factory quality: ok N=' + 'a' * 40, 'Factory head: ' + 'a' * 40,
+                 'Languages: shell', 'Coverage: none',
+                 'Tools: semgrep=local(0),checkov=local(0),trivy=local(0)', 'Exceptions: 0']
+        self.assertEqual(policy.validate_evidence(lines, {'shell'}, CFG, set())['tools'], 3)
+        with self.assertRaisesRegex(ValueError, 'Tools'):
+            policy.validate_evidence(['Factory quality: ok N=' + 'a' * 40, 'Factory head: ' + 'a' * 40,
+                                      'Languages: shell', 'Coverage: none',
+                                      'Tools: semgrep=local(0),checkov=local(0),trivy=local(0),sonar=local(0)',
+                                      'Exceptions: 0'], {'shell'}, CFG, set())
+        with self.assertRaisesRegex(ValueError, 'Tools'):
+            policy.validate_evidence(['Factory quality: ok N=' + 'a' * 40, 'Factory head: ' + 'a' * 40,
+                                      'Languages: shell', 'Coverage: none', 'Tools: semgrep=local(0),'
+                                      'checkov=local(0),trivy=local(0),sonar=ci', 'Exceptions: 0'],
+                                     {'shell'}, CFG, {'sonar'})
+
+    def test_empty_language_receipt_round_trips(self):
+        lines = ['Factory quality: ok N=' + 'a' * 40, 'Factory head: ' + 'a' * 40,
+                 'Languages: none', 'Coverage: none', 'Tools: none', 'Exceptions: 0']
+        self.assertEqual(policy.validate_evidence(lines, set(), CFG, set()),
+                         {'languages': 0, 'tools': 0, 'exceptions': 0})
 
     def test_invalid_config_names_key(self):
         bad = {**CFG, 'coverage_min': 79.9}
@@ -80,9 +126,10 @@ class CoverageTest(unittest.TestCase):
             lcov.write_text('SF:a.ts\nLF:50\n')
             with self.assertRaisesRegex(ValueError, 'unterminated'):
                 coverage.lcov(lcov)
-            run = lambda argv, cwd, **kw: (path.write_text('<coverage lines-valid="50" lines-covered="40"/>') or process(0)) if argv[0] == 'coverage' and argv[1] == 'xml' else process(0)
             path = root / 'coverage.xml'
-            self.assertEqual(coverage.measure('python', root, ['a.py'], run, {}), 80)
+            run = lambda argv, cwd, **kw: (path.write_text('<coverage lines-valid="50" lines-covered="40"/>') or process(0)) if argv[0] == 'coverage' and argv[1] == 'xml' else process(0)
+            self.assertEqual(coverage.measure('python', root, ['a.py'], run, {}), (80, ['coverage.xml']))
+
             def missing(argv, cwd, **kw):
                 if argv[:2] == ['coverage', 'xml']:
                     path.unlink(missing_ok=True)
@@ -92,6 +139,40 @@ class CoverageTest(unittest.TestCase):
             self.assertEqual(coverage.go_total('example.go:12: foo 80.0%\ntotal: (statements) 75%\n'), 75)
             with self.assertRaisesRegex(ValueError, 'missing coverage.xml'):
                 coverage.measure('python', root, ['go.mod'], lambda *args: process(0), {})
+            with self.assertRaisesRegex(ValueError, 'no Go module measured'):
+                coverage.measure('go', root, ['a.py'], lambda *args: process(0), {})
+
+    def test_imported_reports_bind_to_this_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp, 'repo')
+            snap = Path(tmp, 'src')
+            (repo / 'coverage').mkdir(parents=True)
+            snap.mkdir()
+            tracked = ['src/app.ts', 'src/util.ts']
+            lcov = repo / 'coverage' / 'lcov.info'
+            lcov.write_text('SF:src/app.ts\nLF:50\nLH:40\nend_of_record\n')
+            imported = coverage.import_reports(repo, snap, tracked, 0)
+            self.assertEqual(imported, {'javascript': ['coverage-import/javascript/lcov.info']})
+            self.assertTrue((snap / 'coverage-import' / 'javascript' / 'lcov.info').is_file())
+
+            lcov.write_text('SF:other/ghost.ts\nLF:50\nLH:40\nend_of_record\n')
+            with self.assertRaisesRegex(ValueError, 'outside this head'):
+                coverage.import_reports(repo, snap, tracked, 0)
+            lcov.write_text('SF:src/app.ts\nLF:50\nLH:40\nend_of_record\n')
+            os.utime(lcov, (1000, 1000))
+            with self.assertRaisesRegex(ValueError, 'predates this head'):
+                coverage.import_reports(repo, snap, tracked, 5000)
+
+            shutil.rmtree(repo / 'coverage')
+            kover = repo / 'kover.xml'
+            kover.write_text('<report><counter type="LINE" covered="8" missed="2"/>'
+                             '<package name="org/example"><sourceFile name="Thing.kt"/></package></report>')
+            self.assertEqual(coverage.artifact_sources(kover, 'kotlin'), ['org/example/Thing.kt'])
+            self.assertEqual(coverage.import_reports(repo, snap, ['org/example/Thing.kt'], 0),
+                             {'kotlin': ['coverage-import/kotlin/kover.xml']})
+            kover.write_text('<report><counter type="LINE" covered="8" missed="2"/></report>')
+            with self.assertRaisesRegex(ValueError, 'names no sources'):
+                coverage.import_reports(repo, snap, ['org/example/Thing.kt'], 0)
 
 
 class ExceptionTest(unittest.TestCase):
@@ -103,7 +184,7 @@ class ExceptionTest(unittest.TestCase):
         digest = exceptions.finding('bandit', 'B603', 'scripts/a.py', detail, {})['hash']
         valid = {'id': 'x', 'tool': 'bandit', 'rule': 'B603', 'path': 'scripts/a.py',
                  'hash': digest, 'reason': 'trusted gh command', 'expires': '2999-01-01'}
-        expired = {**valid, 'expires': datetime.date.today().isoformat()}
+        expired = {**valid, 'expires': utc_today().isoformat()}
         blank = {**valid, 'reason': ''}
         self.assertEqual(len(exceptions.registry(self.registry([valid]))), 1)
         self.assertEqual(len(exceptions.registry(self.registry([expired]))), 0)
@@ -134,6 +215,39 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual({row['path'] for row in found[1]}, {'plan.json'})
         self.assertEqual(tools.scan('checkov', ROOT, ['plan.json'], lambda argv, cwd, **kw:
                            process(1, json.dumps(checkov)), CFG['tool_versions'], {})[1][0]['path'], 'plan.json')
+
+    def test_trivy_config_accepts_no_database_flags(self):
+        """Pinned Trivy v0.77.0 keeps --no-progress on fs only; config must not inherit it."""
+        built = [argv for argv, _cwd, _manifest in
+                 tools.commands('trivy', ROOT, ['infra/main.tf', 'infra/plan.json'],
+                                lambda *a: process(0), CFG['tool_versions'])]
+        configs = [c for c in built if c[1] == 'config']
+        self.assertEqual(len(configs), 2)
+        for argv in configs:
+            self.assertNotIn('--no-progress', argv)
+            self.assertIn('--ignorefile', argv)
+        fs = [c for c in built if c[1] == 'fs']
+        self.assertEqual(len(fs), 1)
+        self.assertIn('--no-progress', fs[0])
+
+    def test_adapters_use_trusted_factory_configs(self):
+        built = {}
+        for tool in ('golangci', 'tflint', 'bandit', 'osv'):
+            built[tool] = [argv for argv, _cwd, _manifest in
+                           tools.commands(tool, ROOT, ['go/go.mod', 'infra/main.tf', 'a.py'],
+                                          lambda *a: process(0), CFG['tool_versions'])]
+        self.assertIn(str(ROOT / 'scripts' / 'quality.golangci.yml'), built['golangci'][0])
+        self.assertIn(str(ROOT / 'scripts' / 'quality.tflint.hcl'), built['tflint'][0])
+        self.assertIn('--ignore-nosec', built['bandit'][0])
+        self.assertIn('--config=' + str(ROOT / 'scripts' / 'quality.osv.toml'), built['osv'][0])
+
+    def test_repository_suppression_policies_are_rejected(self):
+        for name in ('.semgrepignore', 'osv-scanner.toml', '.trivyignore'):
+            with self.subTest(name=name):
+                with mock.patch.object(tools, 'semgrep_rules', return_value=['--config', 'rules']):
+                    with self.assertRaisesRegex(RuntimeError, 'suppression'):
+                        list(tools.commands('semgrep', ROOT, [name], lambda *a: process(0),
+                                            CFG['tool_versions']))
 
     def test_semgrep_bandit_and_db_failure(self):
         bandit = {'errors': [], 'results': [{'test_id': 'B603', 'filename': 'scripts/a.py',
@@ -166,6 +280,7 @@ class AdapterTest(unittest.TestCase):
         good = ('{"config":{"scanner_name":"govulncheck","scan_level":"module"}}\n'
                 '{"finding":{"osv":"GO-1","trace":[]}}')
         self.assertEqual(self.govuln(good)[1][0]['path'], 'go.mod')
+        self.assertIn('go', self.govuln(good)[2])
         with self.assertRaisesRegex(RuntimeError, 'missing'):
             self.govuln('')
         with self.assertRaisesRegex(RuntimeError, 'invalid'):
@@ -180,6 +295,20 @@ class AdapterTest(unittest.TestCase):
                                     process(1, json.dumps(golangci)), CFG['tool_versions'], {})[1][0]['rule'], 'gosec')
         self.assertEqual(tools.scan('tflint', root, ['a.tf'], lambda argv, cwd, **kw:
                                     process(2, json.dumps(tflint)), CFG['tool_versions'], {})[1][0]['rule'], 'aws_x')
+
+    def test_sca_coverage_is_per_language(self):
+        """A Go module scan proves nothing about a JS package that has no supported lockfile."""
+        files = ['go/go.mod', 'go/main.go', 'web/app.js', 'web/package.json']
+        go_only = {'results': [{'source': {'path': 'go/go.mod', 'type': 'local'}, 'packages': []}]}
+        self.assertEqual(tools.covered('osv', [go_only], [''], files), {'go'})
+        locked = {'results': [{'source': {'path': 'web/package-lock.json', 'type': 'local'}, 'packages': []}]}
+        self.assertEqual(tools.covered('osv', [locked], [''], files), {'javascript'})
+        self.assertEqual(tools.covered('pip-audit', [], ['requirements.txt'], files), {'python'})
+        self.assertEqual(tools.covered('pip-audit', [], [''], files), set())
+        self.assertEqual(tools.covered('checkov',
+                                       [{'framework': 'terraform', 'results': {}, 'summary': {}}],
+                                       [''], ['infra/main.tf']), {'terraform'})
+        self.assertEqual(tools.covered('trivy', [], ['plan.json'], ['infra/main.tf']), {'terraform'})
 
 
 class ReceiptTest(unittest.TestCase):
@@ -201,13 +330,137 @@ class ReceiptTest(unittest.TestCase):
 
 
 class GateIsolationTest(unittest.TestCase):
-    def test_receipt_only_on_complete_run(self):
-        tmp = tempfile.mkdtemp()
-        out = os.path.join(tmp, 'partial.json')
-        code = gate.main(['--repo-path', str(ROOT), '--only', 'bandit', '--json-out', out])
-        data = json.loads(Path(out).read_text())
-        self.assertTrue(data['partial'])
-        self.assertNotEqual(code, 0)
+    """The suite must never run the real gate against this repository (#53 review F3)."""
+
+    def fixture(self, tmp):
+        repo = Path(tmp, 'repo')
+        (repo / 'scripts').mkdir(parents=True)
+        (repo / 'tests').mkdir()
+        (repo / 'requirements.txt').write_text('')
+        (repo / 'scripts' / 'value.py').write_text('VALUE = 1\n')
+        (repo / 'tests' / 'test_value.py').write_text('import unittest\nfrom scripts.value import VALUE\n'
+                                                      'class Canary(unittest.TestCase):\n'
+                                                      '    def test_value(self):\n        self.assertEqual(VALUE, 1)\n')
+        git_repo(repo, 'init', '--quiet', '-b', 'canary')
+        git_repo(repo, 'add', '--all')
+        git_repo(repo, '-c', 'user.name=CI', '-c', 'user.email=ci@example.invalid',
+                 'commit', '--quiet', '-m', 'fixture')
+        return repo
+
+    def fake(self, argv, cwd, head=None, covered=70):
+        """Deterministic stand-in for every external binary a python-only tree needs."""
+        tool = str(argv[0])
+        if tool == 'git':
+            return subprocess_run(argv, cwd)
+        if tool == 'gh':
+            return process(0, json.dumps({'check_runs': [{'name': 'sonar', 'head_sha': head,
+                                                          'status': 'completed', 'conclusion': 'success'}],
+                                          'total_count': 1}))
+        if tool == 'coverage' and argv[1:2] == ['xml']:
+            Path(cwd, 'coverage.xml').write_text(
+                f'<coverage lines-valid="100" lines-covered="{covered}"/>')
+            return process(0)
+        if tool == 'coverage':
+            return process(0)
+        if tool == 'osv-scanner':
+            return process(0, json.dumps({'results': [{'source': {'path': 'requirements.txt',
+                                                                  'type': 'local'}, 'packages': []}]}))
+        if tool == 'pip-audit':
+            return process(0, json.dumps({'dependencies': []}))
+        return process(0, json.dumps({'errors': [], 'results': []}))
+
+    def run_cli(self, repo, argv, head=None, covered=70):
+        out = Path(repo.parent, 'report.json')
+        stdout = io.StringIO()
+        with mock.patch.object(gate, 'run', lambda a, c, **kw: self.fake(a, c, head, covered)), \
+                mock.patch.object(gate.quality_tools, 'semgrep_rules', lambda run, pin: ['--config', 'rules']):
+            with contextlib.redirect_stdout(stdout):
+                code = gate.main(argv + ['--json-out', str(out)])
+        return code, json.loads(out.read_text()), stdout.getvalue()
+
+    def test_partial_run_measures_nothing_and_prints_no_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.fixture(tmp)
+            def runner(argv, cwd, **kw):
+                if argv[0] == 'coverage':
+                    raise AssertionError('a diagnostic --only run must not measure coverage')
+                return self.fake(argv, cwd)
+            out = Path(tmp, 'partial.json')
+            stdout = io.StringIO()
+            with mock.patch.object(gate, 'run', runner), mock.patch.object(
+                    gate.quality_tools, 'semgrep_rules', lambda run, pin: ['--config', 'rules']):
+                with contextlib.redirect_stdout(stdout):
+                    code = gate.main(['--repo-path', str(repo), '--only', 'bandit', '--json-out', str(out)])
+            data = json.loads(out.read_text())
+            self.assertTrue(data['partial'])
+            self.assertEqual(data['coverage'], {})
+            self.assertTrue(stdout.getvalue().startswith('Diagnostic:'))
+            self.assertFalse(stdout.getvalue().startswith('Factory quality:'))
+            self.assertEqual(code, 0)
+
+    def test_cli_fails_below_coverage_threshold_without_missing_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.fixture(tmp)
+            code, data, text = self.run_cli(repo, ['--repo-path', str(repo), '--key', 'owner/repo#1'],
+                                            head_of(repo))
+            self.assertEqual(code, 1, f'blockers={data["blockers"]}')
+            self.assertEqual(data['status'], 'fail')
+            self.assertEqual(data['blockers'], [])
+            self.assertIn('python coverage below 80%', data['failures'])
+            self.assertEqual(data['coverage'], {'python': 70.0})
+            self.assertTrue(text.startswith('Factory quality: fail'))
+
+    def test_cli_passes_a_clean_python_fixture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.fixture(tmp)
+            code, data, text = self.run_cli(repo, ['--repo-path', str(repo), '--key', 'owner/repo#1'],
+                                            head_of(repo), covered=95)
+            self.assertEqual(code, 0, f'blockers={data["blockers"]}')
+            self.assertEqual(data['status'], 'ok')
+            self.assertTrue(text.startswith('Factory quality: ok N='))
+            self.assertIn('python=95.0', text)
+
+    def test_unscanned_language_blocks_instead_of_duplicating_a_green_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.fixture(tmp)
+            (repo / 'web').mkdir()
+            (repo / 'web' / 'package.json').write_text('{"name":"canary"}\n')
+            (repo / 'web' / 'app.js').write_text('export const x = 1\n')
+            git_repo(repo, 'add', '--all')
+            git_repo(repo, '-c', 'user.name=CI', '-c', 'user.email=ci@example.invalid',
+                     'commit', '--quiet', '--amend', '-m', 'fixture')
+            code, data, _ = self.run_cli(repo, ['--repo-path', str(repo), '--key', 'owner/repo#1'],
+                                         head_of(repo), covered=95)
+            self.assertEqual(code, 2)
+            self.assertIn('javascript', data['languages'])
+            self.assertIn('osv: no javascript targets', data['blockers'])
+            self.assertEqual({row['language']: row['status'] for row in data['tools'] if row['tool'] == 'osv'},
+                             {'javascript': 'blocked', 'python': 'pass'})
+
+    def test_scan_tree_drift_blocks_sonar_analysis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = dict(key='owner/repo#1', head='a' * 40, languages=['python'], coverage={},
+                          coverage_paths={}, tools=[], exceptions=[], issues=0, findings=[],
+                          blockers=[], failures=[], partial=False)
+            names = []
+
+            def git(root, *args):
+                if args[0] == 'status':
+                    return ' M scripts/value.py'
+                if args[0] == 'log':
+                    return '1000'
+                return ''
+
+            def check(name, *args, **kw):
+                names.append(name)
+                return {'tool': name, 'mode': 'local', 'exit_code': 0, 'findings': 0,
+                        'status': 'pass', 'covers': ['python']}
+            with mock.patch.object(gate, 'git', git), mock.patch.object(gate, 'check_tool', check), \
+                    mock.patch.object(gate.quality_coverage, 'measure', lambda *args, **kw: (95.0, ['coverage.xml'])), \
+                    mock.patch.object(gate.quality_coverage, 'import_reports', lambda *args, **kw: {}):
+                gate.evaluate(Path(tmp), Path(tmp), ['scripts/value.py'], CFG, None, report)
+            self.assertIn('scan tree changed during analysis', report['blockers'])
+            self.assertNotIn('sonar', names)
 
     def test_ci_only_uses_gh(self):
         calls = []
@@ -223,8 +476,6 @@ class GateIsolationTest(unittest.TestCase):
                 return process(0, 'a.py\x00')
             if argv[:2] == ['git', 'show']:
                 return process(0, '```factory-exceptions\n[]\n```\n')
-            if argv[:3] == ['gh', 'api', 'repos/owner/repo/commits/a'*1]:
-                pass
             if argv[0] == 'gh':
                 return process(0, json.dumps({'check_runs': [{'name': 'sonar', 'head_sha': git_head(),
                                                               'status': 'completed', 'conclusion': 'success'}],
@@ -233,9 +484,33 @@ class GateIsolationTest(unittest.TestCase):
         with mock.patch.object(gate, 'run', fake_run):
             row = gate.check_tool('sonar', ROOT, ['a.py'], CFG, {}, {'key': 'owner/repo#1',
                                                                     'head': git_head(), 'languages': ['python'],
-                                                                    'findings': [], 'tools': []})
+                                                                    'findings': [], 'tools': [], 'coverage_paths': {}})
         self.assertEqual(row['status'], 'pass')
         self.assertEqual(calls[-1][0], 'gh')
+
+    def test_report_lives_in_the_control_plane_runs_directory(self):
+        """A worktree-local report would make cleanup reject every finished item (#53 review F19)."""
+        hygiene = load('file_hygiene')
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.fixture(tmp)
+            control = Path(tmp, 'control')
+            (control / 'runs').mkdir(parents=True)
+            (control / 'config.yaml').write_text((ROOT / 'config.yaml').read_text(encoding='utf-8'))
+            safe = re.sub(r'[^A-Za-z0-9._-]', '-', 'owner/repo#1')
+            with mock.patch.dict(os.environ, {'FACTORY_REPO': str(control),
+                                             'FACTORY_CONFIG': str(control / 'config.yaml'),
+                                             'FACTORY_LEDGER': str(control / 'ledger.json'),
+                                             'FACTORY_PROGRESS': str(control / 'progress.jsonl')}), \
+                    mock.patch.object(gate, 'run', lambda a, c, **kw: self.fake(a, c)), \
+                    mock.patch.object(gate.quality_tools, 'semgrep_rules', lambda run, pin: ['--config', 'rules']):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    code = gate.main(['--repo-path', str(repo), '--key', 'owner/repo#1', '--only', 'bandit'])
+            self.assertEqual(code, 0, f'blockers={json.loads((control / "runs" / f"{safe}-quality-1.json").read_text())["blockers"]}')
+            self.assertEqual([p.name for p in (control / 'runs').iterdir()], [f'{safe}-quality-1.json'])
+            self.assertFalse((Path(repo) / 'runs').exists())
+            owned = list(hygiene.scratch_files({'runs': control / 'runs', 'state': control}, safe))
+            self.assertEqual([p.name for p in owned], [f'{safe}-quality-1.json'])
 
 
 def git_head():

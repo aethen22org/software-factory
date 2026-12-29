@@ -2884,6 +2884,19 @@ def _quality_languages(repo, pr, head):
     return detect_languages(paths) | detect_languages(changed, tracked=paths)
 
 
+def _sonar_job(repo, head):
+    """A legacy commit status is not a job: require a completed check run for this exact SHA."""
+    ok, data = run(["gh", "api", f"repos/{repo}/commits/{head}/check-runs?check_name=sonar&filter=latest"])
+    if (not ok or not isinstance(data, dict) or not isinstance(data.get("check_runs"), list)
+            or type(data.get("total_count")) is not int):
+        raise ValueError("sonar job unreadable")
+    rows = data["check_runs"]
+    if len(rows) != data["total_count"] or not rows or not all(
+            isinstance(row, dict) and row.get("name") == "sonar" and row.get("head_sha") == head
+            and row.get("status") == "completed" and row.get("conclusion") == "success" for row in rows):
+        raise ValueError("no completed sonar job on this head")
+
+
 def _quality_check(cfg, repo, num, entry, pr, head, comments, stage, checks=None):
     """Evidence only: never launch analysis or publish a label here."""
     # Legacy gate_owner-only installations predate team policy and the quality contract.
@@ -2902,6 +2915,8 @@ def _quality_check(cfg, repo, num, entry, pr, head, comments, stage, checks=None
         if not checks[0]:
             raise ValueError('quality checks unreadable or failing')
         languages = _quality_languages(repo, pr, head)
+        if "sonar=ci" in lines[4]:
+            _sonar_job(repo, head)
         event.update(validate_evidence(lines, languages, q, checks[1], local='sonar=local(0)' in lines[4]))
         event["status"] = "ok"
     except (ImportError, KeyError, TypeError, ValueError, IndexError) as exc:
@@ -3112,6 +3127,11 @@ def _review_gate(cfg, repo, num, labels, entry, phase, snapshot=None, comments=N
         entry.pop("repair")
         entry.pop("ready_head", None)
     action = _next_review(cfg, entry, snapshot, comments)
+    if comments is None and "quality" in cfg:
+        # The shared comments read failed: _next_review reports 'none', so readiness would be
+        # withheld without recording the quality failure the spec requires (#53 review F17).
+        _quality_check(cfg, repo, num, entry, pr, snapshot.get("headRefOid"), None, "review")
+        return "none", None, None
     if action or handoff:
         return action or "none", stage_from_action(action) or None, None
     if ids:

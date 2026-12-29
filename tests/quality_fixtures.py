@@ -9,13 +9,26 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / 'scripts/quality_gate.py'
 FIXTURES = ROOT / 'tests/fixtures'
+sys.path.insert(0, str(ROOT / 'scripts'))
+from quality_tools import LINT_CONFIGS, SUPPRESSION  # noqa: E402
 
 
 def command(root, *argv):
     subprocess.run(argv, cwd=root, check=True)
 
 
+def trusted_setup(root):
+    """The gate never reads a fixture's own lint or suppression config."""
+    for tool, name in LINT_CONFIGS.items():
+        if not (ROOT / 'scripts' / name).is_file():
+            raise RuntimeError(f'trusted {name} missing for {tool}')
+    for path in root.rglob('*'):
+        if path.is_file() and path.name in SUPPRESSION:
+            raise RuntimeError(f'untrusted suppression policy in fixture: {path.name}')
+
+
 def verify(root, tools, expected):
+    trusted_setup(root)
     command(root, 'git', 'add', '--all')
     command(root, 'git', '-c', 'user.name=CI', '-c', 'user.email=ci@example.invalid',
             'commit', '--quiet', '-m', 'quality canary')

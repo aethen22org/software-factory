@@ -1,0 +1,29 @@
+"""One restricted environment for external scanners and a project's own tests.
+
+A worker's environment carries the factory's tokens and live locations. Nothing here may
+reach a scanner, a build or a repository's test suite: only the OS/toolchain variables below
+travel, plus the explicitly forwarded tool settings.
+"""
+import os
+import re
+
+ALLOWED = {'PATH', 'PATHEXT', 'SYSTEMROOT', 'COMSPEC', 'HOME', 'USERPROFILE', 'TMP', 'TEMP',
+           'TMPDIR', 'LOCALAPPDATA', 'APPDATA', 'LANG', 'GOPATH', 'GOCACHE', 'GOMODCACHE',
+           'GOPROXY', 'JAVA_HOME', 'VIRTUAL_ENV', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE'}
+# Tool settings the pinned adapters need. Credentials are never forwarded implicitly:
+# a Sonar token arrives through build(extra=...), never from os.environ.
+FORWARDED = ('FACTORY_SEMGREP_RULES', 'TFLINT_PLUGIN_DIR', 'TRIVY_CACHE_DIR', 'GOVULNDB')
+
+
+def build(extra=None):
+    env = {k: v for k, v in os.environ.items() if k.upper() in ALLOWED}
+    env.update(GIT_TERMINAL_PROMPT='0', GOTOOLCHAIN='local', PYTHONUTF8='1',
+               PIP_NO_INPUT='1', SEMGREP_SEND_METRICS='off')
+    for name in FORWARDED:
+        value = os.environ.get(name)
+        if value:
+            env[name] = value
+    for name, value in (extra or {}).items():
+        if re.fullmatch('[A-Z_][A-Z_0-9]*', str(name)) and value:
+            env[str(name)] = str(value)
+    return env

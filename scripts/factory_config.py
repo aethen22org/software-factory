@@ -319,15 +319,33 @@ def find_config(script_file=None):
 
 def progress_path(script_file):
     """Resolve the same local log for the stage writer and the daily reader."""
+    _, resolved = resolved_paths(script_file)
+    return (os.environ.get("FACTORY_PROGRESS") or _expand(resolved["paths"].get("progress") or "", resolved)
+            or os.path.join(resolved["repo_root"], "logs", "progress.jsonl"))
+
+
+def resolved_paths(script_file=None):
+    """The control plane roots every artifact writer shares: repo, runs, state, config.
+
+    Precedence matches progress_path: env override -> config paths -> location derived from
+    the script. Stage reports belong to the control plane's runs directory, never a worker's
+    worktree, so cleanup ownership stays single-sourced (#53 review F19).
+    """
     _, cfg = find_config(script_file)
     paths = cfg.get("paths") or {}
     if not isinstance(paths, dict):
         paths = {}
     derived = derived_repo_root(script_file)
-    resolved = {"local_root": directory_path(cfg.get("local_root") or derived)}
+    resolved = {"local_root": directory_path(cfg.get("local_root") or derived), "paths": paths}
     root = os.environ.get("FACTORY_REPO") or _expand(paths.get("repo_root") or "", resolved) or derived
     resolved["repo_root"] = directory_path(root)
     resolved["config"] = (os.environ.get("FACTORY_CONFIG") or _expand(paths.get("config") or "", resolved)
                           or os.path.join(resolved["repo_root"], "config.yaml"))
-    return (os.environ.get("FACTORY_PROGRESS") or _expand(paths.get("progress") or "", resolved)
-            or os.path.join(resolved["repo_root"], "logs", "progress.jsonl"))
+    return cfg, resolved
+
+
+def runs_path(script_file):
+    """Where machine reports live: {repo_root}/runs unless config or env says otherwise."""
+    _, resolved = resolved_paths(script_file)
+    return (os.environ.get("FACTORY_RUNS") or _expand(resolved["paths"].get("runs") or "", resolved)
+            or os.path.join(resolved["repo_root"], "runs"))

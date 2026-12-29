@@ -89,9 +89,21 @@ class FakeConnection:
             if not self.state.frozen:
                 self.state.conditions[row['metric']] = (row['op'], float(row['error']))
             self.response = FakeResponse(200, {})
+        elif route == 'qualitygates/update_condition':
+            row = params(body)
+            if not self.state.frozen:
+                self.state.conditions[row['metric']] = (row['op'], float(row['error']))
+            self.response = FakeResponse(200, {})
+        elif route == 'qualitygates/delete_condition':
+            row = params(body)
+            if not self.state.frozen:
+                self.state.conditions.pop(row.get('metric'), None)
+            self.response = FakeResponse(200, {})
         elif route == 'qualitygates/show':
+            # Community Build identifies conditions by UUID; update/delete need it.
             self.response = FakeResponse(200, {'conditions': [
-                {'metric': m, 'op': op, 'error': err} for m, (op, err) in sorted(self.state.conditions.items())]})
+                {'id': 'cond-' + metric, 'metric': metric, 'op': op, 'error': err}
+                for metric, (op, err) in sorted(self.state.conditions.items())]})
         elif route == 'qualitygates/select':
             self.state.gate_name = self.state.gates[-1]
             self.response = FakeResponse(200, {})
@@ -223,8 +235,21 @@ class SonarGateTest(unittest.TestCase):
                                   rules, ['python'], ['-Dsonar.sources=.'])
                 server.result.return_value = {'status': 'OK', 'conditions': evaluated,
                                               'ignoredConditions': None}
+                with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
+                    # A green overall verdict must not hide conditions nobody evaluated (#53 F5).
+                    sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
+                                  rules, ['python'], ['-Dsonar.sources=.'])
+                complete = [{'metricKey': key, 'status': 'OK'} for key in rules]
+                server.result.return_value = {'status': 'OK', 'conditions': complete,
+                                              'ignoredConditions': None}
                 self.assertTrue(sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
                                               rules, ['python'], ['-Dsonar.sources=.']))
+                red = [{'metricKey': key, 'status': 'OK' if key != 'new_violations' else 'ERROR'}
+                       for key in rules]
+                server.result.return_value = {'status': 'OK', 'conditions': red,
+                                              'ignoredConditions': None}
+                self.assertFalse(sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
+                                               rules, ['python'], ['-Dsonar.sources=.']))
 
     def test_scanner_identity_must_match(self):
         server = sonar.Server('http://127.0.0.1:9000', '')
@@ -245,6 +270,47 @@ class SonarGateTest(unittest.TestCase):
             with mock.patch.dict(__import__('os').environ, {'SONAR_TOKEN': ''}, clear=False):
                 with self.assertRaisesRegex(RuntimeError, 'missing Sonar token'):
                     sonar.analyze(Path(self.tmp), 'head', q, ['python'], smoke=False)
+
+
+    def test_scanner_env_is_restricted(self):
+        """The Sonar scanner must not inherit unrelated factory credentials (#53 F12)."""
+        server = sonar.Server('http://127.0.0.1:9000', 'tok')
+        seen = []
+
+        def run(argv, **kwargs):
+            seen.append(([str(a) for a in argv], kwargs.get('env')))
+            target = Path([a for a in argv if a.startswith('-Dsonar.scanner.metadataFilePath=')][0].split('=', 1)[1])
+            target.write_text('projectKey=factory-head\nserverUrl=http://127.0.0.1:9000\nceTaskId=T1\n',
+                              encoding='utf-8')
+            return mock.Mock(returncode=0)
+        with mock.patch.object(sonar.subprocess, 'run', run), mock.patch.object(server, 'result'), \
+                mock.patch.dict(os.environ, {'SONAR_TOKEN': 'sonar-secret', 'GH_TOKEN': 'factory-credential',
+                                             'FACTORY_LEDGER': 'ledger.json'}, clear=False):
+            sonar.scan(server, 'tok', Path(self.tmp), 'head', 'factory-head', ['-Dsonar.sources=.'])
+        argv, env = seen[0]
+        self.assertEqual(env['SONAR_TOKEN'], 'tok')
+        self.assertNotIn('GH_TOKEN', env)
+        self.assertNotIn('FACTORY_LEDGER', env)
+        self.assertIn('PATH', env)
+        self.assertTrue([a for a in argv if a.startswith('-Dsonar.projectKey=factory-head')])
+
+    def test_analyze_establishes_a_comparison_period(self):
+        """Without a base analysis there are no new-code measurements to verify (#53 F5)."""
+        seen = []
+
+        def scan(server, token, root, sha, project, options):
+            seen.append(sha)
+            return {'status': 'OK', 'conditions': [{'metricKey': key, 'status': 'OK'}
+                                                   for key in sonar.conditions(CFG, True)],
+                    'ignoredConditions': None}
+        with mock.patch.object(sonar, 'Server') as stub, mock.patch.object(sonar, 'scan', scan), \
+                mock.patch.object(sonar, 'reference', lambda *args, **kw: seen.append(args[3])), \
+                mock.patch.object(sonar, 'base_commit', lambda root: 'e' * 40):
+            stub.return_value.wait = lambda: None
+            stub.return_value.configure = lambda *args, **kw: None
+            with mock.patch.dict(os.environ, {'SONAR_TOKEN': 'tok'}, clear=False):
+                self.assertTrue(sonar.analyze(Path(self.tmp), 'a' * 40, CFG, ['python'], smoke=False))
+        self.assertEqual(seen, ['e' * 40, 'a' * 40])
 
 
 class ProvisioningTest(unittest.TestCase):
@@ -283,18 +349,22 @@ class ProvisioningTest(unittest.TestCase):
         (primary / 'scripts').mkdir(parents=True)
         (primary / '.git').mkdir()
 
-        def check(cwd, env, tty=True):
-            with mock.patch.object(Path, 'cwd', return_value=cwd), \
+        def check(cwd, env, tty=True, name='nt'):
+            with mock.patch.object(setup.os, 'name', name), \
+                    mock.patch.object(Path, 'cwd', return_value=cwd), \
                     mock.patch.object(sys.stdin, 'isatty', lambda: tty), \
                     mock.patch.object(sys.stdout, 'isatty', lambda: tty), \
                     mock.patch.dict(os.environ, env, clear=True), \
                     mock.patch.object(setup, 'HERE', primary / 'scripts'):
                 return setup.operator()
 
+        # The pinned archives are Windows releases: only a simulated Windows operator terminal passes.
         self.assertTrue(check(primary, {}))
         self.assertFalse(check(primary, {}, tty=False))
+        self.assertFalse(check(primary, {}, name='posix'))
         for env in ({'FACTORY_STAGE_WORKER': '1'}, {'FACTORY_DAILY': '1'}, {'FACTORY_AUDIT': '1'},
-                    {'FACTORY_ORCHESTRATOR': '1'}, {'CI': 'true'}, {'HERMES_SESSION_ID': 'x'}):
+                    {'FACTORY_ORCHESTRATOR': '1'}, {'CI': 'true'}, {'GITHUB_ACTIONS': 'true'},
+                    {'HERMES_SESSION_ID': 'x'}):
             self.assertFalse(check(primary, env), env)
         self.assertFalse(check(primary / 'runs' / 'wt-aethen22org-software-factory-53', {}))
         self.assertFalse(check(self.tmp / 'other', {}))
@@ -308,6 +378,31 @@ class ProvisioningTest(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     setup.install(self.pins(), self.tmp / 'tools')
         call.assert_not_called()
+
+    def test_tflint_probe_and_install_use_the_trusted_config(self):
+        """A fixture or product tree never supplies the lint config the adapters need (#53 F7)."""
+        seen = []
+
+        def run(argv, **kwargs):
+            seen.append(([str(a) for a in argv], kwargs.get('env')))
+            return mock.Mock(returncode=0, stdout='plugin aws: v0.50.0\n', stderr='')
+        with mock.patch.object(setup, 'call', run), mock.patch.object(setup, 'HERE', ROOT / 'scripts'):
+            self.assertTrue(setup.probe('tflint-aws', '0.50.0', self.tmp / 'tools'))
+        self.assertIn(str(ROOT / 'scripts' / 'quality.tflint.hcl'), seen[0][0])
+
+        seen.clear()
+        with mock.patch.object(setup, 'operator', lambda: True), \
+                mock.patch.object(setup, 'input', lambda prompt: 'INSTALL'), \
+                mock.patch.object(setup, 'call', run), \
+                mock.patch.object(setup, 'fetch', lambda *args, **kwargs: None), \
+                mock.patch.object(setup, 'HERE', ROOT / 'scripts'), \
+                mock.patch.dict(os.environ, {'PATH': 'C:\\Windows\\System32'}, clear=True):
+            setup.install(CFG['tool_versions'], self.tmp / 'tools')
+            plugin_dir = os.environ.get('TFLINT_PLUGIN_DIR')
+        init = [row for row in seen if row[0][:2] == ['tflint', '--init']]
+        self.assertEqual(len(init), 1)
+        self.assertIn(str(ROOT / 'scripts' / 'quality.tflint.hcl'), init[0][0])
+        self.assertEqual(plugin_dir, str((self.tmp / 'tools' / '.tflint' / 'plugins')))
 
     def test_fetch_requires_the_pinned_digest(self):
         def curl(argv, **kwargs):

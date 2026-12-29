@@ -47,7 +47,7 @@ def probe(name, pin, base):
     if name == 'sonarqube':
         return bool(call(['docker', 'image', 'inspect', '--format', '{{.Id}}', pin]).stdout.strip())
     cmd = {'go': ['go', 'version'], 'govulncheck': ['govulncheck', '-version'],
-           'tflint-aws': ['tflint', '--version', '--config', str(Path.cwd() / '.tflint.hcl')],
+           'tflint-aws': ['tflint', '--version', '--config', str(HERE / 'quality.tflint.hcl')],
            'golangci-lint': ['golangci-lint', 'version']}.get(name, [name, '--version'])
     result = call(cmd)
     text = result.stdout + '\n' + result.stderr
@@ -73,9 +73,12 @@ def inventory(pins, state):
 
 def operator():
     # No worker, scheduled task, redirected stdin or copied runtime script can provision.
+    # The pinned release archives are Windows artifacts, so provisioning stays on Windows;
+    # --check works anywhere an operator terminal has the tools already installed.
     if (os.name != 'nt' or not sys.stdin.isatty() or not sys.stdout.isatty()
             or any(os.environ.get(k) for k in ('FACTORY_STAGE_WORKER', 'FACTORY_DAILY', 'FACTORY_AUDIT',
-                                               'FACTORY_ORCHESTRATOR', 'CI', 'HERMES_SESSION_ID'))):
+                                               'FACTORY_ORCHESTRATOR', 'CI', 'GITHUB_ACTIONS',
+                                               'HERMES_SESSION_ID'))):
         return False
     root = Path.cwd().resolve()
     return (root == HERE.parent and (root / '.git').is_dir()
@@ -116,9 +119,10 @@ def install(pins, base):
     paths = [base / 'bin', base / 'go/bin', base / ('sonar-scanner-' + pins['sonar-scanner']) / 'bin',
              base / 'venv/Scripts']
     os.environ['PATH'] = os.pathsep.join(map(str, paths)) + os.pathsep + os.environ['PATH']
+    os.environ['TFLINT_PLUGIN_DIR'] = str((base / '.tflint' / 'plugins').resolve())
     call(['go', 'install', 'golang.org/x/vuln/cmd/govulncheck@v' + pins['govulncheck']],
          env=dict(os.environ, GOBIN=str(paths[0])))
-    call(['tflint', '--init', '--config', str(Path.cwd() / '.tflint.hcl')])
+    call(['tflint', '--init', '--config', str(HERE / 'quality.tflint.hcl')])
     call(['py', '-3.12', '-m', 'venv', str(base / 'venv')])
     call([str(paths[-1] / 'python.exe'), '-m', 'pip', 'install', '-r', 'requirements-tools.txt'])
     rules = base / 'semgrep-rules'
@@ -128,6 +132,7 @@ def install(pins, base):
     call(['docker', 'pull', pins['sonarqube']])
     os.environ['FACTORY_SEMGREP_RULES'] = str((base / 'semgrep-rules').resolve())
     print('Prepend to your tools terminal PATH:', os.pathsep.join(map(str, paths)))
+    print('Export TFLINT_PLUGIN_DIR:', os.environ['TFLINT_PLUGIN_DIR'])
 
 
 def main():

@@ -130,13 +130,18 @@ def validate_evidence(lines, languages, q, passed_jobs, local=False):
                     and q['coverage_min'] <= float(value) <= 100, 'Coverage')
     tools = _fields(lines[4], 'Tools')
     # The receipt names configured scanners plus Sonar's aggregate verdict when local.
-    require(required_tools(q, languages) <= set(tools) and set(tools) <= required_tools(q, languages | {'sonar'}), 'Tools')
+    need = required_tools(q, languages)
+    require(need <= set(tools) and set(tools) <= need | {'sonar'}, 'Tools')
     for tool, value in tools.items():
         if value == 'ci':
             require(tool == 'sonar' and tool in passed_jobs, 'Tools')
         else:
             require(value == 'local(0)', tool)
-    require((bool(q['sonar_url']) and local) == (tools['sonar'] == 'local(0)'), 'Tools')
+    if 'sonar' in need:
+        # Shell-only trees have no Sonar analyzer; the mode check only applies when required.
+        require((bool(q['sonar_url']) and local) == (tools['sonar'] == 'local(0)'), 'Tools')
+    else:
+        require('sonar' not in tools, 'Tools')
     count = re.fullmatch(r'Exceptions: (\d{1,9})', lines[5])
     require(count, 'Exceptions')
     return {'languages': len(names), 'tools': len(tools), 'exceptions': int(count[1])}
