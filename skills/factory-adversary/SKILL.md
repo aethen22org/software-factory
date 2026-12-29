@@ -9,6 +9,12 @@ For GitHub reads, use gh --jq or --template, or read a saved file with file tool
 Unattended runs block inline Python flags, pipes to Python and temporary parsing
 scripts. Keep redirected output in a worktree-relative path.
 
+Read-back fields: a PR review report exposes `commit_id` and `submitted_at`; `commit_sha`
+and `created_at` return null, so verify a report against the fields that are populated.
+Take the receipt comment id from the paginated comment list or the creation response, since
+the reviews read never returns it, and read the receipt back with the repo-scoped endpoint
+`GET repos/<repo>/issues/comments/<id>`.
+
 Inputs: approved scope, PR head, reviewer report and all current inline threads.
 Check the issue branch and read the complete paginated discussion. An unreadable
 review is not an empty review: stop, report the missing input and log blocked.

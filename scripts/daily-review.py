@@ -36,8 +36,8 @@ except ImportError:                                  # a partial install reports
 STALL_TICKS = 6          # same item+stage seen this many ticks without moving -> chokepoint
 SLOW_SECONDS = 180       # a stage averaging above this is worth a proposal
 DECISION_PREFIXES = ("ASSERT-DRIFT", "ASSERT-MISSING", "ASSERT-TARGET-MISSING")
-DRIFT_PREFIXES = DECISION_PREFIXES + ("USER-CONFIG", "DRIFT", "MARKER-DRIFT", "MARKER-MISSING",
-                                     "MISSING-IN-DEFAULT", "STRAY-RUNTIME", "LOCAL-REF",
+DRIFT_PREFIXES = DECISION_PREFIXES + ("USER-CONFIG", "DRIFT", "DRIFT-DETAIL", "MARKER-DRIFT",
+                                     "MARKER-MISSING", "MISSING-IN-DEFAULT", "STRAY-RUNTIME", "LOCAL-REF",
                                      "DESTINATION-PROTECTED", "SURFACE-EMPTY")
 
 

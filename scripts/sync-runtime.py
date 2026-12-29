@@ -39,10 +39,12 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import factory_config                                 # noqa: E402
+import log_enrich                                     # noqa: E402
 import runtime_surface                                # noqa: E402
 
 # Source prefix in the default branch -> runtime destination key from resolve_locations().
@@ -54,6 +56,7 @@ DEFAULT_SURFACE = factory_config.DEFAULT_SYNC_SURFACE
 JUNK_DIRS = {"__pycache__", ".git"}
 PROTECTED_DESTINATIONS = {"config.yaml", ".env", "cron", "runtime"}
 RUNTIME_EXCEPTION = ("runtime", "software-factory")
+DRIFT_DETAIL_LIMIT = 20
 
 
 class SyncRefusedError(RuntimeError):
@@ -722,6 +725,40 @@ def _validate_progress(paths):
         raise SyncRefusedError(f"DESTINATION-PROTECTED progress {paths['progress']}")
 
 
+def _drift_token(lines, index):
+    """Look for a leading name, not a match inside a quoted string or assignment value."""
+    match = re.match(r"[ \t#*-]*([A-Za-z_][A-Za-z0-9_.:#-]{0,31})", lines[index])
+    if not match:
+        return "unnamed"
+    # A compact key:value pair must not expose the value, even if it looks like a name.
+    token = re.sub(r":.+", "", match[1])
+    # A short, innocent-looking name can continue a multiline credential. Check it in
+    # context, stopping before any assignment on this line so we can still name its key.
+    prefix = "".join(lines[:index]) + lines[index][:match.start(1)]
+    if not log_enrich.strip_credentials(prefix + token).endswith(token):
+        return "unnamed"
+    return token if log_enrich.sanitize(token, 32) == token else "unnamed"
+
+
+def _drift_detail(blob, installed):
+    """Count runtime changes relative to the blob. An absent copy needs the entire blob."""
+    before = blob.decode("utf-8", errors="replace").splitlines(keepends=True)
+    if installed is None:
+        before, after = [], before
+    else:
+        after = installed.decode("utf-8", errors="replace").splitlines(keepends=True)
+    added = removed = 0
+    token = None
+    for op, i, end_i, j, end_j in SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        added += end_j - j
+        removed += end_i - i
+        if token is None:
+            token = _drift_token(after, j) if j < end_j else _drift_token(before, i)
+    return added, removed, token or "unnamed"
+
+
 def sync(check_only=False):
     """Preflight the whole install, then compare and repair from a single remote commit."""
     _, local = factory_config.find_config(__file__)
@@ -809,25 +846,28 @@ def sync(check_only=False):
     # unmarked caller reads nothing there, and the skip is visible instead of silent (#35 F2).
     assertions = (runtime_surface.audit(paths, definitions) if role in ("orchestrator", "audit")
                   else [f"AUDIT-SKIPPED {a}" for a in sorted(artifacts)])
-    changed, marker = [], None
+    drift_details, marker = {}, None
     for name, dst in sorted(files.values()):
         if _canonical(dst) in blocked:
             continue
         if name not in names:
             continue
         blob = definitions[name] if name in definitions else _blob(repo_root, sha, name)
+        installed = None
         if os.path.isfile(dst):
             with open(dst, "rb") as fh:
-                if fh.read() == blob:
-                    continue
-        changed.append(name)
+                installed = fh.read()
+            if installed == blob:
+                continue
+        drift_details[name] = _drift_detail(blob, installed)
         if not check_only:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             with open(dst, "wb") as fh:
                 fh.write(blob)
     if _canonical(os.path.join(paths["runtime_scripts"], factory_config.MARKER_NAME)) not in blocked:
         marker = _sync_marker(config_blob, paths["runtime_scripts"], check_only)
-    return {"changed": changed, "missing_in_default": sorted(missing),
+    return {"changed": list(drift_details), "drift_details": drift_details,
+            "missing_in_default": sorted(missing),
             "stray_runtime": stray, "user_config": _user_groups(user, surface), "user_paths": user,
             "assertions": assertions, "protected": protected, "empty": empty,
             "sha": sha, "default": default, "head": head,
@@ -1051,6 +1091,12 @@ def main():
     if check:
         if not result["protected"]:
             print("DRIFT " + (" ".join(result["changed"]) if result["changed"] else "none"))
+        for name in result["changed"][:DRIFT_DETAIL_LIMIT]:
+            added, removed, token = result["drift_details"][name]
+            print(f"DRIFT-DETAIL {name} +{added}/-{removed} {token}")
+        hidden = len(result["changed"]) - DRIFT_DETAIL_LIMIT
+        if hidden > 0:
+            print(f"DRIFT-DETAIL TRUNCATED hidden={hidden}")
         for line in result["protected"]:
             print(line)
         for prefix in result["empty"]:

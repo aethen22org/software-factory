@@ -144,6 +144,23 @@ def dec(b):
     return (b or b"").decode("utf-8", "replace")
 
 
+class DriftDetailTest(unittest.TestCase):
+    def test_count_edits_and_use_only_the_first_changed_line(self):
+        detail = sync_mod._drift_detail
+        self.assertEqual(detail(b"keep\nold\nend\n", b"keep\nnew = 1\nend\nextra\n"), (2, 1, "new"))
+        self.assertEqual(detail(b"# removed rule\nkeep\n", b"keep\n"), (0, 1, "removed"))
+        self.assertEqual(detail(b"empty\n", b""), (0, 1, "empty"))
+        self.assertEqual(detail(b"\xff 123\nnext\n", None), (2, 0, "unnamed"))
+        self.assertEqual(detail(b"", b"key:private\n"), (1, 0, "key"))
+        self.assertEqual(detail(b"", b"name." * 8), (1, 0, ("name." * 8)[:32]))
+
+    def test_values_and_multiline_credential_tails_are_not_identifiers(self):
+        for prefix, extra in [(b"", b"'quoted value'"), (b"", b"ghp_" + b"x" * 40),
+                              (b'API_KEY="start\n', b'tail-value"'), (b"token: |\n", b"  tail-value")]:
+            with self.subTest(prefix=prefix):
+                self.assertEqual(sync_mod._drift_detail(prefix, prefix + extra), (1, 0, "unnamed"))
+
+
 class SyncFromDefaultBranchTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="fsf-sync6-")
@@ -194,6 +211,40 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         self.assertEqual(p2.returncode, 0)
         self.assertEqual(dec(p2.stdout).strip(), "DRIFT none")   # dirty tree reports no drift
 
+    def test_check_reports_extra_line_without_its_value(self):
+        p, _ = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        path = Path(self.rt, "alpha.py")
+        path.write_bytes(path.read_bytes() + b"runtime.setting = 'private fixture value'\xff\n")
+        p, _ = run_sync(self.repo, self.tmp, ["--check"])
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        self.assertEqual(dec(p.stdout).splitlines(), [
+            "DRIFT scripts/alpha.py", "DRIFT-DETAIL scripts/alpha.py +1/-0 runtime.setting"])
+        self.assertNotIn("private", dec(p.stdout + p.stderr))
+
+    def test_missing_copies_count_blob_lines_and_only_details_are_capped(self):
+        p, _ = run_sync(self.repo, self.tmp)
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        names = [f"scripts/extra-{n:02}.py" for n in range(22)]
+        for name in reversed(names):
+            Path(self.repo, name).write_bytes(b"first = 1\nsecond = 2\n")
+        merge_fixture(self.repo)
+        p, _ = run_sync(self.repo, self.tmp, ["--dry-run"])
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        self.assertEqual(dec(p.stdout).splitlines(), [
+            "DRIFT " + " ".join(names),
+            *(f"DRIFT-DETAIL {name} +2/-0 first" for name in names[:20]),
+            "DRIFT-DETAIL TRUNCATED hidden=2"])
+        self.assertFalse(Path(self.rt, "extra-00.py").exists())
+
+    def test_protected_destination_has_no_drift_detail(self):
+        Path(self.rt, "alpha.py").mkdir(parents=True)
+        with mock.patch.dict(os.environ, sync_env(self.repo, self.tmp)):
+            result = sync_mod.sync(check_only=True)
+        self.assertTrue(result["protected"])
+        self.assertNotIn("scripts/alpha.py", result["drift_details"])
+        self.assertEqual(result["drift_details"]["scripts/beta.py"], (1, 0, "merged"))
+
     def test_check_on_non_default_head_reports_and_does_not_exit_1(self):
         git(self.repo, "checkout", "-q", "-b", "factory-software-factory-1")
         p, _env = run_sync(self.repo, self.tmp, ["--check"])
@@ -210,6 +261,7 @@ class SyncFromDefaultBranchTest(unittest.TestCase):
         p, _env = run_sync(self.repo, self.tmp, ["--check"])
         self.assertEqual(p.returncode, 0)
         self.assertIn("MISSING-IN-DEFAULT scripts/unmerged.py", dec(p.stdout))
+        self.assertNotIn("DRIFT-DETAIL scripts/unmerged.py", dec(p.stdout))
         p2, env2 = run_sync(self.repo, self.tmp)
         self.assertEqual(p2.returncode, 1)
         self.assertIn("MISSING-IN-DEFAULT scripts/unmerged.py", dec(p2.stderr))
@@ -1103,8 +1155,9 @@ class HermesSurfaceTest(unittest.TestCase):
             with self.subTest(name=name):
                 path = self.runtime / Path(name).name
                 self.assertEqual(path.read_bytes(), self.blob(name))
-                path.write_bytes(b"edited definition")
-                self.assertEqual(self.cli("--check"), "DRIFT " + name)
+                path.write_bytes(b"# edited definition\n" + path.read_bytes())
+                self.assertEqual(self.cli("--check").splitlines(), [
+                    "DRIFT " + name, f"DRIFT-DETAIL {name} +1/-0 edited"])
                 self.cli()
                 self.assertEqual(path.read_bytes(), self.blob(name))
                 self.assertEqual(self.cli("--check"), "DRIFT none")
@@ -1214,8 +1267,9 @@ class HermesSurfaceTest(unittest.TestCase):
         self.cli()
         template = self.runtime / ".env.example"
         self.assertTrue(template.is_file())
-        template.write_bytes(b"stale")
-        self.assertEqual(self.cli("--check"), "DRIFT .env.example")
+        template.write_bytes(b"EXTRA_FIELD=fixture-only\n" + template.read_bytes())
+        self.assertEqual(self.cli("--check").splitlines(), [
+            "DRIFT .env.example", "DRIFT-DETAIL .env.example +1/-0 EXTRA_FIELD"])
         self.assertEqual(self.cli(), "synced .env.example")
         self.assertEqual(template.read_bytes(), self.blob(".env.example"))
         self.assertEqual(sentinel.read_bytes(), b"fixture only")
