@@ -2,6 +2,7 @@
 import json
 import os
 import re
+from collections import Counter
 from pathlib import Path
 
 from quality_exceptions import finding
@@ -21,6 +22,7 @@ SKIP = re.compile(r'(?i)(?:#|//|/\*|<!--)\s*(?:trivy:ignore|tfsec:ignore|checkov
 # Trusted, suppression-free policy files shipped with the factory (scripts/ is installed).
 POLICY_FILES = {'osv': 'quality.osv.toml', 'trivy': 'quality.trivyignore'}
 LINT_CONFIGS = {'golangci': 'quality.golangci.yml', 'tflint': 'quality.tflint.hcl'}
+STATIC = ('semgrep', 'bandit')
 
 
 def lint_config(tool):
@@ -54,10 +56,28 @@ def _static(tool, data):
         raise ValueError('incomplete scan')
     for row in _rows(data, 'results'):
         if tool == 'bandit':
-            code = row['code'].replace('\r\n', '\n')
-            yield row['test_id'], row['filename'], (row['line_number'], row['issue_text'], code)
+            span = row['line_range']
+            if not isinstance(span, list) or not span or span[0] != row['line_number']:
+                raise ValueError('invalid Bandit line range')
+            yield row['test_id'], row['filename'], (span[0], span[-1], row['issue_text'])
         else:
-            yield row['check_id'], row['path'], (row['start']['line'], row['extra']['message'])
+            yield row['check_id'], row['path'], (row['start']['line'], row['end']['line'], row['extra']['message'])
+
+
+def _static_anchor(path, span, sources):
+    """Use the affected lines, not coordinates or Bandit's numbered context."""
+    first, last, message = span
+    if path not in sources:
+        # Universal newlines keep identical checkouts stable across Windows and CI.
+        sources[path] = path.read_text(encoding='utf-8-sig').removesuffix('\n').split('\n')
+    lines = sources[path]
+    if (type(first) is not int or type(last) is not int or not 1 <= first <= last <= len(lines)
+            or not isinstance(message, str) or not message.strip()):
+        raise ValueError('invalid static finding span or message')
+    source = '\n'.join(lines[first - 1:last])
+    if not source.strip():
+        raise ValueError('empty static finding span')
+    return message, source
 
 
 def _audit(data, path):
@@ -143,7 +163,7 @@ def _trivy(data, filesystem=False):
 
 
 def parse(tool, data, path, filesystem=False):
-    if tool in ('semgrep', 'bandit'):
+    if tool in STATIC:
         return _static(tool, data)
     if tool in ('golangci', 'tflint'):
         return _lint(tool, data)
@@ -229,6 +249,7 @@ def commands(tool, root, files, run, pins):
 
 def scan(tool, root, files, run, pins, entries):
     results = []
+    sources = {}
     codes = []
     langs = set()
     manifests = []
@@ -271,7 +292,14 @@ def scan(tool, root, files, run, pins, entries):
             if tool in ('checkov', 'trivy') and manifest and path.as_posix() == Path(manifest).name:
                 path = Path(manifest)
             relative = (base / path).resolve().relative_to(root).as_posix()
-            item = finding(tool, rule, relative, detail, entries)
+            if tool in STATIC:
+                if relative not in tracked:
+                    raise ValueError('untracked static finding')
+                anchor = _static_anchor(root / relative, detail, sources)
+                item = finding(tool, rule, relative, anchor, entries)
+                item['line'] = detail[0]
+            else:
+                item = finding(tool, rule, relative, detail, entries)
             if tool == 'checkov':
                 item['resource'] = detail[0]
             elif tool == 'trivy' and isinstance(detail[0], dict):
@@ -279,6 +307,13 @@ def scan(tool, root, files, run, pins, entries):
             results.append(item)
     if not codes:
         raise RuntimeError('no scanner target')
+    if tool in STATIC:
+        # Identical statements in the same file are ambiguous. A single waiver
+        # must never hide a second call or choose one based on scanner order.
+        counts = Counter(item['hash'] for item in results)
+        for item in results:
+            if counts[item['hash']] > 1:
+                item['exception'] = None
     if tool == 'osv':
         langs = sca_languages(manifests, files)
     return max(codes), results, langs

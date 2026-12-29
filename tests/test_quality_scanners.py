@@ -116,8 +116,8 @@ class ScannerIntegrationTest(unittest.TestCase):
         self.assertEqual(inspected, {'python'})
         remaining = [row for row in rows if not row['exception']]
         for row in remaining:
-            print(row['path'], row['rule'], row['hash'])
+            print(row['path'], row.get('line'), row['rule'], row['hash'])
         self.assertEqual(len(remaining), 0, 'unregistered Bandit results')
-        self.assertEqual({row['exception'] for row in rows},
-                         {value for key, value in registry.items() if key[0] == 'bandit'})
+        self.assertCountEqual([row['exception'] for row in rows],
+                              [value for key, value in registry.items() if key[0] == 'bandit'])
         self.assertEqual(code, int(bool(rows)))

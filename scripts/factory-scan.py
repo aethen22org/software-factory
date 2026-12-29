@@ -2941,10 +2941,14 @@ def _exception_entries(repo, head, paths, q):
     if path not in paths:
         return 0
     ok, data = run(["gh", "api", f"repos/{repo}/contents/{path}?ref={head}"])
-    if not ok or not isinstance(data, dict) or not isinstance(data.get("content"), str):
+    if (not ok or not isinstance(data, dict) or data.get("encoding") != "base64"
+            or not isinstance(data.get("content"), str)):
         raise ValueError("exception registry unreadable")
     try:
-        text = base64.b64decode(data["content"], validate=True).decode("utf-8")
+        # GitHub wraps Contents API base64 at 60 columns, including a final LF.
+        # Remove only those line separators; keep strict alphabet/padding checks.
+        encoded = data["content"].replace("\n", "")
+        text = base64.b64decode(encoded, validate=True).decode("utf-8")
     except (ValueError, UnicodeDecodeError) as exc:
         raise ValueError("exception registry unreadable") from exc
     return len(registry(text))

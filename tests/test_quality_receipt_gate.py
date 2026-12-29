@@ -84,7 +84,7 @@ class Harness(unittest.TestCase):
         self.job = {'check_runs': [{'name': 'sonar', 'head_sha': HEAD, 'status': 'completed',
                                     'conclusion': 'success'}], 'total_count': 1}
         self.comments = [QUALITY_ROW] + CHAIN
-        self.contents = {'content': base64.b64encode(registry_text([]).encode('utf-8')).decode()}
+        self.contents = {'encoding': 'base64', 'content': base64.b64encode(registry_text([]).encode()).decode()}
         self.contents_read = True
         self.entry = {'run_started_at': '2026-01-01T08:00:00Z', 'coding_attempt': 1, 'review_attempt': 1,
                       'adversary_attempt': 1, 'pr': 7,
@@ -469,7 +469,22 @@ class ReceiptGateTest(Harness):
             self.tree['tree'].append({'type': 'blob', 'path': path})
             self.files['files'].append({'path': path, 'changeType': 'ADD'})
             self.files['changedFiles'] += 1
-        self.contents = {'content': base64.b64encode(registry_text(rows).encode('utf-8')).decode()}
+        self.contents = {'encoding': 'base64', 'content': base64.b64encode(registry_text(rows).encode()).decode()}
+
+    def test_github_wrapped_registry_at_readiness_and_landing(self):
+        self.with_registry([exception_entry('scan-launch')])
+        encoded = self.contents['content']
+        # Contents API wraps at 60 characters, including a final LF.
+        self.contents['content'] = ''.join(encoded[i:i + 60] + '\n' for i in range(0, len(encoded), 60))
+        row = dict(QUALITY_ROW, body=BODY.replace('Exceptions: 0', 'Exceptions: 1'))
+        ok, add, reason = self.readiness(comments=[row] + CHAIN)
+        self.assertTrue(ok and add, reason)
+        ok, message = self.merge(comments=[row])
+        self.assertTrue(ok, message)
+        self.contents['content'] = '!' + self.contents['content']
+        ok, add, reason = self.readiness(comments=[row] + CHAIN)
+        self.assertFalse(add)
+        self.assertIn('exception registry unreadable', reason)
 
     def test_receipt_cannot_claim_exceptions_the_head_registry_does_not_support(self):
         """EXCEPTIONSCOPE53: the waiver count gets the same head cross-check as every other field."""

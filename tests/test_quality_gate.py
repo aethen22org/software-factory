@@ -234,6 +234,68 @@ class ExceptionTest(unittest.TestCase):
             exceptions.registry(self.registry({'unknown': True}))
 
 
+class StaticIdentityTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.path = 'scripts/a.py'
+        (self.root / 'scripts').mkdir()
+        self.source = self.root / self.path
+        self.call = 'subprocess.run(\n    args, check=True)\n'
+        self.source.write_text(self.call, encoding='utf-8')
+
+    def scan(self, tool, spans, entries=None, message='check argv'):
+        if tool == 'bandit':
+            data = {'errors': [], 'metrics': {self.path: {}}, 'results': [
+                {'test_id': 'B603', 'filename': self.path, 'issue_text': message,
+                 'line_number': first, 'line_range': [first, last],
+                 'code': f'{first - 1} context\n{first} subprocess.run(\n{last}     args, check=True)\n'}
+                for first, last in spans]}
+        else:
+            data = {'errors': [], 'paths': {'scanned': [self.path]}, 'results': [
+                {'check_id': 'p/security', 'path': self.path, 'extra': {'message': message},
+                 'start': {'line': first}, 'end': {'line': last}} for first, last in spans]}
+        run = lambda argv, cwd, **kw: process(1, json.dumps(data))
+        with mock.patch.object(tools, 'semgrep_rules', return_value=['--config', 'rules']):
+            return tools.scan(tool, self.root, [self.path], run, CFG['tool_versions'], entries or {})[1]
+
+    def test_line_drift_preserves_only_the_same_multiline_finding(self):
+        for tool, rule in [('bandit', 'B603'), ('semgrep', 'p/security')]:
+            with self.subTest(tool=tool):
+                self.source.write_bytes(self.call.encode())
+                row, = self.scan(tool, [(1, 2)])
+                key = (tool, rule, self.path, row['hash'])
+                entries = {key: 'reviewed'}
+                self.source.write_bytes(('# moved\n' + self.call + '# new context\n').replace('\n', '\r\n').encode())
+                moved, = self.scan(tool, [(2, 3)], entries)
+                self.assertEqual(moved['hash'], row['hash'])
+                self.assertEqual(moved['exception'], 'reviewed')
+                self.assertEqual(moved['line'], 2)
+                for wrong in ((*key[:3], '0' * 64), (tool, rule, 'b.py', key[3]), (tool, 'other', *key[2:])):
+                    self.assertIsNone(self.scan(tool, [(2, 3)], {wrong: 'wrong'})[0]['exception'])
+                self.assertIsNone(self.scan(tool, [(2, 3)], entries, message='new risk')[0]['exception'])
+                self.source.write_text(self.call.replace('args', 'other'), encoding='utf-8')
+                changed, = self.scan(tool, [(1, 2)], entries)
+                self.assertNotEqual(changed['hash'], row['hash'])
+                self.assertIsNone(changed['exception'])
+
+    def test_one_exception_cannot_cover_duplicate_statements(self):
+        self.source.write_text(self.call * 2, encoding='utf-8')
+        for tool in ('bandit', 'semgrep'):
+            with self.subTest(tool=tool):
+                row, = self.scan(tool, [(1, 2)])
+                entries = {(tool, row['rule'], self.path, row['hash']): 'reviewed'}
+                rows = self.scan(tool, [(1, 2), (3, 4)], entries)
+                self.assertEqual([r['exception'] for r in rows], [None, None])
+
+    def test_invalid_finding_span_blocks_instead_of_hashing_empty_source(self):
+        for tool in ('bandit', 'semgrep'):
+            for span in ((0, 1), (2, 1), (1, 99)):
+                with self.subTest(tool=tool, span=span), self.assertRaises(ValueError):
+                    self.scan(tool, [span])
+
+
 class AdapterTest(unittest.TestCase):
     def test_trivy_and_checkov_plan(self):
         trivy = {'SchemaVersion': 2, 'ArtifactName': 'plan.json',
@@ -294,23 +356,7 @@ class AdapterTest(unittest.TestCase):
                         list(tools.commands('semgrep', ROOT, [name], lambda *a: process(0),
                                             CFG['tool_versions']))
 
-    def test_semgrep_bandit_and_db_failure(self):
-        bandit = {'errors': [], 'metrics': {'scripts/a.py': {}}, 'results': [{'test_id': 'B603', 'filename': 'scripts/a.py',
-                                             'line_number': 1, 'issue_text': 'x', 'code': 'y'}]}
-        run = lambda argv, cwd, **kw: process(1, json.dumps(bandit))
-        with mock.patch.object(tools, 'semgrep_rules', return_value=['--config', 'rules']):
-            # argv is trusted; exception identity remains path/rule/deterministic detail.
-            semgrep = {'errors': [], 'paths': {'scanned': ['scripts/a.py']}, 'results': [{'check_id': 'p/security', 'path': 'scripts/a.py',
-                                             'start': {'line': 1}, 'extra': {'message': 'x'}}]}
-            semgrep_run = lambda argv, cwd, **kw: process(1, json.dumps(semgrep))
-            self.assertEqual(tools.scan('semgrep', ROOT, ['scripts/a.py'], semgrep_run,
-                                        CFG['tool_versions'], {})[1][0]['rule'], 'p/security')
-            row, = tools.scan('bandit', ROOT, ['scripts/a.py'], run, CFG['tool_versions'], {})[1]
-            key = ('bandit', 'B603', 'scripts/a.py', row['hash'])
-            for identity in (key, (*key[:3], '0' * 64), (*key[:2], 'b.py', key[3])):
-                result, = tools.scan('bandit', ROOT, ['scripts/a.py'], run, CFG['tool_versions'],
-                                     {identity: 'reviewed'})[1]
-                self.assertEqual(result['exception'], 'reviewed' if identity == key else None)
+    def test_osv_database_failure_blocks(self):
         fail = lambda argv, cwd, **kw: process(1, '', 'connection refused')
         with self.assertRaisesRegex(RuntimeError, 'unavailable'):
             tools.scan('osv', ROOT, ['go.mod'], fail, CFG['tool_versions'], {})
