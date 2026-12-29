@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from tests.test_quality_gate import CFG, ROOT, exceptions, gate, tools
-from tests.test_quality_provisioning import sonar
+from tests.test_quality_provisioning import measured_conditions, sonar
 from tests.quality_fixtures import expect
 
 
@@ -61,10 +61,10 @@ class ScannerIntegrationTest(unittest.TestCase):
             self.assertGreaterEqual(overall, CFG['coverage_min'])
             measured.append(value)
             status = 'OK' if value >= CFG['new_code_coverage_min'] else 'ERROR'
+            rows = measured_conditions(sonar.conditions(CFG, True), coverage=overall, new_coverage=value)
+            next(r for r in rows if r['metricKey'] == 'new_coverage')['status'] = status
             return {'status': status, 'period': {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'},
-                    'conditions': [{'metricKey': name, 'status': status if name == 'new_coverage' else 'OK',
-                                    'actualValue': str(value if name == 'new_coverage' else overall)}
-                                   for name in sonar.conditions(CFG, True)]}
+                    'conditions': rows, 'ignoredConditions': False}
 
         with mock.patch.object(sonar, 'command', run), mock.patch.object(sonar, 'scan', observe):
             sonar.coverage_canary(mock.Mock(), 'test', 'canary', CFG, 'base', 'head')

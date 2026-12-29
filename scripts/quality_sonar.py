@@ -34,24 +34,43 @@ def conditions(q, coverage):
     return rules
 
 
-def status_result(result, rules):
-    """Every configured condition must be measured and green, overall and on new code."""
-    if result['status'] == 'ERROR':
+def _breached(key, row, rule):
+    # Community Build can report OK for a condition without a measured value.
+    # Check the gate used by this analysis, not just the pre-scan configuration.
+    op, limit = rule
+    try:
+        value = float(row['actualValue'])
+        threshold = float(row['errorThreshold'])
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError('missing or invalid Sonar measurement') from exc
+    if row.get('comparator') != op or threshold != limit:
+        raise RuntimeError('Sonar analysis used a different condition')
+    if key.endswith('_rating'):
+        valid = value.is_integer() and 1 <= value <= 5
+    elif key.endswith('violations'):
+        valid = value.is_integer() and value >= 0
+    else:
+        valid = 0 <= value <= 100  # coverage and duplication percentages
+    if not valid or isinstance(row['actualValue'], bool) or isinstance(row['errorThreshold'], bool):
+        raise RuntimeError('invalid Sonar measurement')
+    return value > limit if op == 'GT' else value < limit
+
+
+def status_result(result, rules, *, expected_errors=frozenset()):
+    """Require exact agreement between policy, measurements and the server's verdict."""
+    if result['status'] == 'ERROR' and not expected_errors:
         return False
     period = result.get('period') or {}
     evaluated = {row['metricKey']: row for row in result['conditions']}
-    if (result['status'] != 'OK' or result.get('ignoredConditions') or set(evaluated) != set(rules)
+    if (result['status'] not in ('OK', 'ERROR') or result.get('ignoredConditions') is not False
+            or len(result['conditions']) != len(rules) or evaluated.keys() != rules.keys()
             or period.get('mode') != 'PREVIOUS_VERSION' or not period.get('date')
             or any(row['status'] not in ('OK', 'ERROR') for row in evaluated.values())):
         raise RuntimeError('incomplete Sonar evidence')
-    for key in ('coverage', 'new_coverage'):
-        if key in rules:
-            value = float(evaluated[key]['actualValue'])
-            if not 0 <= value <= 100:
-                raise RuntimeError('invalid Sonar coverage')
-            if value < rules[key][1]:
-                return False
-    return all(row['status'] == 'OK' for row in evaluated.values())
+    measured = {key for key, row in evaluated.items() if _breached(key, row, rules[key])}
+    reported = {key for key, row in evaluated.items() if row['status'] == 'ERROR'}
+    return (result['status'] == ('ERROR' if expected_errors else 'OK')
+            and reported == measured == expected_errors)
 
 
 class Server:
@@ -242,14 +261,11 @@ def coverage_canary(server, token, project, q, base, head):
             command([sys.executable, '-m', 'coverage', 'xml', '--include=sample.py'], tree)
             result = scan(server, token, tree, head, project, options + ['-Dsonar.python.coverage.reportPaths=coverage.xml'])
             lines = server.measured_lines(project, True)
-            rows = {r['metricKey']: r for r in result['conditions']}
-            if (rows['coverage']['status'] != 'OK' or float(rows['coverage']['actualValue']) < rules['coverage'][1]
-                    or rows['new_coverage']['status'] != ('OK' if covered else 'ERROR')
-                    or (float(rows['new_coverage']['actualValue']) >= rules['new_coverage'][1]) != covered
-                    or result['status'] != ('OK' if covered else 'ERROR') or result.get('ignoredConditions')
-                    or status_result(result, rules) != covered):
+            expected = set() if covered else {'new_coverage'}
+            if not status_result(result, rules, expected_errors=expected):
                 raise RuntimeError('new-code coverage canary mismatch')
-            print('Coverage canary:', result['status'], lines, rows['new_coverage']['actualValue'])
+            new = next(row for row in result['conditions'] if row['metricKey'] == 'new_coverage')
+            print('Coverage canary:', result['status'], lines, new['actualValue'])
 
 
 def analyze(root, head, q, languages, *, smoke=False, coverage_paths=None, comparison_repo=None):

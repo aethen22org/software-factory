@@ -135,6 +135,12 @@ def params(body):
     return {key: value[0] for key, value in parse_qs(body, keep_blank_values=True).items()}
 
 
+def measured_conditions(rules, **values):
+    # Community Build returns the comparator, threshold and actual value per metric.
+    return [{'metricKey': key, 'status': 'OK', 'comparator': op, 'errorThreshold': str(limit),
+             'actualValue': str(values.get(key, limit))} for key, (op, limit) in rules.items()]
+
+
 class SonarGateTest(unittest.TestCase):
     def setUp(self):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix='factory-sonar53-'))
@@ -275,9 +281,9 @@ class SonarGateTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
                     # A green overall verdict must not hide conditions nobody evaluated (#53 F5).
                     execute()
-                complete = [{'metricKey': key, 'status': 'OK', 'actualValue': '96'} for key in rules]
+                complete = measured_conditions(rules, coverage=96, new_coverage=96)
                 server.result.return_value = {'status': 'OK', 'conditions': complete,
-                                              'ignoredConditions': None}
+                                              'ignoredConditions': False}
                 with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
                     execute()
                 server.result.return_value['period'] = {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'}
@@ -289,6 +295,53 @@ class SonarGateTest(unittest.TestCase):
                 rows['new_coverage']['actualValue'] = '96'
                 rows['new_violations']['status'] = 'ERROR'
                 self.assertFalse(execute())
+
+    def test_green_status_cannot_override_any_measured_limit(self):
+        for coverage in (True, False):
+            rules = sonar.conditions(CFG, coverage)
+            result = {'status': 'OK', 'ignoredConditions': False, 'conditions': measured_conditions(rules),
+                      'period': {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'}}
+            self.assertTrue(sonar.status_result(result, rules))
+            for key, (op, limit) in rules.items():
+                with self.subTest(coverage=coverage, metric=key):
+                    outside = limit + (1 if op == 'GT' else -1)
+                    result['conditions'] = measured_conditions(rules, **{key: outside})
+                    self.assertFalse(sonar.status_result(result, rules))
+
+    def test_unmeasured_duplicate_or_changed_sonar_conditions_block(self):
+        rules = sonar.conditions(CFG, True)
+        result = {'status': 'OK', 'ignoredConditions': False,
+                  'period': {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'}}
+        for key, field, value in [('violations', 'actualValue', None), ('new_violations', 'actualValue', 'NaN'),
+                                  ('software_quality_security_rating', 'actualValue', '0'),
+                                  ('duplicated_lines_density', 'actualValue', '-1'),
+                                  ('new_coverage', 'errorThreshold', '50'), ('coverage', 'comparator', 'GT')]:
+            rows = measured_conditions(rules)
+            target = next(r for r in rows if r['metricKey'] == key)
+            if value is None:
+                target.pop(field)
+            else:
+                target[field] = value
+            with self.subTest(metric=key, field=field), self.assertRaises(RuntimeError):
+                sonar.status_result(dict(result, conditions=rows), rules)
+        rows = measured_conditions(rules)
+        with self.assertRaises(RuntimeError):
+            sonar.status_result(dict(result, conditions=[rows[0], *rows]), rules)
+
+    def test_dirty_canary_requires_only_the_measured_new_coverage_failure(self):
+        rules = sonar.conditions(CFG, True)
+        rows = measured_conditions(rules, coverage=92, new_coverage=50)
+        by_key = {row['metricKey']: row for row in rows}
+        by_key['new_coverage']['status'] = 'ERROR'
+        result = {'status': 'ERROR', 'ignoredConditions': False, 'conditions': rows,
+                  'period': {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'}}
+        self.assertFalse(sonar.status_result(result, rules))
+        self.assertTrue(sonar.status_result(result, rules, expected_errors={'new_coverage'}))
+        by_key['new_coverage']['actualValue'] = '95'
+        self.assertFalse(sonar.status_result(result, rules, expected_errors={'new_coverage'}))
+        by_key['new_coverage']['actualValue'] = '50'
+        by_key['violations'].update(status='ERROR', actualValue='1')
+        self.assertFalse(sonar.status_result(result, rules, expected_errors={'new_coverage'}))
 
     def test_real_period_counts_are_required_for_the_same_project(self):
         server = sonar.Server('http://127.0.0.1:9000', 'tok')
@@ -375,9 +428,8 @@ class SonarGateTest(unittest.TestCase):
         def scan(server, token, root, sha, project, options):
             seen.append(sha)
             return {'status': 'OK', 'period': {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'},
-                    'conditions': [{'metricKey': key, 'status': 'OK', 'actualValue': '90'}
-                                                   for key in sonar.conditions(CFG, True)],
-                    'ignoredConditions': None}
+                    'conditions': measured_conditions(sonar.conditions(CFG, True), coverage=90, new_coverage=90),
+                    'ignoredConditions': False}
         with mock.patch.object(sonar, 'Server') as stub, mock.patch.object(sonar, 'scan', scan), \
                 mock.patch.object(sonar, 'reference', lambda *args, **kw: seen.append(args[3])), \
                 mock.patch.object(sonar, 'base_commit', lambda root: 'e' * 40):
@@ -594,6 +646,20 @@ class ProvisioningTest(unittest.TestCase):
 class PolicyDocumentTest(unittest.TestCase):
     """Criterion 14: the policy doc is the registry, and the install doc pins match config."""
 
+    def test_factory_toolchain_pins_are_targets_of_both_dependency_scanners(self):
+        # AC4 includes the tools venv even though the factory runtime is stdlib-only.
+        manifest = 'requirements-tools.txt'
+        lines = (ROOT / manifest).read_text(encoding='utf-8').splitlines()
+        pins = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith('#')]
+        self.assertCountEqual(pins, [f"{name}=={CFG['tool_versions'][name]}" for name in setup.PIP_TOOLS])
+        tools = load('quality_tools')
+        for tool, flag in [('osv', '-L'), ('pip-audit', '-r')]:
+            with self.subTest(tool=tool):
+                self.assertIn(tool, CFG['tools']['python'])
+                command, = tools.commands(tool, ROOT, [manifest], None, CFG['tool_versions'])
+                argv, cwd, target = command
+                self.assertEqual((argv[-2:], cwd, target), ([flag, manifest], ROOT, manifest))
+
     def test_policy_doc_has_only_complete_specific_exception_identities(self):
         exceptions = load('quality_exceptions')
         text = (ROOT / 'docs' / 'QUALITY-GATES.md').read_text(encoding='utf-8')
@@ -604,6 +670,7 @@ class PolicyDocumentTest(unittest.TestCase):
             identity = tuple(row[k] for k in ('tool', 'rule', 'path', 'hash'))
             self.assertEqual(parsed[identity], row['id'])
             self.assertIn(row['tool'], policy_mod.TOOLS)
+            self.assertNotIn(row['tool'], ('osv', 'pip-audit'), 'AC4 requires zero factory advisories, not waivers')
             self.assertTrue((ROOT / row['path']).is_file())
             self.assertGreater(len(row['reason'].strip()), 20)
 
