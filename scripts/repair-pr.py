@@ -17,6 +17,9 @@ class Stop(RuntimeError):
     pass
 
 
+HEADS = "refs/heads/"
+
+
 def require(condition, reason):
     if not condition:
         raise Stop(reason)
@@ -51,7 +54,7 @@ def github_head(repo, pr, branch):
 
 
 def checkout(gitdir, branch):
-    require(git("symbolic-ref", "HEAD") == "refs/heads/" + branch, "wrong branch")
+    require(git("symbolic-ref", "HEAD") == HEADS + branch, "wrong branch")
     require(not git("status", "--porcelain", "--untracked-files=all"), "dirty checkout")
     for name in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
                  "BISECT_LOG", "sequencer", "index.lock"):
@@ -60,7 +63,7 @@ def checkout(gitdir, branch):
 
 
 def check_remote(branch, head, base):
-    refs = git("ls-remote", "--symref", "origin", "HEAD", "refs/heads/main", "refs/heads/" + branch)
+    refs = git("ls-remote", "--symref", "origin", "HEAD", "refs/heads/main", HEADS + branch)
     lines = refs.splitlines()
     require("ref: refs/heads/main\tHEAD" in lines and f"{base}\trefs/heads/main" in lines
             and f"{head}\trefs/heads/{branch}" in lines, "remote base, head or default moved")
@@ -76,7 +79,7 @@ def repair(repo, issue, pr, mode, tests):
     require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) and not repo.startswith("-")
             and issue > 0 and pr > 0, "invalid target")
     branch = f"factory-{repo.split('/')[1]}-{issue}"
-    ref = "refs/heads/" + branch
+    ref = HEADS + branch
     gitdir = Path(git("rev-parse", "--absolute-git-dir"))
     require(Path(git("rev-parse", "--show-toplevel")).resolve() == Path.cwd(), "run at worktree root")
     record = gitdir / "factory-repair.json"
@@ -107,7 +110,7 @@ def repair(repo, issue, pr, mode, tests):
         check_remote(branch, h, b)
         count = linear_count(b, h)
         require(count and git("merge-base", h, b) != b, "no repair needed")
-        state = dict(repo=repo, pr=pr, branch=branch, H=h, B=b, count=count, tests=list(tests))
+        state = {"repo": repo, "pr": pr, "branch": branch, "H": h, "B": b, "count": count, "tests": list(tests)}
         args = ["--no-update-refs", "--no-autostash", "--no-rebase-merges", "--no-fork-point",
                 "--reapply-cherry-picks", "--empty=stop", "origin/main"]
     else:

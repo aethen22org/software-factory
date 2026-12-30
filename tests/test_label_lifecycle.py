@@ -481,7 +481,7 @@ class LabelLifecycleTest(unittest.TestCase):
         self.assertEqual(saved[KEY]["review_recheck_attempt"], 2)
         self.assertEqual(saved[KEY]["review_attempt"], 3)      # a recheck never burns review turns
         self.assertEqual(saved[KEY]["finding_rounds"], {"101": 1, "102": 1})
-        self.assertEqual(scan.stage_delivered(CFG_L, REPO, 1, "review-recheck", BUILD, {}), True)
+        self.assertIs(scan.stage_delivered(CFG_L, REPO, 1, "review-recheck", BUILD, {}), True)
 
     def test_review_rounds_are_observations_only(self):
         self.stub_gh([issue_item(1, BUILD)], thread_read=(True, [{"id": 101, "body": "open"}]))

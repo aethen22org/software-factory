@@ -11,7 +11,7 @@ from tests.test_quality_receipt_gate import CFG_Q, CHAIN, HEAD, KEY, REPO, REVIE
 WORKFLOW = b'name: quality\n'
 PIN = hashlib.sha256(WORKFLOW).hexdigest()
 CFG = dict(CFG_Q, ci_repositories={REPO.upper(): PIN}, rerun_prefix='factory: rerun')
-CHECK = dict(name='factory-quality', bucket='pass', state='SUCCESS')
+CHECK = dict(name='quality / factory-quality', bucket='pass', state='SUCCESS')
 
 
 class CIGateTest(Harness):
@@ -26,7 +26,7 @@ class CIGateTest(Harness):
                             head_repository={'full_name': REPO}, event='pull_request',
                             path=self.contents['path'], head_sha=HEAD, pull_requests=[{'number': 7}],
                             status='completed', conclusion='success')
-        self.aggregate = dict(name='factory-quality', status='completed', conclusion='success',
+        self.aggregate = dict(name='quality / factory-quality', status='completed', conclusion='success',
                               run_id=14, run_attempt=3, head_sha=HEAD)
         self.jobs = [self.aggregate]
         self.other_runs = []
@@ -138,6 +138,11 @@ class CIGateTest(Harness):
         item = dict(self.work[0], handoff=scan.next_attempt(entry, 'adversary'))
         with patch.multiple(scan, run=self.gh, log_progress=self.logs.append):
             self.assertTrue(scan._handoff_current(CFG, item, {KEY: entry}))
+            blocker = dict(REVIEWS[0], submitted_at='2026-01-01T08:35:00Z',
+                           body=REVIEWS[0]['body'].replace('review evidence.', 'Factory blocker: QA tool missing'))
+            with patch(f'{__name__}.REVIEWS', [REVIEWS[0], blocker]):
+                self.assertFalse(scan._handoff_current(CFG, item, {KEY: entry}))
+                self.assertEqual(self.tick(entry), 'none')
             self.run_row['conclusion'] = 'failure'
             self.assertFalse(scan._handoff_current(CFG, item, {KEY: entry}))
         self.assertEqual(self.tick(entry), 'ci-blocked')
@@ -193,6 +198,32 @@ class CIGateTest(Harness):
         self.other_runs.append(dict(self.run_row, id=15, status='queued', conclusion=None))
         self.assertFalse(self.readiness(CFG, comments=CHAIN)[1])
 
+    def test_product_requires_pinned_caller_and_exact_nested_job(self):
+        repo = "aethen22org/example"
+        cfg = dict(CFG, ci_repositories={repo: PIN})
+        self.run_row.update(repository={"full_name": repo}, head_repository={"full_name": repo})
+
+        def gh(args):
+            self.assertIn(repo, " ".join(args))
+            return self.gh([part.replace(repo, REPO) for part in args])
+
+        with patch.object(scan, 'run', gh):
+            for name in ('factory-quality', 'other / factory-quality', 'quality / skipped'):
+                self.checks = [dict(CHECK, name=name)]
+                self.jobs = [dict(self.aggregate, name=name)]
+                self.assertFalse(scan.pr_checks(cfg, repo, 7)[0])
+                with self.assertRaises(ValueError):
+                    scan._ci_result(repo, 7, HEAD, PIN)
+            self.checks = [dict(CHECK, name='quality / factory-quality')]
+            self.jobs = [dict(self.aggregate, name='quality / factory-quality')]
+            self.assertTrue(scan.pr_checks(cfg, repo, 7)[0])
+            self.assertEqual(scan._ci_result(repo, 7, HEAD, PIN), {"ci_run": 14, "ci_attempt": 3})
+            with self.assertRaises(ValueError):
+                scan._ci_result(repo, 7, HEAD, "0" * 64)
+            self.jobs[0]["run_attempt"] = 2
+            with self.assertRaises(ValueError):
+                scan._ci_result(repo, 7, HEAD, PIN)
+
     def test_wait_wake_pending_revalidation_and_exit_collection(self):
         self.run_row.update(status='queued', conclusion=None)
         for status in ('queued', 'in_progress'):
@@ -232,7 +263,7 @@ class CIGateTest(Harness):
         self.assertTrue(self.readiness(CFG, comments=CHAIN)[1])
         self.assertTrue(self.merge(CFG, comments=[])[0])
         for bad in (dict(run_attempt=2), dict(run_id=15), dict(head_sha='f'*40), dict(status='queued'),
-                    dict(conclusion='skipped'), dict(conclusion='failure'), dict(name='fake')):
+                    dict(conclusion='skipped'), dict(conclusion='failure'), dict(name='factory-quality')):
             self.jobs = [dict(self.aggregate, **bad)]
             self.assertFalse(self.readiness(CFG, comments=CHAIN)[1], bad)
             self.assertFalse(self.merge(CFG)[0], bad)
@@ -254,7 +285,7 @@ class CIGateTest(Harness):
         self.assertFalse(self.merge(CFG)[0])
 
     def test_check_result_and_coding_author_both_matter(self):
-        for checks in (None, [], [dict(CHECK, name='other')], [dict(CHECK, state='SKIPPED', bucket='skipping')]):
+        for checks in (None, [], [dict(CHECK, name='factory-quality')], [dict(CHECK, state='SKIPPED', bucket='skipping')]):
             self.checks = checks
             self.assertFalse(self.readiness(CFG, comments=CHAIN)[1])
         self.checks = [CHECK]

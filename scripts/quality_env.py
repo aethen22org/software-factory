@@ -35,6 +35,8 @@ def build(extra=None):
     env = {k: v for k, v in os.environ.items() if k.upper() in ALLOWED}
     env.update(GIT_TERMINAL_PROMPT='0', GOTOOLCHAIN='local', PYTHONUTF8='1',
                PIP_NO_INPUT='1', SEMGREP_SEND_METRICS='off')
+    if os.environ.get('GIT_ALLOW_PROTOCOL') == 'file':
+        env['GIT_ALLOW_PROTOCOL'] = 'file'
     for name in FORWARDED:
         value = os.environ.get(name)
         if value:

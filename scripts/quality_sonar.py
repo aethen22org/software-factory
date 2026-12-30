@@ -221,7 +221,11 @@ def scan(server, token, root, sha, project, options):
                 '-Dsonar.scm.disabled=true', '-Dsonar.scm.revision=' + sha,
                 '-Dsonar.projectVersion=' + sha, '-Dsonar.scanner.metadataFilePath=' + str(report), *options]
         command(quality_env.sonar_command(args, root), root, token=token)
-        metadata = {line.partition('=')[0]: line.partition('=')[2] for line in report.read_text(encoding='utf-8').splitlines()}
+        lines = report.read_text(encoding='utf-8').splitlines()
+        metadata = {}
+        for line in lines:
+            key, value = line.split('=', 1)
+            metadata[key] = value
     if metadata['projectKey'] != project or metadata['serverUrl'].rstrip('/') != server.url:
         raise RuntimeError('Sonar scanner identity changed')
     return server.result(metadata['ceTaskId'], project)
@@ -263,7 +267,11 @@ def analyzed_sources(found, languages, tracked, minimum, hits):
             totals[lang][1] += count
             if hit:
                 covered.add(path)
-    if not hits <= covered:
+    _verify_totals(totals, hits, covered, minimum)
+
+
+def _verify_totals(totals, hits, covered, minimum):
+    if hits - covered:
         raise RuntimeError('Sonar coverage did not map to the reported files')
     for lang, (hit, count) in totals.items():
         if not count or hit * 100 < minimum * count:
@@ -351,7 +359,9 @@ def analyze(root, head, q, languages, *, smoke=False, coverage_paths=None,
         token = server.bootstrap()
     options = coverage_options(coverage_paths or {})
     if not (root / 'sonar-project.properties').is_file():
-        options.append('-Dsonar.sources=.')
+        options.extend(['-Dsonar.sources=.', '-Dsonar.exclusions=tests/**/*.py,**/*_test.go'])
+        if (root / 'tests').is_dir():
+            options.extend(['-Dsonar.tests=tests', '-Dsonar.test.inclusions=tests/**/*.py,tests/**/*_test.go'])
     project = 'factory-' + head + '-' + secrets.token_hex(6)
     if smoke:
         coverage_canary(server, token, project + '-canary', q, head)
@@ -365,24 +375,53 @@ def snapshot_files(root):
     return command(['git', 'ls-files', '-z'], root).stdout.split('\0')[:-1]
 
 
-def ci_reports(root, tree, minimum, tracked):
-    """The aggregate Sonar percentage cannot prove both fixture reports were produced."""
-    python = 'coverage.xml'
-    go = 'tests/fixtures/go_module/coverage.out'
-    for relative in (python, go):
-        source = root / relative
-        if not source.is_file() or source.resolve() != source:
-            raise RuntimeError('missing or unsafe CI coverage report')
-        # Exclusive creation also rejects reports already tracked at the analyzed head.
-        with (tree / relative).open('xb') as target:
-            target.write(source.read_bytes())
-    py_value = quality_coverage.python_report(tree / python, root)
-    total = command(['go', 'tool', 'cover', '-func=coverage.out'], (tree / go).parent)
-    if min(py_value, quality_coverage.go_total(total.stdout)) < minimum:
-        raise RuntimeError('CI coverage below the per-language minimum')
-    hits = quality_coverage.python_hits(tree / python, tracked)
-    hits.update(quality_coverage.go_hits(tree, go, tracked))
-    return {'python': [python], 'go': [go]}, hits
+def copy_report(folder, tree, relative):
+    source = folder / relative
+    if not source.is_file() or source.resolve() != source or ',' in relative:
+        raise RuntimeError('missing or unsafe CI coverage report')
+    with (tree / relative).open('xb') as target:
+        target.write(source.read_bytes())
+
+
+def ci_reports(root, tree, minimum, tracked, head):
+    """Check all caller modules, including reports supplied by a caller's native build."""
+    folder = Path(os.environ.get('FACTORY_COVERAGE_DIR', root)).resolve()
+    if folder != root and (folder / 'revision').read_text(encoding='ascii') != head:
+        raise RuntimeError('coverage revision mismatch')
+    languages = detect_languages(tracked)
+    paths, hits = {}, set()
+    if 'python' in languages:
+        python = quality_coverage.PYTHON_XML
+        copy_report(folder, tree, python)
+        if quality_coverage.python_report(tree / python, root) < minimum:
+            raise RuntimeError('CI Python coverage below minimum')
+        paths['python'] = [python]
+        hits.update(quality_coverage.python_hits(tree / python, tracked))
+    if 'go' in languages:
+        paths['go'], go_hits = go_reports(folder, tree, minimum, tracked)
+        hits.update(go_hits)
+    imported = languages & {'javascript', 'kotlin'}
+    if imported:
+        native = Path(os.environ.get('FACTORY_NATIVE_REPORTS', root)).resolve()
+        reports = quality_coverage.import_reports(native, tree, tracked, head)
+        for lang in sorted(imported):
+            value, paths[lang] = quality_coverage.measure(lang, tree, tracked, command, reports)
+            if value < minimum:
+                raise RuntimeError(f'CI {lang} coverage below minimum')
+    return paths, hits
+
+
+def go_reports(folder, tree, minimum, tracked):
+    profiles, hits = [], set()
+    for module in sorted(p for p in tracked if Path(p).name == 'go.mod'):
+        go = Path(module).with_name('coverage.out').as_posix()
+        copy_report(folder, tree, go)
+        total = command(['go', 'tool', 'cover', '-func=coverage.out'], (tree / go).parent)
+        if quality_coverage.go_total(total.stdout) < minimum:
+            raise RuntimeError('CI Go coverage below minimum')
+        hits.update(quality_coverage.go_hits(tree, go, tracked))
+        profiles.append(go)
+    return profiles, hits
 
 
 def main():
@@ -396,13 +435,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix='factory-quality-ci-') as tmp:
         tree = Path(tmp).resolve() / 'src'
         tracked = snapshot(root, head, tree)
-        cfg = factory_config.parse_config(tree / 'config.yaml')
+        cfg = factory_config.parse_config(Path(__file__).resolve().parents[1] / 'config.yaml')
         cfg['quality']['sonar_url'] = 'http://127.0.0.1:9000'
         q = policy(cfg)
-        paths, hits = ci_reports(root, tree, q['coverage_min'], set(tracked))
+        paths, hits = ci_reports(root, tree, q['coverage_min'], set(tracked), head)
         if not analyze(tree, head, q, sorted(detect_languages(tracked)), smoke=True,
                        coverage_paths=paths, tracked=tracked, hits=hits):
-            raise RuntimeError('control plane did not pass the custom gate')
+            raise RuntimeError('repository did not pass the overall gate')
     print('Sonar gate verified:', head)
 
 

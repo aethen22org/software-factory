@@ -8,7 +8,7 @@ IAC = {'terraform', 'dockerfile', 'shell', 'yaml'}
 TOOLS = {'sonar', 'semgrep', 'bandit', 'osv', 'pip-audit', 'govulncheck', 'golangci',
          'tflint', 'trivy'}
 VERSIONS = {'go', 'sonar-scanner', 'golangci-lint', 'govulncheck', 'tflint', 'tflint-aws',
-            'tflint-opa', 'trivy', 'osv-scanner', 'sonarqube', 'coverage', 'bandit', 'pip-audit', 'zizmor',
+            'tflint-opa', 'trivy', 'osv-scanner', 'sonarqube', 'coverage', 'bandit', 'pip', 'pip-audit', 'zizmor',
             'semgrep', 'semgrep-rules'}
 LIMITS = {'coverage_min': (80, 100),
           'duplication_max': (0, 3), 'max_issues': (0, 0)}
@@ -109,16 +109,15 @@ def _values(line, label):
 
 def _fields(line, label):
     parts = _values(line, label)
-    fields = dict(p.split('=', 1) for p in parts)
+    fields = {}
+    for part in parts:
+        key, value = part.split('=', 1)
+        fields[key] = value
     require(len(fields) == len(parts), label)
     return fields
 
 
-def validate_evidence(lines, languages, q, passed_jobs, local=False):
-    """One receipt, no inferred tools, no rounded-up coverage and no duplicate fields."""
-    names = _values(lines[2], 'Languages')
-    require(set(names) == languages and len(names) == len(languages), 'Languages')
-    coverage = _fields(lines[3], 'Coverage')
+def _validate_coverage(coverage, languages, q):
     if coverage.get('iac') == 'exempt' and languages & IAC:
         coverage.pop('iac')
     require(not (languages - IAC) - coverage.keys() and coverage.keys() <= languages, 'Coverage')
@@ -128,6 +127,14 @@ def validate_evidence(lines, languages, q, passed_jobs, local=False):
         else:
             require(re.fullmatch(r'\d{1,3}(?:\.\d+)?', value)
                     and q['coverage_min'] <= float(value) <= 100, 'Coverage')
+
+
+def validate_evidence(lines, languages, q, passed_jobs, local=False):
+    """One receipt, no inferred tools, no rounded-up coverage and no duplicate fields."""
+    names = _values(lines[2], 'Languages')
+    require(set(names) == languages and len(names) == len(languages), 'Languages')
+    coverage = _fields(lines[3], 'Coverage')
+    _validate_coverage(coverage, languages, q)
     tools = _fields(lines[4], 'Tools')
     # The receipt names configured scanners plus Sonar's aggregate verdict when local.
     need = required_tools(q, languages)

@@ -120,7 +120,7 @@ Only the **first non-empty line** of a comment can be a command, and **every com
 With the five quality policy files installed, the previous ten-entry baseline becomes
 `declared_surface install=15 assert=3`. For `ci_quality: true`, coding posts its delivery
 and exits. CI runs the toolchain. The scanner verifies the pinned workflow and successful
-`factory-quality` job on this exact PR head before review, readiness and landing. A
+`quality / factory-quality` job on this exact PR head before review, readiness and landing. A
 `waiting-for-ci` or `ci-blocked` item must not spawn another worker to poll CI.
 An operator can rerun CI or request a scoped coding repair. Preserve human approvals.
 

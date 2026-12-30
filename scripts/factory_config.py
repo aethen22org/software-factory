@@ -30,6 +30,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 MARKER_NAME = "factory-config.yaml"
+CONFIG_NAME = "config.yaml"
 
 # Only these per-item Markdown files belong to _post_comment and daily cleanup.
 COMMENT_SUFFIXES = ("merge-evidence", "forge-ping", "review-turns-ping")
@@ -50,6 +51,20 @@ def _acquire(lock, wait):
         fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
 
 
+def _acquire_until(lock, deadline):
+    while True:
+        try:
+            _acquire(lock, False)
+            return
+        except OSError as exc:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.2, remaining))
+                if time.monotonic() < deadline:
+                    continue
+            raise BlockingIOError(f"timed out waiting for {lock.name}") from exc
+
+
 @contextmanager
 def file_lock(path, *, wait=False, timeout=None):
     """Lock a stable sidecar. A timeout overrides wait and bounds non-blocking retries."""
@@ -59,18 +74,7 @@ def file_lock(path, *, wait=False, timeout=None):
         if timeout is None:
             _acquire(lock, wait)
         else:
-            deadline = time.monotonic() + timeout
-            while True:
-                try:
-                    _acquire(lock, False)
-                    break
-                except OSError as exc:
-                    remaining = deadline - time.monotonic()
-                    if remaining > 0:
-                        time.sleep(min(0.2, remaining))
-                        if time.monotonic() < deadline:
-                            continue
-                    raise BlockingIOError(f"timed out waiting for {path}") from exc
+            _acquire_until(lock, time.monotonic() + timeout)
         yield
 
 
@@ -126,9 +130,8 @@ def valid_duration(value):
 def append_progress(path, text):
     # Open only after acquiring the lock: even an appender queued during rotation
     # must write to the replacement, not to an unlinked old inode.
-    with file_lock(os.fspath(path) + ".lock", wait=True):
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(text)
+    with file_lock(os.fspath(path) + ".lock", wait=True), open(path, "a", encoding="utf-8") as fh:
+        fh.write(text)
 
 
 @contextmanager
@@ -245,13 +248,36 @@ def _scalar(value):
     return int(value) if value.isdigit() else value
 
 
-def parse_config_text(text):
-    """The same stdlib YAML subset for working files, live settings and Git blobs.
+def _literal_block(lines, i, indent, strip_newline):
+    block = []
+    margin = None
+    while i < len(lines):
+        raw = lines[i]
+        if raw.strip():
+            depth = len(raw) - len(raw.lstrip())
+            if depth <= indent:
+                break
+            margin = margin or depth
+        block.append(raw[margin:] if raw.strip() else "")
+        i += 1
+    return "\n".join(block).rstrip("\n") + ("" if strip_newline else "\n"), i
 
-    Tokenize literal blocks before discarding comments/blank lines. Support both
-    indented sequences and the indentless sequences emitted by YAML dumpers.
-    """
-    lines = text.splitlines()
+
+def _mapping_value(key, value):
+    if not value or value.startswith("#"):
+        return None
+    try:
+        return _scalar(value)
+    except ValueError as exc:
+        raise ValueError(f"{key}: {exc}") from exc
+
+
+def _sequence_scalar(item):
+    return item.startswith(("'", '"')) or (": " not in item and not item.endswith(":"))
+
+
+def _config_tokens(lines):
+    """Preserve comments and blank lines inside literal blocks."""
     tokens = []
     i = 0
     while i < len(lines):
@@ -263,7 +289,7 @@ def parse_config_text(text):
         indent = len(line) - len(line.lstrip())
         if body.startswith("- "):
             item = body[2:].strip()
-            if (": " not in item and not item.endswith(":")) or item.startswith(("'", '"')):
+            if _sequence_scalar(item):
                 tokens.append((indent, None, _scalar(item)))
                 continue
             tokens.append((indent, None, None))
@@ -274,25 +300,25 @@ def parse_config_text(text):
             raise ValueError("expected a mapping entry")
         value = value.strip()
         if value.partition(" #")[0].rstrip() in ("|", "|-"):
-            block = []
-            margin = None
-            while i < len(lines):
-                raw = lines[i]
-                if raw.strip():
-                    depth = len(raw) - len(raw.lstrip())
-                    if depth <= indent:
-                        break
-                    margin = margin or depth
-                block.append(raw[margin:] if raw.strip() else "")
-                i += 1
-            value = "\n".join(block).rstrip("\n") + ("" if value.startswith("|-") else "\n")
+            value, i = _literal_block(lines, i, indent, value.startswith("|-"))
         else:
-            try:
-                value = _scalar(value) if value and not value.startswith("#") else None
-            except ValueError as exc:
-                raise ValueError(f"{key}: {exc}") from exc
+            value = _mapping_value(key, value)
         tokens.append((indent, key.strip(), value))
+    return tokens
 
+
+def _child_container(tokens, i, indent, key):
+    if key is not None and i + 1 < len(tokens):
+        depth, next_key, _ = tokens[i + 1]
+        if next_key is None and depth >= indent:
+            # Keep an indentless sequence on the stack for its same-depth items.
+            return indent - int(depth == indent), []
+    return indent, {}
+
+
+def parse_config_text(text):
+    """Read the factory YAML subset, including indented and indentless sequences."""
+    tokens = _config_tokens(text.splitlines())
     root = {}
     stack = [(-1, root)]
     for i, (indent, key, value) in enumerate(tokens):
@@ -304,10 +330,8 @@ def parse_config_text(text):
             stack.pop()
             parent = stack[-1][1]
         if value is None:
-            following = tokens[i + 1] if i + 1 < len(tokens) else (-1, None, None)
-            sequence = following[1] is None and following[0] >= indent and key is not None
-            value = [] if sequence else {}
-            stack.append((indent - int(sequence and following[0] == indent), value))
+            depth, value = _child_container(tokens, i, indent, key)
+            stack.append((depth, value))
         if key is None:
             if not isinstance(parent, list):
                 raise ValueError("unexpected sequence entry")
@@ -322,6 +346,16 @@ def is_factory_config(cfg):
     return isinstance(cfg, dict) and ("owners" in cfg or "gate_owner" in cfg)
 
 
+def _config_candidates(script_file, env_cfg):
+    env_repo = os.environ.get("FACTORY_REPO")
+    if env_cfg:
+        yield env_cfg
+    if env_repo:
+        yield os.path.join(env_repo, CONFIG_NAME)
+    yield os.path.join(script_dir(script_file), MARKER_NAME)
+    yield os.path.join(derived_repo_root(script_file), CONFIG_NAME)
+
+
 def find_config(script_file=None):
     """Candidates in precedence order -> (path, cfg). Never fatal on a broken candidate.
 
@@ -333,39 +367,26 @@ def find_config(script_file=None):
     naming that path instead of falling through, so a mistake cannot re-create the defect.
     Nothing qualifies -> FileNotFoundError naming every path tried, in order, with reasons.
     """
-    sdir = script_dir(script_file)
-    derived = derived_repo_root(script_file)
     env_cfg = os.environ.get("FACTORY_CONFIG")
-    env_repo = os.environ.get("FACTORY_REPO")
-    candidates = []
-    if env_cfg:
-        candidates.append(env_cfg)
-    if env_repo:
-        candidates.append(os.path.join(env_repo, "config.yaml"))
-    candidates.append(os.path.join(sdir, MARKER_NAME))
-    candidates.append(os.path.join(derived, "config.yaml"))
-    seen, tried = [], []
-    for cand in candidates:
-        if cand in seen:
-            continue
-        seen.append(cand)
+    tried = []
+    for cand in dict.fromkeys(_config_candidates(script_file, env_cfg)):
         if not os.path.isfile(cand):
             tried.append(cand)
             continue
         try:
             cfg = parse_config(cand)
-        except (UnicodeDecodeError, OSError, ValueError) as e:   # noqa: BLE001
+        except (OSError, ValueError) as e:
             tried.append(f"{cand} (unreadable: {type(e).__name__})")
             if cand == env_cfg:
                 raise FileNotFoundError(f"factory config not found: {cand} (unreadable: "
                                         f"{type(e).__name__})") from e
             continue
-        tried.append(f"{cand} (not a factory config: no owners/gate_owner)")
-        if cand == env_cfg and not is_factory_config(cfg):
-            raise FileNotFoundError(f"factory config not found: FACTORY_CONFIG override "
-                                    f"{cand} declares neither owners nor gate_owner")
         if is_factory_config(cfg):
             return cand, cfg
+        if cand == env_cfg:
+            raise FileNotFoundError(f"factory config not found: FACTORY_CONFIG override "
+                                    f"{cand} declares neither owners nor gate_owner")
+        tried.append(f"{cand} (not a factory config: no owners/gate_owner)")
     raise FileNotFoundError("factory config not found: " + "; ".join(tried))
 
 
@@ -392,7 +413,7 @@ def resolved_paths(script_file=None):
     root = os.environ.get("FACTORY_REPO") or _expand(paths.get("repo_root") or "", resolved) or derived
     resolved["repo_root"] = directory_path(root)
     resolved["config"] = (os.environ.get("FACTORY_CONFIG") or _expand(paths.get("config") or "", resolved)
-                          or os.path.join(resolved["repo_root"], "config.yaml"))
+                          or os.path.join(resolved["repo_root"], CONFIG_NAME))
     return cfg, resolved
 
 

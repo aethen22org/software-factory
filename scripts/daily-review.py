@@ -94,6 +94,18 @@ def watched_repos(cfg):
     return sorted(set(repos)), errs
 
 
+def _missing_labels(repo, wanted):
+    ok, pages = run(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/labels?per_page=100"])
+    if not ok:
+        return [], str(pages)[:120] or "unreadable label page"
+    if (not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages)
+            or not all(isinstance(row, dict) and isinstance(row.get("name"), str)
+                       for page in pages for row in page)):
+        return [], "unreadable label page"
+    have = {row["name"] for page in pages for row in page}
+    return sorted(w for w in wanted if w not in have), ""
+
+
 def label_bootstrap(cfg):
     """Compare every label page with working_labels. The default gh label list
     stops after 30 labels, hiding locks on larger repositories. -> {"repos": n, "gaps": {repo: [missing labels sorted]},
@@ -110,20 +122,13 @@ def label_bootstrap(cfg):
     repos, list_errs = watched_repos(cfg)
     gaps, unknown_errors = {}, {}
     if not wanted:
-        for r in repos:
-            unknown_errors[r] = "config.yaml declares no working_labels"
+        unknown_errors = dict.fromkeys(repos, "config.yaml declares no working_labels")
     else:
         for r in repos:
-            ok, pages = run(["gh", "api", "--paginate", "--slurp", f"repos/{r}/labels?per_page=100"])
-            if (not ok or not isinstance(pages, list) or not pages
-                    or not all(isinstance(page, list) for page in pages)
-                    or not all(isinstance(row, dict) and isinstance(row.get("name"), str)
-                               for page in pages for row in page)):
-                unknown_errors[r] = str(pages)[:120] if not ok else "unreadable label page"
-                continue
-            have = {row["name"] for page in pages for row in page}
-            missing = sorted(w for w in wanted if w not in have)
-            if missing:
+            missing, error = _missing_labels(r, wanted)
+            if error:
+                unknown_errors[r] = error
+            elif missing:
                 gaps[r] = missing
     if not repos and list_errs:
         for e in list_errs:
@@ -185,6 +190,10 @@ def drift_audit():
     err = (p.stderr or p.stdout or b"").decode("utf-8", "replace").strip()
     if p.returncode != 0:
         return {"lines": [], "files": [], "failed": f"drift audit failed: {err[:200]}"}
+    return _parse_audit(out)
+
+
+def _parse_audit(out):
     lines, groups = [], {}
     files = set()
     for line in out.splitlines():
@@ -289,39 +298,7 @@ def summary_spans(events):
     return spans
 
 
-def main():
-    progress = resolve_progress()
-    _config_path, cfg = factory_config.find_config(__file__)
-    p = argparse.ArgumentParser()
-    p.add_argument("--hours", type=int, default=24)
-    p.add_argument("--cleanup", choices=("dry", "apply", "off"), default=None,
-                   help="#45 S3: defaults to config cleanup_mode; dry reports counts and writes nothing")
-    a = p.parse_args()
-    mode = (a.cleanup or str(cfg.get("cleanup_mode") or "off")).strip().lower()
-    if mode not in ("dry", "apply", "off"):
-        mode = "off"
-    # Only the daily job applies the configured default. A manual run needs
-    # an explicit --cleanup apply, even when run by the orchestrator.
-    if mode == "apply" and not a.cleanup and os.environ.get("FACTORY_DAILY") != "1":
-        mode = "off"
-    if mode == "apply" and (not file_hygiene or not file_hygiene.authorized(file_hygiene.resolve(cfg))):
-        print("cleanup blocked: daily/orchestrator authority required", file=sys.stderr)
-        sys.exit(1)
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=a.hours)
-    events = load(progress)
-    recent = []
-    for e in events:
-        ts = factory_config.progress_time(e)
-        if ts is not None and ts >= cutoff:
-            recent.append(e)
-
-    ticks = [e for e in recent if e.get("kind") == "tick"]
-    stages = [e for e in recent if e.get("kind") == "stage"]
-
-    print(f"WINDOW hours={a.hours} events={len(recent)} ticks={len(ticks)} stages={len(stages)}")
-    print(f"ticks actionable={sum(1 for t in ticks if t.get('actionable'))} "
-          f"tick_errors={sum(t.get('errors', 0) for t in ticks)}")
-
+def _stage_health(stages, events, cfg):
     health = defaultdict(lambda: {"n": 0, "fail": 0, "esc": 0, "dur": 0.0, "timed": 0, "workers": Counter()})
     evidence = skill_evidence(events, cfg)
     spans = summary_spans(events)
@@ -346,6 +323,10 @@ def main():
             h["dur"] += seconds
             h["timed"] += 1
         h["workers"][e.get("worker") or "none"] += 1
+    return health, by_stage, by_item, by_error
+
+
+def _print_health(health, by_stage):
     for stage in sorted(health):
         h = health[stage]
         avg = h["avg_s"] = h["dur"] / h["timed"] if h["timed"] else 0
@@ -357,6 +338,8 @@ def main():
         print(f"stage {stage} n={h['n']} fail={h['fail']} escalated={h['esc']} avg_s={avg:.0f} "
               f"workers={dict(sorted(h['workers'].items()))}{flag} skills={evidence_text(evidence_rows(by_stage[stage]))}")
 
+
+def _stalls_and_errors(by_item, by_error):
     stuck = [(k, sum(c.values())) for k, c in sorted(by_item.items()) if sum(c.values()) >= STALL_TICKS]
     stalls = [{"item": i, "stage": s, "count": n, "skills": evidence_rows(by_item[i, s])}
               for (i, s), n in stuck]
@@ -371,11 +354,10 @@ def main():
     for r in errors:
         print(f"error x{r['count']} {r['error'][:120]} skills={evidence_text(r['skills'])}")
 
-    proposals = [e for e in recent if e.get("kind") == "proposal"]
-    print(f"proposals filed in window={len(proposals)}")
-    for e in proposals[:10]:
-        print(f"  proposal {e.get('item')} {e.get('note','')[:100]}")
+    return stuck, stalls, errors
 
+
+def _report_drift(recent, cfg):
     # Drift audit (#27 §4): repo routines/config vs the runtime, and what the owner still owes.
     audit = drift_audit()
     summary = drift_summary(recent, audit, cfg)
@@ -389,6 +371,10 @@ def main():
           f"files={len(summary['files'])} user_config_roots={summary['user_config_roots']} "
           f"user_config_paths={summary['user_config_paths']}")
 
+    return summary
+
+
+def _report_labels(cfg):
     # working-label bootstrap (#28 C4): daily path only, never the tick. Fail-closed —
     # anything unreadable is reported as unknown, never as "gaps none".
     try:
@@ -399,23 +385,10 @@ def main():
     for line in bootstrap_lines(lb):
         print(line)
 
-    # Publish the reviewed evidence before any cleanup. If the report cannot
-    # be written, keep both the previous report and its source files for retry.
-    # An explicit preview is read-only, even for the report.
-    if a.cleanup != "dry":
-        folder = os.path.dirname(os.path.abspath(progress))
-        os.makedirs(folder, exist_ok=True)
-        factory_config.save_json(os.path.join(folder, "daily-report.json"), {
-            "window_hours": a.hours, "ticks": len(ticks), "stages": len(stages),
-            "health": {k: {"n": v["n"], "fail": v["fail"], "escalated": v["esc"],
-                           "avg_s": round(v["avg_s"], 1),
-                           "skills": evidence_rows(by_stage[k])}
-                       for k, v in sorted(health.items())},
-            "stalled": [f"{i}/{s}" for (i, s), n in stuck],
-            "stall_evidence": stalls, "top_errors": errors,
-            "drift": summary, "label_bootstrap": lb,
-        })
+    return lb
 
+
+def _cleanup(mode, cfg, progress):
     if mode == "off":
         print("cleanup off")
     elif file_hygiene is None:
@@ -434,6 +407,75 @@ def main():
                 factory_config.append_progress(progress, json.dumps(event, sort_keys=True) + "\n")
         except Exception as e:                            # noqa: BLE001
             print(f"cleanup failed {type(e).__name__}: {str(e)[:160]}")
+
+
+def _cleanup_mode(a, cfg):
+    mode = (a.cleanup or str(cfg.get("cleanup_mode") or "off")).strip().lower()
+    if mode not in ("dry", "apply", "off"):
+        mode = "off"
+    # Only the daily job applies the configured default. A manual run needs
+    # an explicit --cleanup apply, even when run by the orchestrator.
+    if mode == "apply" and not a.cleanup and os.environ.get("FACTORY_DAILY") != "1":
+        mode = "off"
+    if mode == "apply" and (not file_hygiene or not file_hygiene.authorized(file_hygiene.resolve(cfg))):
+        print("cleanup blocked: daily/orchestrator authority required", file=sys.stderr)
+        sys.exit(1)
+    return mode
+
+
+def main():
+    progress = resolve_progress()
+    _config_path, cfg = factory_config.find_config(__file__)
+    p = argparse.ArgumentParser()
+    p.add_argument("--hours", type=int, default=24)
+    p.add_argument("--cleanup", choices=("dry", "apply", "off"), default=None,
+                   help="#45 S3: defaults to config cleanup_mode; dry reports counts and writes nothing")
+    a = p.parse_args()
+    mode = _cleanup_mode(a, cfg)
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=a.hours)
+    events = load(progress)
+    recent = []
+    for e in events:
+        ts = factory_config.progress_time(e)
+        if ts is not None and ts >= cutoff:
+            recent.append(e)
+
+    ticks = [e for e in recent if e.get("kind") == "tick"]
+    stages = [e for e in recent if e.get("kind") == "stage"]
+
+    print(f"WINDOW hours={a.hours} events={len(recent)} ticks={len(ticks)} stages={len(stages)}")
+    print(f"ticks actionable={sum(1 for t in ticks if t.get('actionable'))} "
+          f"tick_errors={sum(t.get('errors', 0) for t in ticks)}")
+
+    health, by_stage, by_item, by_error = _stage_health(stages, events, cfg)
+    _print_health(health, by_stage)
+    stuck, stalls, errors = _stalls_and_errors(by_item, by_error)
+    proposals = [e for e in recent if e.get("kind") == "proposal"]
+    print(f"proposals filed in window={len(proposals)}")
+    for e in proposals[:10]:
+        print(f"  proposal {e.get('item')} {e.get('note','')[:100]}")
+
+    summary = _report_drift(recent, cfg)
+    lb = _report_labels(cfg)
+
+    # Publish the reviewed evidence before any cleanup. If the report cannot
+    # be written, keep both the previous report and its source files for retry.
+    # An explicit preview is read-only, even for the report.
+    if a.cleanup != "dry":
+        folder = os.path.dirname(os.path.abspath(progress))
+        os.makedirs(folder, exist_ok=True)
+        factory_config.save_json(os.path.join(folder, "daily-report.json"), {
+            "window_hours": a.hours, "ticks": len(ticks), "stages": len(stages),
+            "health": {k: {"n": v["n"], "fail": v["fail"], "escalated": v["esc"],
+                           "avg_s": round(v["avg_s"], 1),
+                           "skills": evidence_rows(by_stage[k])}
+                       for k, v in sorted(health.items())},
+            "stalled": [f"{i}/{s}" for (i, s), n in stuck],
+            "stall_evidence": stalls, "top_errors": errors,
+            "drift": summary, "label_bootstrap": lb,
+        })
+
+    _cleanup(mode, cfg, progress)
 
 
 if __name__ == "__main__":

@@ -108,12 +108,12 @@ class ReviseProofTest(unittest.TestCase):
     def test_legacy_commit_proof_still_works_for_an_older_item(self):
         entry = {"stage": "spec", "run_started_at": iso(1), "branch": "b", "revise_signal_id": "c1"}
         rows = [{"sha": "a" * 40, "commit": {"committer": {"date": iso(0.5)}}}]
-        with mock.patch.object(scan, "_api_rows", lambda path: rows):
+        with mock.patch.object(scan, "_api_rows", return_value=rows):
             self.assertTrue(scan.revise_delivered(REPO, NUM, "spec", [], entry, []))
 
     def test_unreadable_evidence_is_never_proof(self):
         entry = {"stage": "spec", "run_started_at": iso(1), "branch": "b"}
-        with mock.patch.object(scan, "_api_rows", lambda path: None):
+        with mock.patch.object(scan, "_api_rows", return_value=None):
             self.assertIsNone(scan.revise_delivered(REPO, NUM, "spec", [], entry, []))
 
 
@@ -213,7 +213,7 @@ class DeliveryRecordsTheArtifactTest(unittest.TestCase):
                      "body": f"Spec #{NUM} question\nA later unrelated comment\n{BOT}"},
                     {"id": "IC_125", "created_at": iso(0.05), "user": FOREIGN,   # F20: skipped
                      "body": f"Spec #{NUM} delivered\n{PAYLOAD}\n{BOT}"}]
-        with mock.patch.object(scan, "gh_json_pages", lambda args, **kw: (True, comments)):
+        with mock.patch.object(scan, "gh_json_pages", return_value=(True, comments)):
             self.assertTrue(scan.stage_delivered({}, REPO, NUM, "spec", [], entry))
         self.assertEqual(entry["spec_comment"], f"{REPO}#{NUM}#issuecomment-IC_123")
 
@@ -224,7 +224,7 @@ class PromptDataTest(unittest.TestCase):
     def _context(self, worktree, entry, stage="coding"):
         item = {"key": f"{REPO}#{NUM}", "repo": REPO, "number": NUM,
                 "action": f"spawn-{stage}"}
-        with mock.patch.object(scan, "latest_owner_comment", lambda *a, **k: ""):
+        with mock.patch.object(scan, "latest_owner_comment", return_value=""):
             prompt = scan.worker_prompt(self.TEMPLATE, {"gate_owner": "aethen22"},
                                         item, entry, stage, 1, worktree)
         return json.loads(prompt.split("Run data: ", 1)[1])

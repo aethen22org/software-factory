@@ -8,6 +8,22 @@ from datetime import date, datetime, timezone
 REGISTRY = '```factory-exceptions'
 
 
+def _valid(row, today):
+    if not isinstance(row, dict):
+        raise ValueError('invalid exception entry')
+    if (type(row.get('reason')) is not str or not row['reason'].strip()
+            or type(row.get('expires')) is not str):
+        return False
+    keys = ('id', 'tool', 'rule', 'path', 'hash', 'reason', 'expires')
+    if (set(row) != set(keys)
+            or not all(type(row[key]) is str and row[key].strip() for key in keys)
+            or not re.fullmatch('[a-f0-9]{64}', row['hash'])):
+        raise ValueError('invalid exception identity')
+    if date.fromisoformat(row['expires']) <= today:
+        return False
+    return True
+
+
 def registry(text):
     if text.count(REGISTRY) != 1:
         raise ValueError('expected one exception registry')
@@ -20,17 +36,7 @@ def registry(text):
     today = datetime.now(timezone.utc).date()
     entries = {}
     for row in rows:
-        if not isinstance(row, dict):
-            raise ValueError('invalid exception entry')
-        if (type(row.get('reason')) is not str or not row['reason'].strip()
-                or type(row.get('expires')) is not str):
-            continue
-        keys = ('id', 'tool', 'rule', 'path', 'hash', 'reason', 'expires')
-        if (not isinstance(row, dict) or set(row.keys()) != set(keys)
-                or not all(type(row[key]) is str and row[key].strip() for key in keys)
-                or not re.fullmatch('[a-f0-9]{64}', row['hash'])):
-            raise ValueError('invalid exception identity')
-        if date.fromisoformat(row['expires']) <= today:
+        if not _valid(row, today):
             continue
         identity = tuple(row[k] for k in ('tool', 'rule', 'path', 'hash'))
         if identity in entries or row['id'] in entries.values():

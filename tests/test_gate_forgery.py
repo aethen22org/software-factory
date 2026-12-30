@@ -93,7 +93,7 @@ class ForgeryTest(LifecycleTest):
         self.assertEqual(rec["ts"], iso(t))
         lines, work = scan.scan_issues(CFG_A, [REPO], {})
         self.assertEqual(lines, [f"{KEY} await-triage-approval approve-triage->spec"])
-        self.assertEqual(work[0]["approved"]["triage"], True)
+        self.assertIs(work[0]["approved"]["triage"], True)
         self.assertEqual(work[0]["approval_meta"]["triage"]["actor"], "Aethen22")
 
     def test_same_second_tie_rejected(self):
@@ -247,7 +247,7 @@ class ForgeryTest(LifecycleTest):
     def test_missing_run_output_still_gets_a_window(self):
         started = NOW - timedelta(hours=1)
         end = scan.run_window_end({"run_out": os.path.join(scan.RUNS, "absent.out")})
-        self.assertTrue(end >= iso(started))
+        self.assertGreaterEqual(end, iso(started))
 
     # --- prompt prohibition (spec S2) ---------------------------------------------------
     def test_spawn_prompt_bans_approval_labels(self):

@@ -6,9 +6,9 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-if os.environ.get("HERMES_HOME") != "/tmp/profile":
+if os.environ.get("HERMES_HOME") != "/home/reviewer/profile":
     raise SystemExit("Run the review in the pilot container")
-profile = Path("/tmp/profile")
+profile = Path(os.environ["HERMES_HOME"])
 profile.mkdir(mode=0o700)
 (profile / "config.yaml").write_text("model:\n  streaming: false\n", encoding="utf-8")
 wire, sys.stdout = sys.stdout, sys.stderr

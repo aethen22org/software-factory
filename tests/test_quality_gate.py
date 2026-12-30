@@ -239,8 +239,9 @@ class ExceptionTest(unittest.TestCase):
             exceptions.registry('```factory-exceptions\n[]\n```\n```factory-exceptions\n[]\n```\n')
 
     def test_malformed_registry_blocks(self):
+        malformed = self.registry({'unknown': True})
         with self.assertRaises(ValueError):
-            exceptions.registry(self.registry({'unknown': True}))
+            exceptions.registry(malformed)
 
 
 class StaticIdentityTest(unittest.TestCase):
@@ -532,10 +533,11 @@ class ReceiptTest(unittest.TestCase):
         self.assertEqual(lines[-1], '<!-- factory-bot -->')
         blocked = gate.receipt(self.report('blocked', ('semgrep: unavailable tool'), coverage={'python': None}))
         self.assertTrue(blocked.startswith('Factory quality: blocked'))
-        self.assertIn('bandit=local(0)', blocked.splitlines()[4])
+        blocked_lines = blocked.splitlines()
+        self.assertIn('bandit=local(0)', blocked_lines[4])
         self.assertNotIn('unavailable tool', blocked)
         with self.assertRaisesRegex(ValueError, 'quality'):
-            policy.validate_evidence(blocked.splitlines(), {'python'}, CFG, {'sonar'})
+            policy.validate_evidence(blocked_lines, {'python'}, CFG, {'sonar'})
 
 
 class GateIsolationTest(unittest.TestCase):

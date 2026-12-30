@@ -30,7 +30,9 @@ configuration or Dockerfile change.
 
 1. Review the workflow and runner sources. Verify the SHA256 in
    `config.yaml` against the LF bytes of `.github/workflows/quality.yml`.
-   Review any pin change independently before adopting it on the host.
+   The caller imports `.github/workflows/shared-quality.yml` at a full
+   software-factory commit. Check that release independently before adopting
+   a new caller hash on the host.
 2. Open a same-repository PR targeting `main`. The workflow runs on PR events
    only. It checks out the exact PR head without storing Git credentials.
 3. Run `python scripts/runner-manager.py --watch` on the host. Stop with Ctrl+C
@@ -38,7 +40,7 @@ configuration or Dockerfile change.
    `--once factory-sonar`. If Docker or GitHub becomes unavailable, restore
    access and restart the launcher. Inspect the Actions queue after a failure.
 4. Verify workflow lint, Python tests and coverage, Go and Terraform controls,
-   security scanners, Sonar, and the final `factory-quality` job. Confirm the
+   security scanners, Sonar, and the final `quality / factory-quality` job. Confirm the
    aggregate fails when any dependency fails or is skipped. Verify that a new
    commit invalidates the previous result. Keep the Windows process tests on
    Windows with `python -B -m unittest discover -s tests -t .`.
@@ -46,6 +48,31 @@ configuration or Dockerfile change.
    a second repository be considered. Public PRs and infrastructure deployment
    jobs need separate execution environments. Never share this runner with
    them. A config change alone does not grant another repository a runner.
+
+## Add or update a private repository
+
+The shared workflow runs in the caller's repository. GitHub must allow that
+private repository to use the factory workflow. Check **Settings → Actions →
+General → Access** in software-factory and the caller's allowed actions.
+Organization sharing also grants access to other eligible repositories.
+Review this boundary before enabling it. Public and personal repositories
+cannot directly import this private organization workflow.
+
+Use the [enrollment procedure](../skills/software-factory/references/control-plane.md#quality-workflow-enrollment-and-maintenance)
+on the setup PR and on every pin update. The caller contains only the event,
+read permission, same-repository guard and release reference. The reusable
+workflow runs against the caller's head. It reads the policy from the
+reviewed runner image in product repositories and from the candidate sources
+in software-factory. Rebuild that image from the approved release before
+switching consumers. No repository token for the factory is needed.
+
+For enrolled private repositories use `python scripts/runner-manager.py --repo
+owner/repo --watch` on their trusted operator host. Never supply deployment
+credentials. The standard build runs unittest and Go module tests. Other
+builds that need additional dependencies, LCOV or JaCoCo/Kover must provide
+their native build environment and reports before enrollment. Terraform
+controls validate locked roots with the backend disabled. The factory's
+intentional failures run only in its own fixture jobs.
 
 ## Operation
 

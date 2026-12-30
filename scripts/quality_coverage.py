@@ -7,6 +7,7 @@ from xml.etree import ElementTree
 from quality_policy import EXTENSIONS, MANIFESTS
 
 IMPORT_DIR = 'coverage-import'
+PYTHON_XML = 'coverage.xml'
 
 
 def percent(hit, total):
@@ -21,7 +22,7 @@ def _xml(path):
     if path.stat().st_size > 64 * 1024 * 1024:
         raise ValueError('oversize coverage XML')
     data = path.read_text(encoding='utf-8-sig')
-    data = re.sub(r'<!DOCTYPE report PUBLIC "-//JACOCO//DTD Report 1\.1//EN" "report\.dtd">', '', data)
+    data = data.replace('<!DOCTYPE report PUBLIC "-//JACOCO//DTD Report 1.1//EN" "report.dtd">', '')
     if '<!ENTITY' in data.upper() or '<!DOCTYPE' in data.upper() or '\x00' in data:
         raise ValueError('unsafe XML')
     try:
@@ -41,6 +42,12 @@ def xml_coverage(path, language):
     raise ValueError('unrecognized coverage XML')
 
 
+def _lcov_count(record, line):
+    if record is None or line[:2] in record:
+        raise ValueError('invalid LCOV record')
+    record[line[:2]] = int(line[3:])
+
+
 def lcov(path):
     total = hit = 0
     record = None
@@ -48,9 +55,7 @@ def lcov(path):
         if line.startswith('SF:') and record is None and line[3:]:
             record = {}
         elif line.startswith(('LF:', 'LH:')):
-            if record is None or line[:2] in record:
-                raise ValueError('invalid LCOV record')
-            record[line[:2]] = int(line[3:])
+            _lcov_count(record, line)
         elif line == 'end_of_record':
             if record is None or not 0 <= record['LH'] <= record['LF']:
                 raise ValueError('invalid LCOV counts')
@@ -185,6 +190,42 @@ def _module_sources(language, tracked):
     return modules
 
 
+def _report_module(relative, language):
+    if language == 'javascript' and relative.parent.name == 'coverage':
+        return relative.parents[1]
+    if 'build' in relative.parts:
+        return Path(*relative.parts[:relative.parts.index('build')])
+    return Path('.')
+
+
+def _import_report(path, repo, root, language, owners, tracked, head):
+    relative = path.relative_to(repo)
+    if ',' in str(relative) or '\n' in str(relative):
+        raise ValueError('ambiguous coverage path')
+    dest = root / IMPORT_DIR / language / relative
+    data = _verified_report(repo, path, head, tracked)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open('xb') as output:
+        output.write(data)
+    names = artifact_sources(dest, language)
+    if not names:
+        raise ValueError('coverage artifact names no sources')
+    module = _report_module(relative, language)
+    sources = {n: _source(language, n, module, tracked) for n in names}
+    # An aggregate percentage spanning multiple packages cannot prove
+    # the minimum for each. Only verified source records count, never
+    # the name of the directory containing the report.
+    measured = {owners.get(source) for source in sources.values()}
+    if None in measured or len(measured) != 1:
+        raise ValueError('coverage report must measure one tracked module')
+    if language == 'javascript':
+        # LCOV source paths are relative to the build module, Sonar's are repo-relative.
+        lines = dest.read_text(encoding='utf-8').splitlines()
+        dest.write_text(''.join(('SF:' + sources[s[3:]] if s.startswith('SF:') else s) + '\n'
+                                for s in lines), encoding='utf-8')
+    return dest, measured
+
+
 def import_reports(repo, root, files, head):
     """Import distinct module outputs into a private destination and verify those exact bytes."""
     patterns = {'javascript': ('lcov.info', '**/coverage/lcov.info'),
@@ -196,33 +237,8 @@ def import_reports(repo, root, files, head):
         owners = _module_sources(language, tracked)
         missing = set(owners.values())
         for path in sorted({p for pattern in choices for p in repo.glob(pattern)}):
-            relative = path.relative_to(repo)
-            if ',' in str(relative) or '\n' in str(relative):
-                raise ValueError('ambiguous coverage path')
-            dest = root / IMPORT_DIR / language / relative
-            data = _verified_report(repo, path, head, tracked)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with dest.open('xb') as output:
-                output.write(data)
-            names = artifact_sources(dest, language)
-            if not names:
-                raise ValueError('coverage artifact names no sources')
-            module = (relative.parents[1] if language == 'javascript' and relative.parent.name == 'coverage'
-                      else Path(*relative.parts[:relative.parts.index('build')]) if 'build' in relative.parts
-                      else Path('.'))
-            sources = {n: _source(language, n, module, tracked) for n in names}
-            # An aggregate percentage spanning multiple packages cannot prove
-            # the minimum for each. Only verified source records count, never
-            # the name of the directory containing the report.
-            measured = {owners.get(source) for source in sources.values()}
-            if None in measured or len(measured) != 1:
-                raise ValueError('coverage report must measure one tracked module')
+            dest, measured = _import_report(path, repo, root, language, owners, tracked, head)
             missing.difference_update(measured)
-            if language == 'javascript':
-                # LCOV source paths are relative to the build module, Sonar's are repo-relative.
-                lines = dest.read_text(encoding='utf-8').splitlines()
-                dest.write_text(''.join(('SF:' + sources[s[3:]] if s.startswith('SF:') else s) + '\n'
-                                        for s in lines), encoding='utf-8')
             imported.setdefault(language, []).append(dest.relative_to(root).as_posix())
         # With no reports at all measure() records the existing per-language
         # blocker. Reject partial coverage before a subset can yield a minimum.
@@ -239,26 +255,31 @@ def measure(language, root, files, run, artifacts):
     """
     if language == 'python':
         scope = 'scripts' if (root / 'scripts').is_dir() else '.'
-        run(['coverage', 'run', '--source=' + scope, '-m', 'unittest', 'discover', '-s', 'tests'], root)
-        run(['coverage', 'xml', '--include', scope + '/*' if scope != '.' else '*', '-o', 'coverage.xml'], root)
-        artifact = root / 'coverage.xml'
+        project = ['-t', '.'] if (root / 'tests/__init__.py').is_file() else []
+        run(['coverage', 'run', '--source=' + scope, '-m', 'unittest', 'discover', '-s', 'tests', *project], root)
+        run(['coverage', 'xml', '--omit=tests/*', '-o', PYTHON_XML], root)
+        artifact = root / PYTHON_XML
         if not artifact.is_file():
             raise ValueError('missing coverage.xml')
-        return python_report(artifact, root), ['coverage.xml']
+        return python_report(artifact, root), [PYTHON_XML]
     if language == 'go':
-        totals, paths = [], []
-        for path in files:
-            if Path(path).name == 'go.mod':
-                module = (root / path).parent
-                run(['go', 'test', '-coverprofile=coverage.out', './...'], module)
-                result = run(['go', 'tool', 'cover', '-func=coverage.out'], module)
-                totals.append(go_total(result.stdout))
-                paths.append((module / 'coverage.out').relative_to(root).as_posix())
-        if not totals:
-            raise ValueError('no Go module measured')
-        return min(totals), paths
+        return _measure_go(root, files, run)
     if language not in artifacts:
         raise FileNotFoundError(f'no {language} coverage report produced for this head')
     if language == 'javascript':
         return min(lcov(root / p) for p in artifacts[language]), artifacts[language]
     return min(xml_coverage(root / p, language) for p in artifacts[language]), artifacts[language]
+
+
+def _measure_go(root, files, run):
+    totals, paths = [], []
+    for path in files:
+        if Path(path).name == 'go.mod':
+            module = (root / path).parent
+            run(['go', 'test', '-coverprofile=coverage.out', './...'], module)
+            result = run(['go', 'tool', 'cover', '-func=coverage.out'], module)
+            totals.append(go_total(result.stdout))
+            paths.append((module / 'coverage.out').relative_to(root).as_posix())
+    if not totals:
+        raise ValueError('no Go module measured')
+    return min(totals), paths

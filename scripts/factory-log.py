@@ -62,7 +62,7 @@ def resolve_progress():
     return factory_config.progress_path(__file__)
 
 
-def main():
+def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--item", default="")
     p.add_argument("--stage", default="")
@@ -88,6 +88,11 @@ def main():
     a = p.parse_args()
     if not factory_config.valid_duration(a.duration):
         p.error("--duration must be elapsed seconds from 0 through 86400. For longer runs use --transcript.")
+    return a
+
+
+def main():
+    a = parse_args()
     event = {
         "ts": _utc_now(),
         "kind": a.kind,

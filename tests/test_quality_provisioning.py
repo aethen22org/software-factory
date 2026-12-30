@@ -194,21 +194,25 @@ class SonarGateTest(unittest.TestCase):
 
         with mock.patch.object(sonar.http.client, 'HTTPConnection', down), \
                 mock.patch.object(sonar.time, 'sleep'):
+            server = sonar.Server('http://127.0.0.1:9000', '')
             with self.assertRaisesRegex(RuntimeError, 'unavailable'):
-                sonar.Server('http://127.0.0.1:9000', '').wait()
+                server.wait()
 
     def test_bootstrap_only_for_ci_localhost(self):
         with mock.patch.object(sonar.http.client, 'HTTPConnection', FakeServer().connection):
+            server = sonar.Server('http://127.0.0.1:9000', '')
             with self.assertRaisesRegex(RuntimeError, 'credentials unavailable'):
-                sonar.Server('http://127.0.0.1:9000', '').bootstrap()
+                server.bootstrap()
             with mock.patch.dict(__import__('os').environ, {'SONAR_BOOTSTRAP_PASSWORD': 'old',
                                                             'GITHUB_ACTIONS': 'false'}):
+                server = sonar.Server('http://127.0.0.1:9000', '')
                 with self.assertRaisesRegex(RuntimeError, 'credentials unavailable'):
-                    sonar.Server('http://127.0.0.1:9000', '').bootstrap()
+                    server.bootstrap()
             with mock.patch.dict(__import__('os').environ, {'SONAR_BOOTSTRAP_PASSWORD': 'old',
                                                             'GITHUB_ACTIONS': 'true'}):
+                remote = sonar.Server('https://sonar.example.test', '')
                 with self.assertRaisesRegex(RuntimeError, 'credentials unavailable'):
-                    sonar.Server('https://sonar.example.test', '').bootstrap()
+                    remote.bootstrap()
 
     def test_ci_bootstrap_and_gate_configuration(self):
         state = FakeServer(components=[{'key': 'factory-head'}])
@@ -226,9 +230,9 @@ class SonarGateTest(unittest.TestCase):
                 mismatch.conditions = {'violations': ('GT', 5)}
                 mismatch.frozen = True
                 with self.server(mismatch):
+                    server = sonar.Server('http://127.0.0.1:9000', 'tok')
                     with self.assertRaisesRegex(RuntimeError, 'condition mismatch'):
-                        sonar.Server('http://127.0.0.1:9000', 'tok').configure(
-                            'factory-head', sonar.conditions(CFG, True), ['python'])
+                        server.configure('factory-head', rules, ['python'])
 
     def test_seeded_gates_reconcile_by_id_then_require_no_more_condition_writes(self):
         for coverage in (True, False):
@@ -365,8 +369,9 @@ class SonarGateTest(unittest.TestCase):
 
         verify(found)
         for path in files[:3]:
+            missing = {k: v for k, v in found.items() if k != path}
             with self.assertRaisesRegex(RuntimeError, 'did not analyze'):
-                verify({k: v for k, v in found.items() if k != path})
+                verify(missing)
         for bad in (component('py'), {'language': 'go'}, component('go', 2, 2),
                     component('go', 2, 1), component('go', 1, 2)):
             with self.assertRaises(RuntimeError):
@@ -400,10 +405,12 @@ class SonarGateTest(unittest.TestCase):
                 target.write_text('projectKey=other\nserverUrl=http://127.0.0.1:9000\nceTaskId=T1\n', encoding='utf-8')
                 return mock.Mock(returncode=0)
             with mock.patch.object(sonar.subprocess, 'run', scanner):
+                tree = Path(self.tmp)
+                rules = sonar.conditions(CFG, True)
+                hits = set()
                 with self.assertRaisesRegex(RuntimeError, 'scanner identity changed'):
-                    sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
-                                  sonar.conditions(CFG, True), ['-Dsonar.sources=.'],
-                                  ['python'], ['app.py'], set())
+                    sonar.execute(server, 'tok', tree, 'head', 'factory-head', rules,
+                                  ['-Dsonar.sources=.'], ['python'], ['app.py'], hits)
 
     def test_analyze_missing_token_blocks(self):
         q = dict(CFG, sonar_url='http://127.0.0.1:9000', sonar_token_env='SONAR_TOKEN')
@@ -446,12 +453,14 @@ class SonarGateTest(unittest.TestCase):
         # Exercise CreateProcess for an analysis, not just a version probe. A
         # failing launcher must reach the caller as a failure, never a green task.
         self.launcher.write_text('@if not defined SONAR_TOKEN exit /b 13\n@exit /b 17\n')
+        server = sonar.Server('http://127.0.0.1:9000', 'tok')
+        tree = Path(self.tmp)
         with self.assertRaises(sonar.subprocess.CalledProcessError) as failed:
-            sonar.scan(sonar.Server('http://127.0.0.1:9000', 'tok'), 'tok', Path(self.tmp), 'head', 'sample', [])
+            sonar.scan(server, 'tok', tree, 'head', 'sample', [])
         self.assertEqual(failed.exception.returncode, 17)
         self.assertEqual(failed.exception.cmd[0], str(self.launcher.resolve()))
         with self.assertRaises(ValueError):
-            sonar.quality_env.sonar_command(['-Dsonar.sources=a&b'], Path(self.tmp))
+            sonar.quality_env.sonar_command(['-Dsonar.sources=a&b'], tree)
         with mock.patch.dict(os.environ, {'PATH': str(self.bin)}), self.assertRaises(FileNotFoundError):
             sonar.quality_env.sonar_command(['--version'], self.bin)
 
@@ -506,7 +515,7 @@ class SonarGateTest(unittest.TestCase):
         def analyze(tree, sha, q, languages, *, smoke, coverage_paths, tracked, hits):
             self.assertTrue(smoke)
             self.assertEqual(hits, {'scripts/example.py', 'tests/fixtures/go_module/value.go'})
-            self.assertTrue(hits <= set(tracked))
+            self.assertLessEqual(hits, set(tracked))
             self.assertEqual(sha, head)
             self.assertNotEqual(tree, root)
             self.assertFalse((tree / 'scripts/generated.py').exists())
@@ -592,8 +601,8 @@ class ProvisioningTest(unittest.TestCase):
         def check(cwd, env, tty=True, name='nt'):
             with mock.patch.object(setup.os, 'name', name), \
                     mock.patch.object(Path, 'cwd', return_value=cwd), \
-                    mock.patch.object(sys.stdin, 'isatty', lambda: tty), \
-                    mock.patch.object(sys.stdout, 'isatty', lambda: tty), \
+                    mock.patch.object(sys.stdin, 'isatty', return_value=tty), \
+                    mock.patch.object(sys.stdout, 'isatty', return_value=tty), \
                     mock.patch.dict(os.environ, env, clear=True), \
                     mock.patch.object(setup, 'HERE', primary / 'scripts'):
                 return setup.operator()
@@ -610,13 +619,14 @@ class ProvisioningTest(unittest.TestCase):
         self.assertFalse(check(self.tmp / 'other', {}))
 
     def test_install_never_runs_without_operator(self):
-        with mock.patch.object(setup, 'operator', lambda: False), mock.patch.object(setup, 'call') as call:
+        pins = self.pins()
+        with mock.patch.object(setup, 'operator', return_value=False), mock.patch.object(setup, 'call') as call:
             with self.assertRaises(PermissionError):
-                setup.install(self.pins(), self.tmp / 'tools')
-            with mock.patch.object(setup, 'operator', lambda: True), \
-                    mock.patch.object(setup, 'input', lambda prompt: 'no'):
+                setup.install(pins, self.tmp / 'tools')
+            with mock.patch.object(setup, 'operator', return_value=True), \
+                    mock.patch.object(setup, 'input', return_value='no'):
                 with self.assertRaises(PermissionError):
-                    setup.install(self.pins(), self.tmp / 'tools')
+                    setup.install(pins, self.tmp / 'tools')
         call.assert_not_called()
 
     def test_tflint_probe_and_install_use_the_trusted_config(self):
@@ -633,10 +643,10 @@ class ProvisioningTest(unittest.TestCase):
         self.assertIn(str(ROOT / 'scripts' / 'quality.tflint.hcl'), seen[0][0])
 
         seen.clear()
-        with mock.patch.object(setup, 'operator', lambda: True), \
-                mock.patch.object(setup, 'input', lambda prompt: 'INSTALL'), \
+        with mock.patch.object(setup, 'operator', return_value=True), \
+                mock.patch.object(setup, 'input', return_value='INSTALL'), \
                 mock.patch.object(setup, 'call', run), \
-                mock.patch.object(setup, 'fetch', lambda *args, **kwargs: None), \
+                mock.patch.object(setup, 'fetch', return_value=None), \
                 mock.patch.object(setup, 'HERE', ROOT / 'scripts'), \
                 mock.patch.dict(os.environ, {'PATH': 'C:\\Windows\\System32'}, clear=True):
             setup.install(CFG['tool_versions'], self.tmp / 'tools')
@@ -658,14 +668,14 @@ class ProvisioningTest(unittest.TestCase):
         state = self.tmp / 'control-state'
         with mock.patch.object(Path, 'cwd', return_value=self.tmp), \
                 mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}), \
-                mock.patch.object(setup, 'operator', lambda: True), \
-                mock.patch.object(setup, 'probe', lambda name, pin, base: True), \
+                mock.patch.object(setup, 'operator', return_value=True), \
+                mock.patch.object(setup, 'probe', return_value=True), \
                 mock.patch.object(sys, 'argv', [str(ROOT / 'scripts' / 'tool_setup.py'), '--check']):
             self.assertEqual(setup.main(), 0)
         with mock.patch.object(Path, 'cwd', return_value=self.tmp), \
                 mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}), \
-                mock.patch.object(setup, 'operator', lambda: True), \
-                mock.patch.object(setup, 'probe', lambda name, pin, base: False), \
+                mock.patch.object(setup, 'operator', return_value=True), \
+                mock.patch.object(setup, 'probe', return_value=False), \
                 mock.patch.object(sys, 'argv', [str(ROOT / 'scripts' / 'tool_setup.py'), '--check']):
             self.assertEqual(setup.main(), 1)
 
@@ -676,8 +686,8 @@ class ProvisioningTest(unittest.TestCase):
         state = self.tmp / 'control-state'
         with mock.patch.object(Path, 'cwd', return_value=stray), \
                 mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}), \
-                mock.patch.object(setup, 'operator', lambda: True), \
-                mock.patch.object(setup, 'probe', lambda name, pin, base: True), \
+                mock.patch.object(setup, 'operator', return_value=True), \
+                mock.patch.object(setup, 'probe', return_value=True), \
                 mock.patch.object(sys, 'argv', [str(ROOT / 'scripts' / 'tool_setup.py'), '--check']):
             self.assertEqual(setup.main(), 0)
         self.assertTrue((state / 'toolset.json').is_file())
@@ -695,8 +705,8 @@ class ProvisioningTest(unittest.TestCase):
         def refused(cwd, env):
             with mock.patch.object(Path, 'cwd', return_value=cwd), \
                     mock.patch.object(setup.os, 'name', 'nt'), \
-                    mock.patch.object(sys.stdin, 'isatty', lambda: True), \
-                    mock.patch.object(sys.stdout, 'isatty', lambda: True), \
+                    mock.patch.object(sys.stdin, 'isatty', return_value=True), \
+                    mock.patch.object(sys.stdout, 'isatty', return_value=True), \
                     mock.patch.dict(os.environ, {'FACTORY_STATE': str(state), **env}, clear=True), \
                     mock.patch.object(setup, 'HERE', primary / 'scripts'), \
                     mock.patch.object(setup, 'inventory', mock.Mock()) as inv, \
@@ -724,8 +734,8 @@ class ProvisioningTest(unittest.TestCase):
         state = self.tmp / 'control-state'
         with mock.patch.object(Path, 'cwd', return_value=primary), \
                 mock.patch.object(setup, 'os', SimpleNamespace(name='nt', environ=os.environ)), \
-                mock.patch.object(sys.stdin, 'isatty', lambda: True), \
-                mock.patch.object(sys.stdout, 'isatty', lambda: True), \
+                mock.patch.object(sys.stdin, 'isatty', return_value=True), \
+                mock.patch.object(sys.stdout, 'isatty', return_value=True), \
                 mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}, clear=True), \
                 mock.patch.object(setup, 'HERE', primary / 'scripts'), \
                 mock.patch.object(setup, 'inventory', mock.Mock(return_value=[])) as inv, \
@@ -743,11 +753,11 @@ class ProvisioningTest(unittest.TestCase):
 
         with mock.patch.object(Path, 'cwd', return_value=self.tmp / 'elsewhere'), \
                 mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}), \
-                mock.patch.object(setup, 'operator', lambda: True), \
-                mock.patch.object(setup, 'input', lambda prompt: 'INSTALL'), \
+                mock.patch.object(setup, 'operator', return_value=True), \
+                mock.patch.object(setup, 'input', return_value='INSTALL'), \
                 mock.patch.object(setup, 'call', call), \
-                mock.patch.object(setup, 'fetch', lambda *args, **kw: None), \
-                mock.patch.object(setup, 'probe', lambda name, pin, base: True), \
+                mock.patch.object(setup, 'fetch', return_value=None), \
+                mock.patch.object(setup, 'probe', return_value=True), \
                 mock.patch.object(setup, 'HERE', ROOT / 'scripts'), \
                 mock.patch.object(sys, 'argv', [str(ROOT / 'scripts' / 'tool_setup.py'), '--install']):
             self.assertEqual(setup.main(), 0)

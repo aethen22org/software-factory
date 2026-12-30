@@ -220,7 +220,7 @@ one JSON document per page, `json.loads` on the whole body fails, `run()` falls 
 string, and the `isinstance(data, list)` guard would silently drop a page-2 approval.
 
 For repositories listed in `ci_repositories`, require the pinned quality workflow and
-the successful `factory-quality` job on the current PR head. Missing, skipped, pending
+the successful `quality / factory-quality` job on the current PR head. Missing, skipped, pending
 and unreadable required checks block progression. Only unenrolled repositories can
 log `checks=none-reported` when GitHub reports no checks. A failed check blocks merge.
 
@@ -228,6 +228,39 @@ Cron approval mode: `gh pr merge` is refused. The orchestrator performs the read
 bot-marked (`<!-- factory-bot -->`) evidence comment naming the PR, the gate actor, the checks
 result and the intended teardown, logs `kind=merge status=blocked`, and leaves every label
 intact. Open review threads → `factory:escalated`, labels kept.
+
+## Quality workflow enrollment and maintenance
+
+Only an operator can promote a validated software-factory release or enroll a
+private organization repository. Validate the shared workflow on software-factory
+first. Repository creation alone never enables CI or registers a runner.
+
+1. In a trusted factory checkout, use the full lowercase commit of the approved
+   release containing `.github/workflows/shared-quality.yml`. On the target's
+   setup or maintenance branch, generate the caller and check its exact LF bytes.
+   Use `--base <branch>` on both commands if the default branch differs from main.
+
+   ```sh
+   python scripts/quality_workflow.py --pin <release> --repo-path <checkout>
+   python scripts/quality_workflow.py --pin <release> --repo-path <checkout> --check
+   ```
+
+2. Review the diff in a PR. Keep `contents: read`, the same-repository guard,
+   the `quality` job and the immutable pin. Pass no secrets. For JS or Kotlin,
+   an operator may add a guarded native build job by hand. Make `quality` depend
+   on it and supply `with.native-coverage` with the artifact name. Include the
+   fresh LCOV, JaCoCo or Kover report and its head/digest sidecar as described
+   in `docs/QUALITY-GATES.md`. The generator refuses customized callers.
+3. Before assigning a runner, the operator reviews the exact caller blob at the
+   PR head, verifies the printed SHA256, and promotes that hash under the target
+   `owner/repo` in the factory's `ci_repositories`. For a hand-edited caller,
+   compute the SHA256 from the committed bytes. In Git Bash in the target checkout
+   use `git show <head>:.github/workflows/quality.yml | sha256sum`. Confirm
+   the required check on this head before landing. Workers never approve the hash.
+4. For a release upgrade, open a maintenance PR. Generate with the new `--pin`
+   and add `--previous-pin <current-release>` to the first command. Only an
+   exact previous generated caller can be updated. Review custom changes manually.
+   Recheck and repeat operator approval of the new SHA256 on every upgrade.
 
 ## Files the runtime actually uses
 

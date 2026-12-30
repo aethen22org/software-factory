@@ -181,7 +181,7 @@ quality:
     go: 1.27.5
     sonar-scanner: 8.5.0.16571
     golangci-lint: 2.16.0
-    govulncheck: 1.1.4
+    govulncheck: 1.11.0
     tflint: 0.66.0
     tflint-aws: 0.50.0
     tflint-opa: 0.12.0
@@ -190,6 +190,7 @@ quality:
     sonarqube: library/sonarqube:community
     coverage: 7.18.1
     bandit: 1.9.4
+    pip: 26.3.1
     pip-audit: 2.10.1
     zizmor: 1.34.0
     semgrep: 1.190.0

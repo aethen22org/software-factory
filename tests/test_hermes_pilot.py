@@ -1,8 +1,10 @@
 """Hermes pilot protocol tests. No daemon or inference required."""
+import asyncio
 import hashlib
 import importlib.util
 import io
 import json
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -10,7 +12,11 @@ from unittest.mock import patch
 script = Path(__file__).resolve().parents[1] / "scripts" / "hermes-pilot.py"
 spec = importlib.util.spec_from_file_location("pilot", script)
 pilot = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(pilot)
+sys.path.insert(0, str(script.parent))
+try:
+    spec.loader.exec_module(pilot)
+finally:
+    sys.path.pop(0)
 
 REQUEST = {"model": pilot.MODEL, "messages": [{"role": "user", "content": "Review diff"}]}
 ANSWER = {"model": pilot.MODEL, "object": "chat.completion", "id": "test", "created": 123,
@@ -30,7 +36,7 @@ DONE = b"data: [DONE]\n"
 class PilotTest(unittest.TestCase):
     @patch.object(pilot.sys, "argv", ["hermes-pilot.py", "--check"])
     @patch.object(pilot.sys, "stdout", new_callable=io.StringIO)
-    @patch.object(pilot.subprocess, "check_output", return_value="sha256:example")
+    @patch.object(pilot.host_cli, "run", return_value="sha256:example")
     @patch.object(pilot, "strata")
     def test_preflight_has_no_inference(self, send, build, output):
         send.return_value = {"data": []}
@@ -77,34 +83,46 @@ class PilotTest(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 pilot.streamed_reply(rows)
 
-    @patch.object(pilot.subprocess, "Popen")
+    @patch.object(pilot.host_cli, "_executable", return_value=sys.executable)
     @patch.object(pilot, "strata", return_value=ANSWER)
-    def test_review_is_ephemeral_and_advisory(self, send, popen):
-        proc = popen.return_value.__enter__.return_value
-        proc.stdout = io.BytesIO(json.dumps(REQUEST).encode() + b"\n")
-        proc.stdin = io.BytesIO()
-        proc.communicate.return_value = (b'"Check arithmetic."', None)
-        proc.returncode = 0
+    def test_review_is_ephemeral_and_advisory(self, send, executable):
+        # Exercise the real two-message pipe protocol with a local child in place of Docker.
+        original = asyncio.create_subprocess_exec
+        command = []
+        child = """import json, sys
+prompt = json.loads(input())
+assert '$(false)' in prompt
+print(json.dumps(%r), flush=True)
+answer = json.loads(input())
+print(json.dumps(answer['choices'][0]['message']['content']))
+""" % REQUEST
+
+        async def fixture(binary, *args, **kwargs):
+            command[:] = args
+            return await original(binary, "-c", child, **kwargs)
+
         diff = b'+ $(false)\n+ ::warning::Untrusted code'
-        report = pilot.review("sha256:example", diff)
+        with patch.object(asyncio, "create_subprocess_exec", fixture):
+            report = pilot.review("sha256:example", diff)
         self.assertEqual(report, {"advisory": True, "diff_sha256": hashlib.sha256(diff).hexdigest(),
                                   "model": pilot.MODEL, "recommendations": "Check arithmetic."})
-        command = popen.call_args.args[0]
+        executable.assert_called_once_with("docker")
+        self.assertEqual(command[0], "run")
+        self.assertIn("--tmpfs=/tmp:rw,noexec,nosuid,size=128m", command)
+        self.assertIn("--tmpfs=/home/reviewer:rw,noexec,nosuid,size=32m,uid=65534,gid=65534,mode=0700", command)
         for flag in ("--rm", "--network=none", "--log-driver=none", "--read-only", "--cap-drop=ALL"):
             self.assertIn(flag, command)
         for flag in ("--env", "--mount", "-v", "-e", "--privileged"):
             self.assertNotIn(flag, command)
         self.assertNotIn("$(false)", " ".join(command))
-        self.assertIn(diff.decode(), json.loads(proc.stdin.getvalue()))
         send.assert_called_once()
 
-        proc.stdout.seek(0)
-        proc.returncode = 1
-        proc.communicate.return_value = (b"private error details", None)
-        with self.assertRaisesRegex(RuntimeError, r"^Isolated Hermes exited with status 1$"):
+        child += "sys.exit(1)\n"
+        with patch.object(asyncio, "create_subprocess_exec", fixture), self.assertRaisesRegex(
+                RuntimeError, r"^Isolated Hermes exited with status 1$"):
             pilot.review("sha256:example", diff)
 
-    @patch.object(pilot.subprocess, "Popen")
+    @patch.object(pilot.host_cli, "_start")
     def test_bad_diff_prevents_start(self, popen):
         for value in (b"", b" ", b"x" * (pilot.MAX_DIFF + 1), b"\xff", b"\x00"):
             with self.assertRaises(ValueError):

@@ -26,6 +26,10 @@ def run(argv, cwd, check=True):
     extra = {}
     if argv[0] == 'tflint':
         extra['TFLINT_OPA_POLICY_DIR'] = str(quality_tools.OPA_POLICIES)
+    elif argv[0] == 'pip-audit':
+        # Include dependencies already installed in pip-audit's resolver venv,
+        # including pip itself, in its dry-run inventory.
+        extra['PIP_IGNORE_INSTALLED'] = '1'
     return subprocess.run(argv, cwd=cwd, env=quality_env.build(extra), stdin=subprocess.DEVNULL,
                           capture_output=True, encoding='utf-8', timeout=1800, check=check)
 
@@ -90,16 +94,7 @@ def check_tool(name, root, files, q, entries, report):
                 raise Rejected('SonarQube gate failed')
             row.update(covers=sorted(report['languages']))
         else:
-            code, findings, langs = quality_tools.scan(name, root, files, run, q['tool_versions'], entries)
-            row['exit_code'] = code
-            row['covers'] = sorted(langs)
-            report['findings'].extend(findings)
-            row['findings'] = sum(not f['exception'] for f in findings)
-            if row['findings']:
-                raise Rejected('counted findings')
-            if findings:
-                row['status'] = 'exempt'
-                return row
+            return _scan(row, root, files, q, entries, report)
         row.update(status='pass', exit_code=row['exit_code'] or 0)
     except Rejected as exc:
         row.update(status='fail', reason=str(exc))
@@ -108,6 +103,27 @@ def check_tool(name, root, files, q, entries, report):
     except FAILURES as exc:
         row.update(reason=reason(exc), exit_code=getattr(exc, 'returncode', None))
     return row
+
+
+def _scan(row, root, files, q, entries, report):
+    code, findings, langs = quality_tools.scan(row['tool'], root, files, run, q['tool_versions'], entries)
+    report['findings'].extend(findings)
+    count = sum(not f['exception'] for f in findings)
+    row.update(exit_code=code, covers=sorted(langs), findings=count, status='pass')
+    if count:
+        row.update(status='fail', reason='counted findings')
+    elif findings:
+        row['status'] = 'exempt'
+    return row
+
+
+def _capture_reports(root, paths, files, generated):
+    for relative in paths:
+        source = root / relative
+        if (source.resolve() != source or relative in files or ',' in relative
+                or not source.is_file()):
+            raise RuntimeError('invalid generated coverage path')
+        generated[relative] = source.read_bytes()
 
 
 def measure(root, files, report, q, languages, imported=None):
@@ -120,12 +136,7 @@ def measure(root, files, report, q, languages, imported=None):
         try:
             value, paths = quality_coverage.measure(language, root, files, run, imported or {})
             if imported is None:
-                for relative in paths:
-                    source = root / relative
-                    if (source.resolve() != source or relative in files or ',' in relative
-                            or not source.is_file()):
-                        raise RuntimeError('invalid generated coverage path')
-                    generated[relative] = source.read_bytes()
+                _capture_reports(root, paths, files, generated)
             report['coverage'][language] = value
             report['coverage_paths'][language] = paths
             if value < q['coverage_min']:
@@ -141,24 +152,34 @@ def evaluate(repo, root, files, q, only, report):
     path = q['exceptions_path']
     entries = registry(git(root, 'show', report['head'] + ':' + path)) if path in files else {}
     selected = required_tools(q, report['languages'])
-    partial = only is not None
-    if only:
-        if not only <= selected:
+    report["partial"] = only is not None
+    if only == {'security'}:
+        selected.discard('sonar')
+    elif only:
+        if only - selected:
             raise RuntimeError('unknown or inapplicable --only tool')
         selected = only
     # Scan before tests can create, rewrite or hide files. Share one tool invocation
     # across languages; keep a row per language but count each finding only once.
     rows = {name: check_tool(name, root, files, q, entries, report)
             for name in sorted(selected - {'sonar'})}
+    if not report['partial'] or 'sonar' in selected:
+        _coverage_and_sonar(repo, root, files, q, report, rows, selected, entries)
+    _summarize(report, q, rows)
+    if git(repo, 'rev-parse', 'HEAD') != report['head']:
+        report['blockers'].append('head changed during analysis')
+
+
+def _coverage_and_sonar(repo, root, files, q, report, rows, selected, entries):
+    partial = report['partial']
     # Never run the credentialed scanner in a build's checkout. Even a clean git
     # status can hide an ignored sonar-project.properties or a different commit.
     imports = {'javascript', 'kotlin'} & set(report['languages'])
     if not partial:
         generated = measure(root, files, report, q, sorted(set(report['languages']) - imports))
     clean = root.parent / 'analysis'
-    if not partial or 'sonar' in selected:
-        if snapshot(repo, report['head'], clean) != files or (clean / quality_coverage.IMPORT_DIR).exists():
-            raise RuntimeError('unexpected analysis tree')
+    if snapshot(repo, report['head'], clean) != files or (clean / quality_coverage.IMPORT_DIR).exists():
+        raise RuntimeError('unexpected analysis tree')
     if not partial:
         for relative, data in generated.items():
             with (clean / relative).open('xb') as target:
@@ -172,18 +193,21 @@ def evaluate(repo, root, files, q, only, report):
             report['blockers'].append('scan tree changed during analysis')
         else:
             rows['sonar'] = check_tool('sonar', clean, files, q, entries, report)
+
+
+def _record_tool(report, lang, name, row):
+    # A repo-wide pass does not prove that the scanner inspected this language.
+    if name != 'sonar' and row['status'] in ('pass', 'exempt') and lang not in row['covers']:
+        report['blockers'].append(f'{name}: no {lang} targets')
+        row = dict(row, status='blocked', findings=0, reason=f'{name} scanned no {lang} targets')
+    report['tools'].append(dict(row, language=lang))
+
+
+def _summarize(report, q, rows):
     for lang in report['languages']:
         for name in q['tools'][lang]:
-            if name not in rows:
-                continue
-            row = rows[name]
-            if name != 'sonar' and row['status'] in ('pass', 'exempt') and lang not in row['covers']:
-                # A green repo-wide row proves nothing about this language's sources or manifests.
-                report['blockers'].append(f'{name}: no {lang} targets')
-                report['tools'].append(dict(row, language=lang, status='blocked', findings=0,
-                                            reason=f'{name} scanned no {lang} targets'))
-            else:
-                report['tools'].append(dict(row, language=lang))
+            if name in rows:
+                _record_tool(report, lang, name, rows[name])
     if 'sonar' in rows and rows['sonar']['mode'] == 'local':
         report['tools'].append(dict(rows['sonar'], language='aggregate'))
     for name, row in rows.items():
@@ -195,8 +219,14 @@ def evaluate(repo, root, files, q, only, report):
     report['issues'] = sum(row['findings'] for row in rows.values())
     if report['issues'] != q['max_issues']:
         report['failures'].append('issue threshold not met')
-    if git(repo, 'rev-parse', 'HEAD') != report['head']:
-        report['blockers'].append('head changed during analysis')
+
+
+def _tool_value(row):
+    if row['status'] == 'blocked':
+        return 'blocked'
+    if row['mode'] == 'ci':
+        return 'ci'
+    return f"local({row['findings']})"
 
 
 def receipt(report):
@@ -205,8 +235,7 @@ def receipt(report):
         coverage.append(f"{lang}={value if value is not None else 'blocked'}")
     for row in report['tools']:
         # A blocked row dominates; mixing ci and local modes for one tool is ambiguous.
-        new = 'blocked' if row['status'] == 'blocked' else ('ci' if row['mode'] == 'ci'
-                                                            else f"local({row['findings']})")
+        new = _tool_value(row)
         previous = tools.get(row['tool'])
         if previous is not None and new != 'blocked' and previous != 'blocked' and previous != new:
             raise RuntimeError('conflicting scanner modes')
@@ -221,6 +250,24 @@ def receipt(report):
                       f"Exceptions: {len(report['exceptions'])}",
                       'Command: python scripts/quality_gate.py --repo-path . --head ' + report['head'],
                       'Remaining risks: ' + risks, '<!-- factory-bot -->'])
+
+
+def _run_checks(args, repo, report):
+    try:
+        report['head'] = git(repo, 'rev-parse', 'HEAD')
+        if args.head is not None and report['head'] != args.head:
+            raise RuntimeError('requested head is not the checkout tip')
+        config = args.config or (HERE.parent / 'config.yaml' if (HERE.parent / '.git').exists()
+                                 else HERE / factory_config.MARKER_NAME)
+        q = policy(factory_config.parse_config(config))
+        with tempfile.TemporaryDirectory(prefix='factory-quality-') as tmp:
+            root = Path(tmp).resolve() / 'src'
+            files = snapshot(repo, report['head'], root)
+            evaluate(repo, root, files, q, set(args.only.split(',')) if args.only is not None else None, report)
+    except FAILURES as exc:
+        report['blockers'].append(reason(exc))
+        if isinstance(exc, ValueError) and 'quality' in str(exc):
+            print(str(exc), file=sys.stderr)
 
 
 def main(argv=None):
@@ -241,25 +288,13 @@ def main(argv=None):
     # The report belongs to the control plane's runs directory, where cleanup owns it;
     # a worktree-local copy would make every finished item unremovable.
     output = args.json_out or Path(factory_config.runs_path(__file__), f'{safe}-quality-{args.attempt}.json')
-    report = dict(key=key, attempt=args.attempt, head='', languages=[], coverage={}, coverage_paths={},
-                  tools=[], exceptions=[], issues=0, findings=[], blockers=[], failures=[],
-                  partial=args.only is not None)
-    try:
-        report['head'] = git(repo, 'rev-parse', 'HEAD')
-        if args.head is not None and report['head'] != args.head:
-            raise RuntimeError('requested head is not the checkout tip')
-        config = args.config or (HERE.parent / 'config.yaml' if (HERE.parent / '.git').exists()
-                                 else HERE / factory_config.MARKER_NAME)
-        q = policy(factory_config.parse_config(config))
-        with tempfile.TemporaryDirectory(prefix='factory-quality-') as tmp:
-            root = Path(tmp).resolve() / 'src'
-            files = snapshot(repo, report['head'], root)
-            evaluate(repo, root, files, q, set(args.only.split(',')) if args.only is not None else None, report)
-    except FAILURES as exc:
-        report['blockers'].append(reason(exc))
-        if isinstance(exc, ValueError) and 'quality' in str(exc):
-            print(str(exc), file=sys.stderr)
-    report['status'] = 'blocked' if report['blockers'] else 'fail' if report['failures'] else 'ok'
+    report = {'key': key, 'attempt': args.attempt, 'head': '', 'languages': [], 'coverage': {},
+              'coverage_paths': {}, 'tools': [], 'exceptions': [], 'issues': 0, 'findings': [],
+              'blockers': [], 'failures': [], 'partial': args.only is not None}
+    _run_checks(args, repo, report)
+    report['status'] = 'fail' if report['failures'] else 'ok'
+    if report['blockers']:
+        report['status'] = 'blocked'
     output.parent.mkdir(exist_ok=True, parents=True)
     factory_config.save_json(output, report)
     if report['partial'] or not re.fullmatch('[0-9a-f]{40}', report['head']):

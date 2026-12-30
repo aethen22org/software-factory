@@ -1557,8 +1557,7 @@ class DriftPingTest(unittest.TestCase):
         try:
             self.assertFalse(os.path.exists(env["FACTORY_PROGRESS"]))
             result = sync_mod.sync(check_only=True)
-            n = sync_mod.log_drift(f"{REPO}#27", result, result["destinations"],
-                                   env["FACTORY_PROGRESS"])
+            n = sync_mod.log_drift(f"{REPO}#27", result, env["FACTORY_PROGRESS"])
         finally:
             os.environ.clear()
             os.environ.update(old_env)

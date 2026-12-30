@@ -1,0 +1,134 @@
+name: Factory quality
+on:
+  workflow_call:
+    inputs:
+      native-coverage:
+        description: Optional same-run artifact with stamped LCOV or JaCoCo/Kover reports
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: factory-quality-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+env:
+  FACTORY_EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+  FACTORY_ROOT: ${{ github.repository == 'aethen22org/software-factory' && '.' || '/opt/factory' }}
+
+jobs:
+  lint-workflow:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, factory-ci]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.FACTORY_EXPECTED_HEAD }}
+          persist-credentials: false
+      - run: |
+          actionlint -config-file "$FACTORY_ROOT/.github/actionlint.yaml"
+          git ls-files -z -- '.github/workflows/*.yml' '.github/workflows/*.yaml' |
+            xargs -0 zizmor --offline --no-config --no-ignores --strict-collection
+
+  coverage:
+    needs: lint-workflow
+    runs-on: [self-hosted, linux, x64, factory-ci]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.FACTORY_EXPECTED_HEAD }}
+          persist-credentials: false
+      - name: Run Python and Go tests for detected projects
+        env:
+          GIT_ALLOW_PROTOCOL: ${{ github.repository == 'aethen22org/software-factory' && 'file' || '' }}
+        run: python "$FACTORY_ROOT/scripts/quality_build.py" "$RUNNER_TEMP/coverage"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: factory-coverage
+          path: ${{ runner.temp }}/coverage
+          if-no-files-found: error
+          retention-days: 1
+
+  security:
+    needs: lint-workflow
+    runs-on: [self-hosted, linux, x64, factory-ci]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.FACTORY_EXPECTED_HEAD }}
+          persist-credentials: false
+      - name: Scan tracked source, dependencies and infrastructure
+        run: |
+          python "$FACTORY_ROOT/scripts/quality_gate.py" --repo-path . --head "$FACTORY_EXPECTED_HEAD" \
+            --config "$FACTORY_ROOT/config.yaml" --only security --json-out "$RUNNER_TEMP/quality.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: security-report
+          path: ${{ runner.temp }}/quality.json
+          if-no-files-found: error
+          retention-days: 1
+
+  controls:
+    needs: lint-workflow
+    runs-on: [self-hosted, linux, x64, factory-ci]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.FACTORY_EXPECTED_HEAD }}
+          persist-credentials: false
+      - name: Validate Terraform roots without a backend
+        run: |
+          git ls-files -z -- '*terraform.lock.hcl' | while IFS= read -r -d '' lock; do
+            folder=$(dirname "$lock")
+            terraform -chdir="$folder" init -backend=false -input=false -lockfile=readonly
+            terraform -chdir="$folder" validate
+          done
+        shell: bash
+      - name: Verify the factory's positive and negative controls
+        if: github.repository == 'aethen22org/software-factory'
+        run: |
+          for suite in python go terraform iac; do
+            python tests/quality_fixtures.py "$suite"
+          done
+
+  sonar:
+    needs: coverage
+    runs-on: [self-hosted, linux, x64, factory-sonar]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.FACTORY_EXPECTED_HEAD }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: factory-coverage
+          path: ${{ runner.temp }}/coverage
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: inputs.native-coverage != ''
+        with:
+          name: ${{ inputs.native-coverage }}
+          path: ${{ runner.temp }}/native
+      - run: python "$FACTORY_ROOT/scripts/quality_sonar.py"
+        env:
+          FACTORY_COVERAGE_DIR: ${{ runner.temp }}/coverage
+          FACTORY_NATIVE_REPORTS: ${{ runner.temp }}/native
+          FACTORY_SONAR_REPORT: ${{ runner.temp }}/sonar.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: sonar-report
+          path: ${{ runner.temp }}/sonar.json
+          if-no-files-found: error
+          retention-days: 1
+
+  factory-quality:
+    if: always() && github.event.pull_request.head.repo.full_name == github.repository
+    needs: [lint-workflow, coverage, security, controls, sonar]
+    runs-on: [self-hosted, linux, x64, factory-ci]
+    steps:
+      - name: Require all five checks on this revision
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -e 'length == 5 and all(.[]; .result == "success")' <<<"$RESULTS"
+          echo "Verified $FACTORY_EXPECTED_HEAD on run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"

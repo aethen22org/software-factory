@@ -476,7 +476,7 @@ class CleanupGateTest(unittest.TestCase):
         other = Path(self.l["state"], "merge-evidence.md")          # no item prefix
         other.write_text("not this item\n")
         with mock.patch.object(scan, "STATE", self.l["state"]), \
-             mock.patch.object(scan, "run", lambda args, timeout=60: (True, "")):
+             mock.patch.object(scan, "run", return_value=(True, "")):
             produced = []
             for suffix in hygiene.factory_config.COMMENT_SUFFIXES:
                 scan._post_comment(ITEM, 9, "evidence body", suffix=suffix)

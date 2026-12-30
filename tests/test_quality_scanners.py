@@ -7,14 +7,23 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 from tests.test_quality_gate import CFG, ROOT, exceptions, gate, tools
-from tests.test_quality_provisioning import measured_conditions, sonar
+from tests.test_quality_provisioning import measured_conditions, setup, sonar
 from tests import quality_fixtures
 from tests.quality_fixtures import expect
 
 
 class CanaryEvidenceTest(unittest.TestCase):
+    def test_pip_audit_resolves_bootstrap_packages_without_changing_other_commands(self):
+        with mock.patch.dict(os.environ, {'PIP_IGNORE_INSTALLED': '0'}), \
+                mock.patch.object(gate.subprocess, 'run') as invoke:
+            gate.run(['pip-audit', '-r', 'requirements-tools.txt'], ROOT)
+            self.assertEqual(invoke.call_args.kwargs['env']['PIP_IGNORE_INSTALLED'], '1')
+            gate.run(['python', '-m', 'unittest'], ROOT)
+            self.assertNotIn('PIP_IGNORE_INSTALLED', invoke.call_args.kwargs['env'])
+
     def test_shell_and_yaml_evidence_is_scanner_specific(self):
         self.assertEqual(CFG['tools']['shell'], ['semgrep'])
         self.assertEqual(set(CFG['tools']['yaml']), {'semgrep', 'trivy', 'sonar'})
@@ -79,6 +88,24 @@ class CanaryEvidenceTest(unittest.TestCase):
         self.assertEqual(argv[:3], ['osemgrep', 'scan', '--experimental'])
         self.assertIn('--strict', argv)
         self.assertEqual(argv[argv.index('--') + 1:], ['.', target])
+
+    def test_native_semgrep_extraction_omits_python_launcher(self):
+        prefix = 'semgrep-1.data/purelib/semgrep/'
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp, 'native')
+            with zipfile.ZipFile(Path(tmp, 'semgrep.whl'), 'w') as archive:
+                archive.writestr(prefix + 'bin/semgrep-core.exe', b'cli')
+                archive.writestr(prefix + 'bin/libcurl.dll', b'lib')
+                archive.writestr(prefix + 'cli.py', b'launcher')
+                setup.extract_semgrep(archive, '1', dest)
+            self.assertEqual({p.name: p.read_bytes() for p in dest.iterdir()},
+                             {'osemgrep.exe': b'cli', 'libcurl.dll': b'lib'})
+
+    def test_semgrep_timeout_blocks_even_if_native_exit_is_zero(self):
+        partial = subprocess.CompletedProcess([], 0, '{}', 'Fixpoint timeout while performing taint analysis')
+        with mock.patch.object(tools, 'semgrep_rules', return_value=[]), \
+                self.assertRaisesRegex(RuntimeError, 'Semgrep analysis timed out'):
+            tools.scan('semgrep', ROOT, ['app.py'], mock.Mock(return_value=partial), CFG['tool_versions'], {})
 
     def test_govulncheck_unreachable_database_probe_is_blocked(self):
         error = 'creating client: unrecognized vulndb format; see https://go.dev/security/vuln/database'
@@ -149,7 +176,8 @@ class ScannerIntegrationTest(unittest.TestCase):
             sonar.command(['coverage', 'run', '--source=scripts', 'scripts/app.py'], build)
             sonar.command(['coverage', 'xml', '--include=scripts/*'], build)
             sonar.command(['go', 'test', '-coverprofile=coverage.out', './...'], build / module)
-            _, hits = sonar.ci_reports(build, tree, CFG['coverage_min'], tracked)
+            with mock.patch.dict(os.environ, {'FACTORY_COVERAGE_DIR': str(build)}):
+                _, hits = sonar.ci_reports(build, tree, CFG['coverage_min'], tracked, 'a' * 40)
             self.assertEqual(hits, {'scripts/app.py', 'tests/fixtures/go_module/clamp.go'})
 
     @unittest.skipUnless(os.environ.get('FACTORY_TEST_OSV'), 'set FACTORY_TEST_OSV to the OSV executable')
@@ -187,12 +215,12 @@ class ScannerIntegrationTest(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('FACTORY_TEST_SEMGREP'), 'requires Semgrep and the pinned rules')
     def test_real_semgrep_matches_the_current_registry(self):
-        version = gate.run(['osemgrep', '--version'], ROOT)
+        version = gate.run(['osemgrep', '--experimental', '--version'], ROOT)
         self.assertIn(CFG['tool_versions']['semgrep'], version.stdout + version.stderr)
         registry = exceptions.registry((ROOT / CFG['exceptions_path']).read_text(encoding='utf-8'))
         files = gate.git(ROOT, 'ls-files', '-z').split('\0')[:-1]
         _, rows, inspected = tools.scan('semgrep', ROOT, files, gate.run, CFG['tool_versions'], registry)
-        self.assertTrue({'go', 'python', 'yaml'} <= inspected)
+        self.assertLessEqual({'go', 'python', 'yaml'}, inspected)
         self.assertCountEqual([row['exception'] for row in rows],
                               [value for key, value in registry.items() if key[0] == 'semgrep'])
 

@@ -16,9 +16,15 @@ import quality_env
 from quality_policy import policy
 
 HERE = Path(__file__).resolve().parent
-PIP_TOOLS = ('coverage', 'bandit', 'pip-audit', 'checkov', 'semgrep')
+TFLINT_CONFIG = str(HERE / 'quality.tflint.hcl')
+PIP_TOOLS = ('coverage', 'bandit', 'pip', 'pip-audit')
 # Changing a binary pin also requires a reviewed archive hash, never a remote latest tag.
 ARCHIVES = {
+    'zizmor': ('https://github.com/zizmorcore/zizmor/releases/download/v{v}/zizmor-x86_64-pc-windows-msvc.zip',
+               'c80588cb3a9e2babd751f8eb0af2952b1e678b663ad35b0e75a67042514b76ba'),
+    'semgrep': ('https://files.pythonhosted.org/packages/40/f5/b996f31eb4e46eecb3e08e5ca257415d1464555a166fd57a00bfaf85e38b/'
+                'semgrep-{v}-cp310.cp311.cp312.cp313.cp314.cp315.py310.py311.py312.py313.py314.py315-none-win_amd64.whl',
+                'bf6f2f39523476944e15e40942123b0f172e404ef0e2f9bb28a16adf0c3ff762'),
     'go': ('https://dl.google.com/go/go{v}.windows-amd64.zip',
            'd32fac0b088b92c35df5c230fd5e8a71f3b68c5196c5c53dd349cbcb989e1847'),
     'sonar-scanner': ('https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-{v}.zip',
@@ -48,8 +54,9 @@ def probe(name, pin, base):
     if name == 'sonarqube':
         return bool(call(['docker', 'image', 'inspect', '--format', '{{.Id}}', pin]).stdout.strip())
     cmd = {'go': ['go', 'version'], 'govulncheck': ['govulncheck', '-version'],
-           'tflint-aws': ['tflint', '--version', '--config', str(HERE / 'quality.tflint.hcl')],
-           'tflint-opa': ['tflint', '--version', '--config', str(HERE / 'quality.tflint.hcl')],
+           'semgrep': ['osemgrep', '--experimental', '--version'],
+           'tflint-aws': ['tflint', '--version', '--config', TFLINT_CONFIG],
+           'tflint-opa': ['tflint', '--version', '--config', TFLINT_CONFIG],
            'golangci-lint': ['golangci-lint', 'version']}.get(name, [name, '--version'])
     if name == 'sonar-scanner':
         cmd = quality_env.sonar_command(['--version'], Path.cwd())
@@ -91,6 +98,18 @@ def operator():
             and 'runs' not in {p.casefold() for p in root.parts})
 
 
+def extract_semgrep(archive, pin, native):
+    # Keep the native CLI and its DLLs together, outside the Python venv.
+    native.mkdir(exist_ok=True)
+    prefix = f'semgrep-{pin}.data/purelib/semgrep/bin/'
+    members = {Path(name).name: name for name in archive.namelist()
+               if name.startswith(prefix) and name.endswith('.dll')}
+    members['osemgrep.exe'] = prefix + 'semgrep-core.exe'
+    for filename, member in members.items():
+        with archive.open(member) as src, (native / filename).open('wb') as out:
+            shutil.copyfileobj(src, out)
+
+
 def fetch(name, pin, folder, base):
     url, digest = ARCHIVES[name]
     path = folder / name
@@ -104,7 +123,9 @@ def fetch(name, pin, folder, base):
         shutil.copyfile(path, dest)
         return
     with zipfile.ZipFile(path) as archive:
-        if name in ('go', 'sonar-scanner'):
+        if name == 'semgrep':
+            extract_semgrep(archive, pin, base / 'semgrep')
+        elif name in ('go', 'sonar-scanner'):
             for member in archive.namelist():
                 if not (base / member).resolve().is_relative_to(base):
                     raise ValueError('archive path outside tool directory')
@@ -122,14 +143,15 @@ def install(pins, base):
     with tempfile.TemporaryDirectory(dir=base) as tmp:
         for name in ARCHIVES:
             fetch(name, pins[name], Path(tmp), base)
-    paths = [base / 'bin', base / 'go/bin', base / ('sonar-scanner-' + pins['sonar-scanner']) / 'bin',
+    paths = [base / 'bin', base / 'semgrep', base / 'go/bin', base / ('sonar-scanner-' + pins['sonar-scanner']) / 'bin',
              base / 'venv/Scripts']
     os.environ['PATH'] = os.pathsep.join(map(str, paths)) + os.pathsep + os.environ['PATH']
     os.environ['TFLINT_PLUGIN_DIR'] = str((base / '.tflint' / 'plugins').resolve())
     call(['go', 'install', 'golang.org/x/vuln/cmd/govulncheck@v' + pins['govulncheck']],
          env=dict(os.environ, GOBIN=str(paths[0])))
-    call(['tflint', '--init', '--config', str(HERE / 'quality.tflint.hcl')])
-    call(['py', '-3.12', '-m', 'venv', str(base / 'venv')])
+    call(['tflint', '--init', '--config', TFLINT_CONFIG])
+    python = [sys.executable] if sys.version_info[:2] == (3, 12) else ['py', '-3.12']
+    call([*python, '-m', 'venv', '--clear', str(base / 'venv')])
     call([str(paths[-1] / 'python.exe'), '-m', 'pip', 'install', '-r', 'requirements-tools.txt'])
     rules = base / 'semgrep-rules'
     if not rules.exists():

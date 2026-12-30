@@ -19,6 +19,10 @@ wrong checkout or unexpected local changes: preserve work and report blocked.
 1. Implement only the approved spec, restricted further by the assigned scope.
    Follow repository instructions and existing tests. Additional coding skills
    supplement this contract; they do not expand scope or replace it.
+   For an approved new repository or CI maintenance task, follow “Quality workflow
+   enrollment and maintenance” in `software-factory/references/control-plane.md`.
+   Use the trusted factory generator and operator-approved release. Leave
+   enrollment, pin approval and runner registration to the operator.
 2. Add regression tests, run focused checks and inspect the diff.
    Commit only intended paths. Push the non-default `factory-<repo>-<issue>`
    branch normally. Verify the remote head, open or update one PR against the

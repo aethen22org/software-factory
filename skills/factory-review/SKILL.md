@@ -22,12 +22,12 @@ blocked rather than reporting a clean review.
 
 1. Compare the changes to each acceptance criterion. Inspect failure and regression
    paths and reproduce findings with focused tests where possible. Do not edit code.
-   For `ci_quality: true` verify the successful `factory-quality` job in the latest
+   For `ci_quality: true` verify the successful `quality / factory-quality` job in the latest
    approved workflow attempt for the exact reviewed head. Inspect its evidence.
    Otherwise verify the worker's unedited, bot-marked `Factory quality: ok` issue
    receipt for that head. Compare all tracked languages and changed paths against
    policy, check coverage (including Go), SCA and SAST, Terraform tflint with AWS,
-   Checkov and Trivy config/plan results, exception scope and expiry, and a passing
+   TFLint OPA and Trivy config/plan results, exception scope and expiry, and a passing
    head-specific `sonar` job for CI evidence. Raise stable finding `QUALITY53` on
    the affected file for missing, stale, incomplete or failing evidence. On recheck
    retain that ID until verified; never treat a quality report as approval.
