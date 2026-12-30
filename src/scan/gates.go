@@ -96,21 +96,36 @@ func attempt(entry row, stage string) int {
 	return 0
 }
 
-func (i *issue) plan(readOnly bool) error {
+var errUnaccepted = errors.New("waiting for operator acceptance")
+
+func (i *issue) intake(readOnly bool) error {
+	// A public issue is a suggestion until an operator accepts it. A recorded
+	// launch keeps later stages independent of the original kickoff comment.
+	needsKickoff := !validStage(str(i.entry["stage"])) && !i.operator(i.author)
+	if needsKickoff && i.raw["comments"] != nil && number(i.raw["comments"]) == 0 {
+		return errUnaccepted
+	}
+	i.phase = phase(i.labels)
+	if err := i.approvals(); err != nil {
+		return err
+	}
+	if needsKickoff && i.sig.kind != "kickoff" {
+		return errUnaccepted
+	}
 	if !slices.ContainsFunc(i.labels, func(l string) bool { return strings.HasPrefix(l, "factory:") }) {
 		if readOnly {
 			return errors.New("no factory label")
 		}
-		label := waiting
-		if i.operator(i.author) {
-			label = queued
-		}
-		if err := i.add(label); err != nil {
+		if err := i.add(queued); err != nil {
 			return err
 		}
+		i.phase = phase(i.labels)
 	}
-	i.phase = phase(i.labels)
-	if err := i.approvals(); err != nil {
+	return nil
+}
+
+func (i *issue) plan(readOnly bool) error {
+	if err := i.intake(readOnly); err != nil {
 		return err
 	}
 	switch {

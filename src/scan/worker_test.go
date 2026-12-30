@@ -215,7 +215,7 @@ func TestRetryKeepsLockAndIncrements(t *testing.T) {
 func TestRecheckRounds(t *testing.T) {
 	f := reviewed(t)
 	f.install("review-recheck")
-	f.inline = []row{{"id": 234}}
+	f.inline = []row{post(author, 234, "inline")}
 	f.plan(toRecheck)
 	if err := f.launch(f.work[0]); err != nil {
 		t.Fatal(err, f.calls)
