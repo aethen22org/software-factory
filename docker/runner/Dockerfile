@@ -16,4 +16,6 @@ RUN python3 -m venv /opt/tools \
     && /opt/tools/bin/pip install --no-cache-dir -r /opt/requirements-tools.txt
 COPY scripts/quality.tflint.hcl docker/runner/tools.sh /opt/
 RUN bash /opt/tools.sh
+# pip-audit refuses a cache beneath a group-writable home.
+RUN chmod 0700 /home/runner
 USER runner
