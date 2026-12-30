@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs
 from unittest import mock
 
@@ -242,7 +243,7 @@ class SonarGateTest(unittest.TestCase):
         state = FakeServer()
         with self.server(state), mock.patch.object(sonar.time, 'sleep'):
             server = sonar.Server('http://127.0.0.1:9000', '')
-            self.assertEqual(server.result('T1', 'factory-head'), state.status['projectStatus'])
+            self.assertEqual(server.result('T1', 'factory-head'), ('A1', state.status['projectStatus']))
             state.task = {'id': 'other', 'componentKey': 'factory-head', 'status': 'SUCCESS', 'analysisId': 'A1'}
             with self.assertRaisesRegex(RuntimeError, 'identity changed'):
                 server.result('T1', 'factory-head')
@@ -256,7 +257,11 @@ class SonarGateTest(unittest.TestCase):
         rules = sonar.conditions(CFG, True)
         evaluated = [{'metricKey': key, 'status': 'OK'} for key in rules if not key.startswith('new_')]
 
-        with mock.patch.object(server, 'measured_lines') as measured, mock.patch.object(server, 'result'):
+        source = {'language': 'py', 'measures': [{'metric': 'lines_to_cover', 'value': '10'},
+                                                 {'metric': 'uncovered_lines', 'value': '1'}]}
+        with mock.patch.object(server, 'measured_lines') as measured, self.server(state), \
+                mock.patch.object(server, 'verify_latest') as latest, \
+                mock.patch.object(server, 'components', return_value={'sample.py': source}):
             # Scanner stub writes the metadata file the caller asked for.
             def scanner(argv, **kwargs):
                 target = Path([a for a in argv if a.startswith('-Dsonar.scanner.metadataFilePath=')][0].split('=', 1)[1])
@@ -265,30 +270,32 @@ class SonarGateTest(unittest.TestCase):
                 return mock.Mock(returncode=0)
             with mock.patch.object(sonar.subprocess, 'run', scanner):
                 def execute():
-                    return sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head', rules, ['-Dsonar.sources=.'])
+                    return sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head', rules,
+                                         ['-Dsonar.sources=.'], ['python'], ['sample.py'], 'code')
 
-                server.result.return_value = {'status': 'ERROR'}
+                state.status['projectStatus'] = {'status': 'ERROR'}
                 self.assertFalse(execute())
-                server.result.return_value = {'status': 'OK', 'conditions': [], 'ignoredConditions': None}
+                state.status['projectStatus'] = {'status': 'OK', 'conditions': [], 'ignoredConditions': None}
                 with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
                     execute()
-                server.result.return_value = {'status': 'OK', 'conditions': evaluated,
+                state.status['projectStatus'] = {'status': 'OK', 'conditions': evaluated,
                                               'ignoredConditions': ['new_coverage']}
                 with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
                     execute()
-                server.result.return_value = {'status': 'OK', 'conditions': evaluated,
+                state.status['projectStatus'] = {'status': 'OK', 'conditions': evaluated,
                                               'ignoredConditions': None}
                 with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
                     # A green overall verdict must not hide conditions nobody evaluated (#53 F5).
                     execute()
                 complete = measured_conditions(rules, coverage=96, new_coverage=96)
-                server.result.return_value = {'status': 'OK', 'conditions': complete,
+                state.status['projectStatus'] = {'status': 'OK', 'conditions': complete,
                                               'ignoredConditions': False}
                 with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
                     execute()
-                server.result.return_value['period'] = {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'}
+                state.status['projectStatus']['period'] = {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'}
                 self.assertTrue(execute())
-                measured.assert_called_once_with('factory-head', True)
+                measured.assert_called_once_with('factory-head', True, 'code')
+                self.assertEqual(latest.call_args_list, [mock.call('factory-head', 'head', 'A1')] * 2)
                 rows = {r['metricKey']: r for r in complete}
                 rows['new_coverage']['actualValue'] = '40'
                 self.assertFalse(execute())
@@ -369,7 +376,7 @@ class SonarGateTest(unittest.TestCase):
             with mock.patch.object(sonar.subprocess, 'run', scanner):
                 with self.assertRaisesRegex(RuntimeError, 'scanner identity changed'):
                     sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
-                                  sonar.conditions(CFG, True), ['-Dsonar.sources=.'])
+                                  sonar.conditions(CFG, True), ['-Dsonar.sources=.'], ['python'], ['sample.py'], 'code')
 
     def test_analyze_missing_token_blocks(self):
         q = dict(CFG, sonar_url='http://127.0.0.1:9000', sonar_token_env='SONAR_TOKEN')
@@ -427,17 +434,22 @@ class SonarGateTest(unittest.TestCase):
 
         def scan(server, token, root, sha, project, options):
             seen.append(sha)
-            return {'status': 'OK', 'period': {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'},
-                    'conditions': measured_conditions(sonar.conditions(CFG, True), coverage=90, new_coverage=90),
-                    'ignoredConditions': False}
+            return 'T1'
         with mock.patch.object(sonar, 'Server') as stub, mock.patch.object(sonar, 'scan', scan), \
-                mock.patch.object(sonar, 'reference', lambda *args, **kw: seen.append(args[3])), \
+                mock.patch.object(sonar, 'command', return_value=mock.Mock(stdout='sample.py\0')), \
                 mock.patch.object(sonar, 'base_commit', lambda root: 'e' * 40):
             stub.return_value.wait = lambda: None
+            stub.return_value.wait_task.side_effect = lambda *args: seen.append('wait')
+            stub.return_value.result.return_value = 'A1', {
+                'status': 'OK', 'period': {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'},
+                'conditions': measured_conditions(sonar.conditions(CFG, True), coverage=90, new_coverage=90),
+                'ignoredConditions': False}
+            stub.return_value.components.return_value = {'sample.py': {'language': 'py', 'measures': [
+                {'metric': 'lines_to_cover', 'value': '10'}, {'metric': 'uncovered_lines', 'value': '1'}]}}
             stub.return_value.configure.side_effect = lambda *args: seen.append('configure')
             with mock.patch.dict(os.environ, {'SONAR_TOKEN': 'tok'}, clear=False):
                 self.assertTrue(sonar.analyze(Path(self.tmp), 'a' * 40, CFG, ['python'], smoke=False))
-        self.assertEqual(seen, ['configure', 'e' * 40, 'a' * 40])
+        self.assertEqual(seen, ['configure', 'e' * 40, 'wait', 'a' * 40])
 
     def test_ci_isolates_the_head_and_requires_both_coverage_inputs(self):
         root = Path(self.tmp, 'build').resolve()
@@ -470,8 +482,11 @@ class SonarGateTest(unittest.TestCase):
                 return go
             return run(argv, cwd, **kw)
 
-        def analyze(tree, sha, q, languages, *, smoke, coverage_paths, comparison_repo):
+        def analyze(tree, sha, q, languages, *, smoke, coverage_paths, comparison_repo, tracked):
             self.assertTrue(smoke)
+            self.assertEqual(languages, ['go', 'python', 'yaml'])
+            self.assertIn('scripts/example.py', tracked)
+            self.assertNotIn('scripts/generated.py', tracked)
             self.assertEqual((sha, comparison_repo), (head, root))
             self.assertNotEqual(tree, root)
             self.assertFalse((tree / 'scripts/generated.py').exists())
@@ -676,7 +691,7 @@ class ProvisioningTest(unittest.TestCase):
                                              encoding='utf-8')
         state = self.tmp / 'control-state'
         with mock.patch.object(Path, 'cwd', return_value=primary), \
-                mock.patch.object(setup.os, 'name', 'nt'), \
+                mock.patch.object(setup, 'os', SimpleNamespace(name='nt', environ=os.environ)), \
                 mock.patch.object(sys.stdin, 'isatty', lambda: True), \
                 mock.patch.object(sys.stdout, 'isatty', lambda: True), \
                 mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}, clear=True), \

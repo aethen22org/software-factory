@@ -17,16 +17,11 @@ import factory_config
 import quality_coverage
 import quality_env
 from quality_gate import snapshot
-from quality_policy import IAC, policy
+from quality_policy import EXTENSIONS, IAC, detect_languages, policy
 
 PROFILES = {'python': ('py',), 'javascript': ('js', 'ts'), 'go': ('go',), 'kotlin': ('kotlin',),
-            'terraform': ('terraform',), 'dockerfile': ('docker',), 'yaml': ('kubernetes',)}
+            'terraform': ('terraform',), 'dockerfile': ('docker',), 'yaml': ('yaml',)}
 BASE_REFS = ('origin/main', 'main', 'refs/remotes/origin/main')
-# SonarQube's built-in language keys, so the analyzed tree can be read back per language.
-LANG_KEYS = {'python': 'python', 'javascript': 'js', 'kotlin': 'kotlin', 'go': 'go',
-             'terraform': 'terraform', 'dockerfile': 'docker', 'yaml': 'yaml', 'shell': 'shell'}
-CODE_SUFFIXES = ('.py', '.js', '.ts', '.tsx', '.kt', '.kts', '.go')
-IAC_SUFFIXES = {'.tf': 'terraform', '.sh': 'shell', '.yaml': 'yaml', '.yml': 'yaml'}
 MAX_TREE_PAGES = 10
 
 
@@ -166,7 +161,7 @@ class Server:
         if self.api('qualitygates/get_by_project', project=project)['qualityGate']['name'] != gate:
             raise RuntimeError('Sonar project gate mismatch')
 
-    def measured_lines(self, project, coverage, delta):
+    def measured_lines(self, project, coverage, delta='code'):
         """Only a code delta must have coverable new lines; an IaC-only change has none.
 
         Community Build omits the new coverage measure when there are no new lines
@@ -178,45 +173,53 @@ class Server:
         values = {row['metric']: int(row['period']['value']) for row in component['measures']}
         if component['key'] != project or any(values.get(k, 0) <= 0 for k in keys):
             raise RuntimeError('missing measured new lines')
-        if coverage and delta == 'code' and 'new_lines_to_cover' not in values:
-            raise RuntimeError('missing measured new lines')
         return values
 
-    def components(self, project, sha, analysis_id):
-        """Every file this analysis indexed, paginated exactly against the revision."""
+    def verify_latest(self, project, sha, analysis_id):
+        """The measures API exposes the latest analysis only. Check both ends of each read."""
+        rows = self.api('project_analyses/search', project=project, ps=1)['analyses']
+        if (len(rows) != 1 or rows[0].get('key') != analysis_id or rows[0].get('projectVersion') != sha
+                or rows[0].get('revision', sha) != sha):
+            raise RuntimeError('Sonar analysis changed or revision mismatch')
+
+    def components(self, project):
+        """Read all production files and the line coverage Sonar actually imported."""
         found = {}
         for page in range(1, MAX_TREE_PAGES + 1):
             data = self.api('measures/component_tree', component=project, strategy='leaves',
-                            qualifiers='FIL', metricKeys='ncloc', ps=100, page=page, analysisCode=analysis_id)
-            rows = data.get('components') or []
+                            qualifiers='FIL', metricKeys='ncloc,lines_to_cover,uncovered_lines', ps=100, p=page)
+            rows = data.get('components')
             paging = data.get('paging') or {}
             base = data.get('baseComponent') or {}
-            if base.get('key') != project or base.get('revision') != sha or base.get('analysisCode') != analysis_id:
-                raise RuntimeError('unreadable Sonar component tree')
-            if (paging.get('pageIndex') != page or not isinstance(paging.get('pageSize'), int)
-                    or not isinstance(paging.get('total'), int) or paging['total'] < len(rows)
+            if (base.get('key') != project or not isinstance(rows, list) or paging.get('pageIndex') != page
+                    or paging.get('pageSize') != 100 or type(paging.get('total')) is not int
+                    or len(rows) != min(100, paging['total'] - len(found))
                     or any(not isinstance(row, dict) or row.get('qualifier') != 'FIL'
                            or not isinstance(row.get('path'), str) for row in rows)):
                 raise RuntimeError('unreadable Sonar component tree')
             for row in rows:
-                found[row['path']] = row.get('language')
-            if page * paging['pageSize'] >= paging['total']:
+                if row['path'] in found:
+                    raise RuntimeError('duplicate Sonar source')
+                found[row['path']] = row
+            if len(found) == paging['total']:
                 return found
-            if page == MAX_TREE_PAGES:
-                raise RuntimeError('Sonar component tree exceeds the read limit')
-        raise RuntimeError('unreadable Sonar component tree')
+        raise RuntimeError('Sonar component tree exceeds the read limit')
 
-    def result(self, task_id, project):
+    def wait_task(self, task_id, project):
         for _ in range(150):
             task = self.api('ce/task', id=task_id)['task']
             if task['id'] != task_id or task['componentKey'] != project:
                 raise RuntimeError('Sonar task identity changed')
             if task['status'] == 'SUCCESS':
-                return self.api('qualitygates/project_status', analysisId=task['analysisId'])['projectStatus']
+                return task['analysisId']
             if task['status'] not in ('PENDING', 'IN_PROGRESS'):
                 raise RuntimeError('Sonar compute task failed')
             time.sleep(2)
         raise RuntimeError('Sonar compute timeout')
+
+    def result(self, task_id, project):
+        analysis_id = self.wait_task(task_id, project)
+        return analysis_id, self.api('qualitygates/project_status', analysisId=analysis_id)['projectStatus']
 
 
 def command(argv, cwd, *, token=None, check=True):
@@ -248,42 +251,60 @@ def reference(server, token, root, sha, project):
         command(['git', 'clone', '--quiet', '--no-checkout', '--no-hardlinks', '--', str(root), str(tree)], root)
         command(['git', 'checkout', '--quiet', '--detach', sha], tree)
         options = [] if (tree / 'sonar-project.properties').is_file() else ['-Dsonar.sources=.']
-        scan(server, token, tree, sha, project, options)
+        server.wait_task(scan(server, token, tree, sha, project, options), project)
 
 
-def analyzed_sources(server, project, sha, analysis_id, languages, tracked):
+def source_language(path):
+    name = Path(path)
+    if path.endswith('_test.go') or (path.startswith('tests/') and path.endswith('.py')):
+        return None
+    return 'dockerfile' if name.name == 'Dockerfile' else EXTENSIONS.get(name.suffix.lower())
+
+
+def analyzed_sources(found, languages, tracked, minimum):
     """Prove Sonar indexed each language's files, not only that the project passed.
 
     A missed small Go fixture is hidden by the aggregate Python result, and a report
     that maps to no analyzed files must never count as coverage evidence.
     """
-    found = server.components(project, sha, analysis_id)
-    expected = {}
+    coverage = {lang: [0, 0] for lang in set(languages) - IAC}
     for path in tracked:
-        name = Path(path)
-        language = IAC_SUFFIXES.get(name.suffix.lower()) or ('dockerfile' if name.name == 'Dockerfile' else None)
-        if language in languages or language in IAC:
-            expected[path] = LANG_KEYS.get(language, language)
-    missing = [path for path, key in sorted(expected.items()) if found.get(path) != key]
-    if missing:
-        raise RuntimeError(f'Sonar did not analyze {len(missing)} tracked source(s)')
-    return len(found)
+        lang = source_language(path)
+        if lang not in languages or lang not in PROFILES:
+            continue
+        row = found.get(path, {})
+        if row.get('language') not in PROFILES[lang]:
+            raise RuntimeError(f'Sonar did not analyze a tracked {lang} source')
+        if lang in coverage:
+            metrics = {m['metric']: int(m['value']) for m in row['measures']
+                       if m['metric'] in ('lines_to_cover', 'uncovered_lines')}
+            if metrics:
+                total, missed = metrics['lines_to_cover'], metrics['uncovered_lines']
+                if not 0 <= missed <= total:
+                    raise RuntimeError('invalid Sonar coverage')
+                coverage[lang][0] += total - missed
+                coverage[lang][1] += total
+    for lang, (covered, total) in coverage.items():
+        if total <= 0 or covered * 100 < minimum * total:
+            raise RuntimeError(f'missing or insufficient Sonar {lang} coverage')
 
 
 def delta_kind(repo, base, head):
     """Classify what the new-code period is expected to measure."""
-    names = command(['git', 'diff', '--name-only', base, head], repo).stdout.splitlines()
-    if any(Path(name).suffix.lower() in CODE_SUFFIXES for name in names):
-        return 'code'
-    return 'iac' if names else 'code'
+    names = command(['git', 'diff', '--name-only', '--diff-filter=ACMRT', '-z', base, head], repo).stdout.split('\0')
+    languages = {source_language(name) for name in names} - {None}
+    return 'iac' if languages and languages <= IAC else 'code'
 
 
 def execute(server, token, root, sha, project, rules, options, languages, tracked, delta):
     task_id = scan(server, token, root, sha, project, options)
-    if not status_result(server.result(task_id, project), rules):
+    analysis_id, status = server.result(task_id, project)
+    if not status_result(status, rules):
         return False
-    analyzed_sources(server, project, sha, task_id, languages, tracked)
+    server.verify_latest(project, sha, analysis_id)
+    analyzed_sources(server.components(project), languages, tracked, rules.get('coverage', ('LT', 0))[1])
     server.measured_lines(project, 'coverage' in rules, delta)
+    server.verify_latest(project, sha, analysis_id)
     return True
 
 
@@ -320,7 +341,7 @@ def coverage_canary(server, token, project, q, base, head):
                           '    span = largest - smallest\n    count = len(values)\n    total = sum(values)\n'
                           '    mean = total / count\n    return mean, span\n', encoding='utf-8')
         options = ['-Dsonar.sources=sample.py']
-        scan(server, token, tree, base, project, options)
+        server.wait_task(scan(server, token, tree, base, project, options), project)
         with source.open('a', encoding='utf-8') as out:
             out.write('\n\ndef double(value):\n    return value * 2\n')
         for covered in (False, True):
@@ -330,7 +351,7 @@ def coverage_canary(server, token, project, q, base, head):
             command([sys.executable, '-m', 'coverage', 'xml', '--include=sample.py'], tree)
             task_id = scan(server, token, tree, head, project,
                            options + ['-Dsonar.python.coverage.reportPaths=coverage.xml'])
-            result = server.result(task_id, project)
+            _, result = server.result(task_id, project)
             lines = server.measured_lines(project, True, 'code')
             expected = set() if covered else {'new_coverage'}
             if not status_result(result, rules, expected_errors=expected):
@@ -360,6 +381,9 @@ def analyze(root, head, q, languages, *, smoke=False, coverage_paths=None, compa
     if smoke:
         coverage_canary(server, token, project + '-canary', q, base, head)
     rules = conditions(q, bool(set(languages) - IAC))
+    if delta == 'iac':
+        # A tracked IaC-only edit adds no executable lines. Overall coverage remains mandatory.
+        rules.pop('new_coverage', None)
     server.configure(project, rules, languages)
     reference(server, token, root, base, project)
     return execute(server, token, root, head, project, rules, options, languages,
@@ -398,13 +422,13 @@ def main():
     # As in the local gate, never analyze the build directory with a credential.
     with tempfile.TemporaryDirectory(prefix='factory-quality-ci-') as tmp:
         tree = Path(tmp).resolve() / 'src'
-        snapshot(root, head, tree)
+        tracked = snapshot(root, head, tree)
         cfg = factory_config.parse_config(tree / 'config.yaml')
         cfg['quality']['sonar_url'] = 'http://127.0.0.1:9000'
         q = policy(cfg)
         paths = ci_reports(root, tree, q['coverage_min'])
-        if not analyze(tree, head, q, ['python', 'go', 'terraform', 'yaml'], smoke=True,
-                       coverage_paths=paths, comparison_repo=root, tracked=snapshot_files(tree)):
+        if not analyze(tree, head, q, sorted(detect_languages(tracked)), smoke=True,
+                       coverage_paths=paths, comparison_repo=root, tracked=tracked):
             raise RuntimeError('control plane did not pass the custom gate')
     print('Sonar gate verified:', head)
 
