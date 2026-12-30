@@ -168,6 +168,14 @@ class DriftDetailTest(unittest.TestCase):
         prefix = b"agent:\n"
         self.assertEqual(sync_mod._drift_detail(prefix, prefix + b"  model: private\n"), (1, 0, "model:"))
 
+    def test_multiline_values_can_resemble_keys_or_comments(self):
+        for name, prefix, extra in [(".env.example", b'profile.id="first\n', b'private=tail"'),
+                                    (".env.example", b'profile.id="first\n', b'# private tail"'),
+                                    ("runtime/options.yaml", b'options: "first\n', b'  private: tail"')]:
+            with self.subTest(name=name, extra=extra):
+                self.assertEqual(sync_mod._drift_detail(prefix, prefix + extra, name), (1, 0, "unnamed"))
+                self.assertEqual(sync_mod._drift_detail(prefix + extra, prefix, name), (0, 1, "unnamed"))
+
 
 class SyncFromDefaultBranchTest(unittest.TestCase):
     def setUp(self):
@@ -1170,6 +1178,19 @@ class HermesSurfaceTest(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), self.blob(name))
                 self.assertEqual(self.cli("--check"), "DRIFT none")
         self.assertEqual((self.live.read_bytes(), self.jobs.read_bytes()), before)
+
+    def test_config_scalar_values_are_not_drift_identifiers(self):
+        self.fixture()
+        name = "runtime/scalars.yaml"
+        (self.src / name).write_bytes(b"- old-item\n")
+        (self.src / ".env.example").write_bytes(b'profile.id="first\nold-tail"\n')
+        merge_fixture(self.repo)
+        self.cli()
+        (self.runtime / Path(name).name).write_bytes(b"- private-item\n")
+        (self.runtime / ".env.example").write_bytes(b'profile.id="first\nprivate-tail"\n')
+        self.assertEqual(self.cli("--user-paths").splitlines(), [
+            f"DRIFT .env.example {name}", "DRIFT-DETAIL .env.example +1/-1 unnamed",
+            f"DRIFT-DETAIL {name} +1/-1 unnamed"])
 
     def test_missing_assertion_informational_until_tracked_and_unmerged(self):
         name = self.definitions[0]

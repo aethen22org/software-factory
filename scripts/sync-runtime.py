@@ -58,6 +58,7 @@ PROTECTED_DESTINATIONS = {"config.yaml", ".env", "cron", "runtime"}
 RUNTIME_EXCEPTION = ("runtime", "software-factory")
 DRIFT_DETAIL_LIMIT = 20
 _YAML_KEY = re.compile(r'''(?:-\s+)?(?:[\w.-]+|"[^"]*"|'[^']*'):(?:\s|$)''')
+_ENV_KEY = re.compile(r"^[ \t]*(?:export[ \t]+)?[\w.-]+[ \t]*=", re.M)
 
 
 class SyncRefusedError(RuntimeError):
@@ -743,14 +744,24 @@ def _yaml_value(lines, index):
         # A literal or folded block can itself contain key-looking text.
         if re.search(r"(?:^-?|:)\s*[|>][+0-9-]*\s*(?:#.*)?$", parent):
             return True
-        if not key and _YAML_KEY.match(parent):
+        # A child key needs a mapping parent, not an already-started scalar.
+        entry = _YAML_KEY.match(parent)
+        if entry and (not key or parent[entry.end():].partition("#")[0].strip()):
             return True
         indent = level(lines[i])
     return False
 
 
-def _drift_token(lines, index):
+def _drift_token(lines, index, name):
     """Look for a leading name, not a match inside a quoted string or assignment value."""
+    # In a definition a bare word can be a scalar (even a top-level list item),
+    # not a heading as in a skill. Only consider keys and comments there.
+    line = lines[index].lstrip()
+    if not line.startswith("#"):
+        if name.endswith((".yaml", ".yml")) and not _YAML_KEY.match(line):
+            return "unnamed"
+        if name == ".env.example" and not _ENV_KEY.match(line):
+            return "unnamed"
     match = re.match(r"[ \t#*-]*([A-Za-z_][A-Za-z0-9_.:#-]{0,31})", lines[index])
     if not match:
         return "unnamed"
@@ -761,12 +772,15 @@ def _drift_token(lines, index):
     prefix = "".join(lines[:index]) + lines[index][:match.start(1)]
     if any(prefix.count(q) % 2 for q in ('"""', "'''")) or _yaml_value(lines, index):
         return "unnamed"
+    if name == ".env.example":
+        # The shared credential redactor recognizes shell names, not dotted dotenv keys.
+        prefix = _ENV_KEY.sub("KEY=", prefix)
     if not log_enrich.strip_credentials(prefix + token).endswith(token):
         return "unnamed"
     return token if log_enrich.sanitize(token, 32) == token else "unnamed"
 
 
-def _drift_detail(blob, installed):
+def _drift_detail(blob, installed, name=""):
     """Count runtime changes relative to the blob. An absent copy needs the entire blob."""
     before = blob.decode("utf-8", errors="replace").splitlines(keepends=True)
     if installed is None:
@@ -781,7 +795,7 @@ def _drift_detail(blob, installed):
         added += end_j - j
         removed += end_i - i
         if token is None:
-            token = _drift_token(after, j) if j < end_j else _drift_token(before, i)
+            token = _drift_token(after, j, name) if j < end_j else _drift_token(before, i, name)
     return added, removed, token or "unnamed"
 
 
@@ -885,7 +899,7 @@ def sync(check_only=False):
                 installed = fh.read()
             if installed == blob:
                 continue
-        drift_details[name] = _drift_detail(blob, installed)
+        drift_details[name] = _drift_detail(blob, installed, name)
         if not check_only:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             with open(dst, "wb") as fh:
