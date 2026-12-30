@@ -94,7 +94,7 @@ wins. `user_config_roots` and `user_config_paths` count unanswered groups and th
 `drift.files` retains every relative path, including answered groups. A failed audit is
 reported and the review continues.
 
-Secret hygiene (#27 `5): `.env` and any `.env.*` are gitignored, `!.env.example` keeps the
+Secret hygiene (#27 §5): `.env` and any `.env.*` are gitignored, `!.env.example` keeps the
 committed template tracked, and the template carries variable names plus placeholder values only
 (`HERMES_HOME`, `GH_PROJECTS_TOKEN`, `FACTORY_REPO`, `FACTORY_CONFIG`, `FACTORY_LEDGER`,
 `FACTORY_PROGRESS`). Only the Projects GraphQL client uses the Hermes profile’s `.env`
@@ -273,7 +273,9 @@ first. Repository creation alone never enables CI or registers a runner.
 - `$HERMES_HOME/runtime/software-factory/bin/factory` runs the Go commands.
 - `$HERMES_HOME/scripts/factory-scan.py` and `daily-review-job.py` forward Hermes
   to the installed commands through `factory_entry.py`. The first enabled job
-  starts the Docker runner watcher if necessary.
+  checks `host_packages` in the installed marker and starts the Docker runner
+  watcher if necessary. See the [host setup guide](../../../docs/TOOLSET-INSTALL.md)
+  for package selection and installation permissions.
 - `$HERMES_HOME/skills/software-factory/SKILL.md` — loaded by both jobs
 - repo `state/ledger.json`, `state/pending.json`, `logs/daily-report.json`, `runs/` — gitignored
 - repo `logs/progress.jsonl` — local evidence; never push directly to the default branch
