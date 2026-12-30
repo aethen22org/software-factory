@@ -161,9 +161,6 @@ func (e *engine) tick() error {
 			e.problem(key + " summary unavailable")
 		}
 	}
-	slices.Sort(e.lines)
-	digest := strings.Join(e.lines, "\n")
-	fmt.Println(digest)
 	// Persist gate decisions before dispatch so a failed attempt cannot lose the
 	// operator signal or authorize work on a different revision.
 	if err := e.save(); err != nil {
@@ -178,6 +175,9 @@ func (e *engine) tick() error {
 	if err := config.WriteJSON(e.pendingPath(), state); err != nil {
 		return err
 	}
+	slices.Sort(e.lines)
+	digest := strings.Join(e.lines, "\n")
+	fmt.Println(digest)
 	return e.log(row{"kind": "tick", "repos": len(repos), "actionable": len(e.work), "errors": e.errs, "digest_sha": fmt.Sprintf("%x", sha256.Sum256([]byte(digest)))[:12]})
 }
 
@@ -230,6 +230,7 @@ func (e *engine) dispatch() ([]row, []row) {
 func (e *engine) result(work row, kind string, err error) row {
 	msg := "ok"
 	if err != nil {
+		e.problem(str(work["key"]) + " " + kind + " failed")
 		msg = progress.Sanitize(err.Error(), 240)
 		fmt.Fprintf(os.Stderr, "%s %s %s\n", kind, work["key"], msg)
 		_ = e.log(row{"kind": kind, "item": work["key"], "stage": work["stage"], "status": "fail", "worker": "none", "error": msg})

@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -278,6 +279,50 @@ func TestPages(t *testing.T) {
 		t.Fatal("trailing data accepted")
 	}
 }
+func TestFailedLaunchInTick(t *testing.T) {
+	f := setup(t, specApproval)
+	f.cfg.Raw["owners"] = row{"personal": "org", "org": "org"}
+	f.graphql = func(string, row) (row, error) { return nil, errors.New("unavailable") }
+	f.comments = []row{post(author, 4, "go")}
+	f.install("coding")
+	f.spawn = func(worker) (int, error) { return 0, errors.New("worker path 123 unavailable") }
+	if err := f.tick(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"REPOS 1", "SCAN-ERROR " + key + " spawn failed", "SCAN-ERROR projects unavailable", key + " " + awaitSpec + " " + toCoding}
+	if !slices.Equal(f.lines, want) {
+		t.Fatal(f.lines)
+	}
+	data, err := os.ReadFile(f.pendingPath())
+	var pending row
+	if err != nil || decode(data, &pending) != nil {
+		t.Fatal(err, string(data))
+	}
+	failed := rows(pending["spawned"])
+	if len(failed) != 1 || failed[0]["ok"] != false || failed[0]["msg"] != "worker path 123 unavailable" {
+		t.Fatal(failed)
+	}
+	data, err = os.ReadFile(filepath.Clean(f.cfg.Progress))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	var tick row
+	hash := sha256.Sum256([]byte(strings.Join(want, "\n")))
+	if err := decode([]byte(lines[len(lines)-1]), &tick); err != nil || tick["kind"] != "tick" || number(tick["errors"]) != 2 || tick["digest_sha"] != fmt.Sprintf("%x", hash[:6]) {
+		t.Fatal(err, tick)
+	}
+}
+
+func TestFailedMergeInDispatch(t *testing.T) {
+	f, _ := mergeFixture(t)
+	f.fail = "pr merge"
+	_, merges := f.dispatch()
+	if len(merges) != 1 || merges[0]["ok"] != false || f.errs != 1 || !slices.Contains(f.lines, "SCAN-ERROR "+key+" merge failed") {
+		t.Fatal(merges, f.errs, f.lines)
+	}
+}
+
 func TestMonitorAndLedger(t *testing.T) {
 	f := setup(t, done)
 	f.cfg.Raw["owners"] = row{"personal": "org", "org": "org"}

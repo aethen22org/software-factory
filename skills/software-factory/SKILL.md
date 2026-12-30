@@ -1,7 +1,7 @@
 ---
 name: software-factory
 description: "Use when a factory issue or card needs a pipeline stage run."
-version: 1.3.0
+version: 1.4.0
 author: Hermes Agent
 license: MIT
 metadata:
@@ -20,6 +20,16 @@ A cron tick, webhook or manual request says an issue in `aethen22`/`aethen22org`
 
 ## Tick rules
 
+The tick runs exclusively. A long session delays the next scan. Read the digest
+and `state/pending.json`, make at most one targeted check for a failure and
+report it briefly. Leave scheduler, gateway and worker log analysis to the
+daily review. Complete required handoffs and post-merge verification as usual.
+
+Both cron agents must treat installed skills as read-only. Never use
+`skill_manage` or change the files directly. The Go preflight restores missing
+or changed managed files from verified merged `main`. Propose improvements in
+the repository through the daily review.
+
 The installed tick and daily review check and provision host tools from the
 synced `host_packages` list. For a new host requirement, propose an exact
 package ID in the factory configuration for review. Keep CI tools in the
@@ -29,7 +39,7 @@ settings or elevate privileges to resolve a missing prerequisite.
 - The cron tick runs `factory-scan.sh` (no LLM) with `monitor`, so identical scan output means no agent run. The digest must stay byte-stable — no timestamps, sorted lines — or every tick looks changed and burns tokens.
 - Watch scope comes from `owners:` (`personal` + `org`) in `config.yaml`, resolved per tick, so repos added later are picked up without editing config. Never read the owners from top-level keys.
 - Advance one stage per item per tick. The one-minute monitor is model-free. Any polling agent, triage and spec work (including revisions) must use strata-local / gyro-gyro-s. If unavailable, report the failure. Never delegate these tasks to Astra. Only coding, PR review, review-recheck and adversary request Astra through openai-codex. A team operator may separately request a read-only critique of the exact draft before approval. Strata handles revisions and each revision needs fresh approval.
-- The scanner owns all detached launches. For an outstanding handoff in state/pending.json only, run `bin/factory factory-scan --launch-pending '<key>' '<action>'`. Never compose prompts, hand-edit the ledger or launch a worker another way. The launcher checks the current request and the installed skills against the merged default.
+- The scanner owns all detached launches. Use `bin/factory factory-scan --launch-pending '<key>' '<action>'` once only for a ready handoff with a positive `handoff` counter in `state/pending.json` and no spawn result for its key. The scanner launches `approve-spec->coding` directly. Report a failed spawn and let the next tick retry. Never compose prompts, hand-edit the ledger or launch a worker another way.
 - **Spawn ordering.** The launcher records the UTC start, pid, per-stage attempt number, route and runs/<key>-<stage>-<n>.out before any other scan invocation in the same tick. It records review_runs[stage] with started, pr and head for coding, review and adversary, and captures the remote spawn_head for adversary and recheck. Never run the monitor before the ledger reflects your own spawns.
 - No worker deadline, retry limit or review-round limit applies. A working label holds a lock. Any live process rules out collection and retry. With an unknown PID, collect only a complete terminal Hermes footer plus positive GitHub delivery evidence. Never retry a live or unknown PID. The scanner checks all candidates again before spawning. Only confirmed exits can trigger empty-<stage>->respawn or orphan-<stage>->respawn. Keep the lock across attempts. No tick, including abort, may delete a checkout.
 - Compare GitHub logins case-folded: the API returns `Aethen22` while config says `aethen22`, so an exact match silently drops your own gate signals.

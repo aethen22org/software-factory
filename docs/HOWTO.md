@@ -92,6 +92,8 @@ Config discovery accepts only a factory config — one that declares `owners` or
 
 `MISSING-IN-DEFAULT`, `STRAY-RUNTIME` and `DESTINATION-PROTECTED` block writes. `SURFACE-EMPTY` means a prefix matched nothing. For `USER-CONFIG`, choose `keep-runtime` or `adopt-repo`; sync never overwrites it. For `ASSERT-DRIFT`, `ASSERT-MISSING` or `ASSERT-TARGET-MISSING`, choose `adopt-live` (review a sanitized repo change) or `change-runtime` (owner changes the setting or job). Neither type of decision blocks an install.
 
+Before either enabled job runs, the Go entry point checks only the skill files declared in `sync_surface`. It restores missing or changed files from Git objects once it verifies the factory origin and the exact merged commit on `main`. A repair emits a `sync` event. A matching skill needs no write or remote request. The [Hermes skill locks](SETUP-MANUAL.md) prevent agents from editing these files directly.
+
 Each of the five [worker skills](WORKER-LIFECYCLE.md) has its own installation destination. Only the orchestrator runs `--ping <repo#issue>`. It posts one bot-marked comment and logs one row per assertion or user-owned directory. A clean audit posts nothing. Workers never run live assertions or `--ping`, even with `--dry-run` (preview only). The daily audit prints `declared_surface install=15 assert=3`. Only unanswered assertions count toward `drift pending_owner_decisions`. User-owned directories and files have separate counts, and the JSON report retains every path.
 
 ## 3. Tag taxonomy

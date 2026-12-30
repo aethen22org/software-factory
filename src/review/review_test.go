@@ -127,6 +127,43 @@ func TestDailyHealth(t *testing.T) {
 	}
 }
 
+func TestDispatchFailures(t *testing.T) {
+	cfg := config.Config{Raw: obj{"stage_skills": obj{"coding": []any{"factory-coding"}}}}
+	events := []event{
+		{Kind: "tick", Errors: 2},
+		{Kind: "tick", Errors: 1},
+		{Kind: "spawn", Status: "ok", Stage: "coding", Error: "ignore"},
+		{Kind: "merge", Status: "ok", Error: "ignore"},
+		{Kind: "spawn", Status: "fail", Stage: "coding", Error: "denied\nGH_TOKEN=private"},
+		{Kind: "spawn", Status: "fail", Stage: "coding", Error: "denied\nGH_TOKEN=other"},
+		{Kind: "merge", Status: "fail", Error: "denied\nGH_TOKEN=private"},
+		{Kind: "stage", Stage: "coding", Status: "ok", Duration: 12},
+	}
+	report := daily{Health: map[string]*stageHealth{}}
+	var out bytes.Buffer
+	report.summarize(cfg, &out, events, events)
+	data, err := json.Marshal(report)
+	if err != nil || !bytes.Contains(data, []byte(`"tick_errors":3`)) || !strings.Contains(out.String(), "tick_errors=3") {
+		t.Fatal(err, string(data), out.String())
+	}
+	if h := report.Health["coding"]; report.Stages != 1 || len(report.Health) != 1 || h.N != 1 || h.Fail != 0 || h.Avg != 12 {
+		t.Fatal(report)
+	}
+	if len(report.Errors) != 2 {
+		t.Fatal(report.Errors)
+	}
+	spawn, merge := report.Errors[0], report.Errors[1]
+	if spawn.Count != 2 || spawn.Error != "spawn failed: denied <redacted>" || spawn.Skills[0].Source != "candidate" || spawn.Skills[0].Stage != "coding" {
+		t.Fatal(spawn)
+	}
+	if merge.Count != 1 || merge.Error != "merge failed: denied <redacted>" || merge.Skills[0].Stage != "merge" {
+		t.Fatal(merge)
+	}
+	if strings.Contains(out.String(), "private") || !strings.Contains(out.String(), "error x2 "+spawn.Error) || !strings.Contains(out.String(), "error x1 "+merge.Error) {
+		t.Fatal(out.String())
+	}
+}
+
 func TestLabelBootstrap(t *testing.T) {
 	f := setup(t)
 	f.cfg.Raw["owners"] = obj{"personal": "me", "org": "group"}

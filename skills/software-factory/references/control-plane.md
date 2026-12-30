@@ -33,8 +33,11 @@ Examples use checkout-relative paths. In a worker, use the installed `factory` o
 ## Sync surface, runtime ownership and the drift ping (#27, #35)
 
 **#35 routines and runtimes exception.** A software-factory issue or an owner-approved
-daily-review proposal must pass the same gates. Only the post-merge orchestrator writes:
-one remote default commit supplies both the mappings and all bytes. A worker, an issue
+daily-review proposal must pass the same gates. Only the post-merge orchestrator
+installs a full release. Each enabled Go entry point first checks the declared
+skill files and restores missing or changed copies from verified merged `main`.
+This check uses the Git objects, even if the checkout contains local edits.
+It never changes user files, jobs, locks, scripts or binaries. A worker, an issue
 comment or the daily audit cannot install anything. Workers never run live assertions.
 
 The `runtime_scripts` destination receives the Hermes entry files and scanner policies
