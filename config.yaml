@@ -184,7 +184,7 @@ host_packages:
 
 # SHA256 of .github/workflows/quality.yml as stored in Git. Enroll one validated repo at a time.
 ci_repositories:
-  aethen22org/software-factory: "0728443fe4860fd86a8f55085a300a340849f77b49e60d6fafd9af1c1bd2283f"
+  aethen22org/software-factory: "aeab1b4c6dbcde021f75b8b8b1b61bef9edf615ae6d63c0dbe34fa4d679eee0a"
 
 # Enrolled repos run tools in CI. The others still require the local quality receipt.
 quality:
