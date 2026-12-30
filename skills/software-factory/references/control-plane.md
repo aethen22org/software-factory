@@ -78,7 +78,7 @@ The scanner verifies each skill against origin's merged default at launch. Only 
 `factory-scan.py --launch-pending '<key>' '<action>'` for an outstanding handoff in
 `state/pending.json`; never relaunch `spawned` items or compose a prompt in cron.
 
-`daily-review.py` runs `--check` in a child, prints `declared_surface install=10 assert=3`
+`daily-review.py` runs `--check` in a child, prints `declared_surface install=15 assert=3`
 and the diagnostics above. `daily-report.json` counts `drift.pending_user_decisions` once
 per unanswered assertion across live findings and in-window drift rows. The latest answer
 wins. `user_config_roots` and `user_config_paths` count unanswered groups and their files.
@@ -95,6 +95,8 @@ committed template tracked, and the template carries variable names plus placeho
 Work type: `enhancement`, `bugfix` — complexity: `complexity-low`, `complexity-medium`, `complexity-high`.
 Phase: `factory:queued`, `factory:waiting-acceptance`, `factory:triage`, `factory:awaiting-approval`, `factory:spec`, `factory:spec-approval`, `factory:coding`, `factory:review`, `factory:escalated`, `factory:ready-to-merge`, `factory:done`, `factory:blocked`.
 `factory:ready-to-merge` is added by the **tick only** (#23 C4): adversary delivered + `mergeable=MERGEABLE` + `mergeStateStatus=CLEAN` + `open_threads()==0`. Workers never add it.
+Only the tick manages `factory:escalated` for repeated operator blockers. This pause is
+not the terminal `factory:blocked` label. Workers must not change either label.
 Locks: `factory:working-triage`, `factory:working-spec`, `factory:working-coding`, `factory:working-review`, `factory:working-adversary`, `factory:working-review-recheck`.
 Gates (you only): `factory:approve-triage`, `factory:approve-spec`, `factory:approve-merge`, `factory:revise-triage`, `factory:revise-spec`, `factory:abort`.
 
@@ -141,6 +143,9 @@ verbatim so a multi-word stage never collapses to `review` (#23 C5).
 | `review` + adversary delivered + 0 open threads + `MERGEABLE`/`CLEAN` | `none`; the tick adds `factory:ready-to-merge` once (#23 C4) |
 | `review` + adversary delivered + open threads | `adversary-delivered->recheck-review` (stage `review-recheck`, lock `factory:working-review-recheck`) with no round limit (#23 C5) |
 | `review-recheck-in-flight` (lock present) | the same process and evidence checks as every other worker |
+| exited review, adversary or recheck + first or changed blocker set | `empty-<stage>->respawn`, retain the lock |
+| exited worker + same blocker IDs on consecutive attempts of that stage | `<key> <stage> blocked`; add `factory:escalated` before releasing the lock, no respawn |
+| `escalated` | `none` until a fresh operator `factory: rerun <stage>`; keep the label until delivery is proved |
 | unreadable mergeability / thread read | `none`, `kind=ready-check status=fail` in the job log + stderr — fails closed, never labels (#23 C4) |
 | any phase + your `factory:abort` | `abort` |
 | `*-in-flight` (working label) | keep the lock while alive or uncertain. Only confirmed exits can trigger a retry. |
@@ -155,6 +160,26 @@ comments for the count and IDs. A top-level comment identifies a finding.
 Replies fold into their parent. Unknown entries cannot yield a clean verdict.
 Unverified reads block readiness. Rechecks use the outstanding IDs until they
 are resolved, with no attempt limit.
+
+`Factory blocker: <id> <operator-owned prerequisite>` is a disposition for missing
+provisioning, permission, a secret or a waiver decision. It is not a code deferral
+(`Factory verdict: <id> deferred`, still a failed delivery). A blocker overrides
+even a fixed or withdrawn verdict for the same ID. It cannot prove delivery, trigger
+a recheck or permit readiness. A later report must explicitly retire the ID.
+
+Keep the stage/attempt/PR headers and findings declaration. Name the prerequisite
+once without values, cite the earlier tool measurement instead of repeating it,
+verify the bot-marked PR report, log `--status blocked` and stop with the lock held.
+The scanner authenticates the current attempt, logs one sanitized `kind=blocker`
+row per attempt and compares sorted IDs, not descriptions or ticks. It rechecks
+all candidate processes before escalation. Live or unknown workers and unreadable
+evidence never authorize this transition. A successful pause logs `kind=escalated`;
+there is no issue comment. Cards have no issue label to apply.
+
+The tick clears the blocker escalation directly, outside ordinary `keep_labels`
+pruning, only after the forced attempt delivers. A failed removal leaves the label
+in place and logs `kind=prune status=fail`. A blocked rerun cannot reopen its own
+pause. The verified merge gate still takes precedence over a rerun.
 
 `ready_to_merge()` is reached from the `review` phase only (#23 F6). Spec C4 also listed
 `await-merge`; that needs no call — the item already carries `factory:ready-to-merge`, and the
@@ -194,14 +219,48 @@ Events and comments are read with `gh api --paginate` through
 one JSON document per page, `json.loads` on the whole body fails, `run()` falls back to the raw
 string, and the `isinstance(data, list)` guard would silently drop a page-2 approval.
 
-No-CI rule: this repo configures no CI, so `gh pr checks` exits non-zero with "no checks
-reported". That counts as green and must be logged as `checks=none-reported`; a real failing
-check blocks the merge.
+For repositories listed in `ci_repositories`, require the pinned quality workflow and
+the successful `quality / factory-quality` job on the current PR head. Missing, skipped, pending
+and unreadable required checks block progression. Only unenrolled repositories can
+log `checks=none-reported` when GitHub reports no checks. A failed check blocks merge.
 
 Cron approval mode: `gh pr merge` is refused. The orchestrator performs the reads, posts one
 bot-marked (`<!-- factory-bot -->`) evidence comment naming the PR, the gate actor, the checks
 result and the intended teardown, logs `kind=merge status=blocked`, and leaves every label
 intact. Open review threads → `factory:escalated`, labels kept.
+
+## Quality workflow enrollment and maintenance
+
+Only an operator can promote a validated software-factory release or enroll a
+private organization repository. Validate the shared workflow on software-factory
+first. Repository creation alone never enables CI or registers a runner.
+
+1. In a trusted factory checkout, use the full lowercase commit of the approved
+   release containing `.github/workflows/shared-quality.yml`. On the target's
+   setup or maintenance branch, generate the caller and check its exact LF bytes.
+   Use `--base <branch>` on both commands if the default branch differs from main.
+
+   ```sh
+   python scripts/quality_workflow.py --pin <release> --repo-path <checkout>
+   python scripts/quality_workflow.py --pin <release> --repo-path <checkout> --check
+   ```
+
+2. Review the diff in a PR. Keep `contents: read`, the same-repository guard,
+   the `quality` job and the immutable pin. Pass no secrets. For JS or Kotlin,
+   an operator may add a guarded native build job by hand. Make `quality` depend
+   on it and supply `with.native-coverage` with the artifact name. Include the
+   fresh LCOV, JaCoCo or Kover report and its head/digest sidecar as described
+   in `docs/QUALITY-GATES.md`. The generator refuses customized callers.
+3. Before assigning a runner, the operator reviews the exact caller blob at the
+   PR head, verifies the printed SHA256, and promotes that hash under the target
+   `owner/repo` in the factory's `ci_repositories`. For a hand-edited caller,
+   compute the SHA256 from the committed bytes. In Git Bash in the target checkout
+   use `git show <head>:.github/workflows/quality.yml | sha256sum`. Confirm
+   the required check on this head before landing. Workers never approve the hash.
+4. For a release upgrade, open a maintenance PR. Generate with the new `--pin`
+   and add `--previous-pin <current-release>` to the first command. Only an
+   exact previous generated caller can be updated. Review custom changes manually.
+   Recheck and repeat operator approval of the new SHA256 on every upgrade.
 
 ## Files the runtime actually uses
 
@@ -298,12 +357,12 @@ logs or specs. Untracking in the PR checkout does not preserve a second checkout
 ### Daily operation
 
 Job-log schema (`scripts/factory-log.py`, one JSON object per line). Core keys: `ts`, `kind`
-(`tick | stage | worker-summary | spawn | prune | proposal | sync | merge | drift | cleanup`), `item`, `stage`,
+(`tick | stage | worker-summary | spawn | prune | blocker | escalated | proposal | sync | merge | drift | cleanup`), `item`, `stage`,
 `status`, `duration_s`, `worker`, `error`, `note`, `attempt`, `approved_by`, `approved_at`.
 Additive agent detail (#45 S2), omitted when not supplied: `thought` (<= 1200 chars),
 `commands` (<= 40 x 200 chars), `tools` (<= 20, sorted), `answers` (<= 3000 chars),
 `actions` (`label-add:`/`label-remove:`/`gate:`/`commit:`/`push:`/`pr:`/`tests:`/`findings:`/
-`verdict:`), `tool_calls`. Values pass `log_enrich.sanitize()`: credential shapes and
+`verdict:`/`blocker:`), `tool_calls`. Values pass `log_enrich.sanitize()`: credential shapes and
 token-like runs become `<redacted>`; Git evidence can retain a head, commit or push OID.
 `thought` is a public work summary, never a private reasoning trace. A worker may self
 report with `--thought/--commands/--tools/--answer/--actions/--tool-calls`; the scan extracts

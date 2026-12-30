@@ -9,8 +9,8 @@ local_root: "C:/github"       # clones and new repos land here, nowhere else
 # {x} placeholders expand at runtime from already-resolved keys, in dependency order
 # (local_root -> repo_root -> hermes_home -> children); they are not YAML syntax.
 # Precedence per key: env var (FACTORY_REPO, FACTORY_CONFIG, FACTORY_LEDGER,
-# FACTORY_PROGRESS, HERMES_HOME) -> value here -> derived from the script's own location.
-# An empty value means "use the derived default".
+# FACTORY_PROGRESS, FACTORY_RUNS, FACTORY_STATE, HERMES_HOME) -> value here -> derived from
+# the script's own location. An empty value means "use the derived default".
 paths:
   repo_root:       "{local_root}/software-factory"
   hermes_home:     ""                          # empty = HERMES_HOME env, else LOCALAPPDATA/hermes, else ~/.local/share/hermes
@@ -27,6 +27,11 @@ paths:
   strata_skill_dir: "{hermes_home}/skills/strata-first"
   factory_runtime: "{hermes_home}/runtime/software-factory"
   factory_env_example: "{factory_runtime}/.env.example"
+  quality_policy: "{factory_runtime}/docs/QUALITY-GATES.md"
+  quality_install: "{factory_runtime}/docs/TOOLSET-INSTALL.md"
+  quality_requirements: "{factory_runtime}/requirements-tools.txt"
+  sonar_project: "{factory_runtime}/sonar-project.properties"
+  sonar_compose: "{factory_runtime}/docker/sonarqube.yml"
   live_config:     "{hermes_home}/config.yaml"
   live_jobs:       "{hermes_home}/cron/jobs.json"
   runs:            "{repo_root}/runs"
@@ -53,9 +58,14 @@ sync_surface:
   skills/strata-first: strata_skill_dir
   runtime: factory_runtime
   .env.example: factory_env_example
+  docs/QUALITY-GATES.md: quality_policy
+  docs/TOOLSET-INSTALL.md: quality_install
+  requirements-tools.txt: quality_requirements
+  sonar-project.properties: sonar_project
+  docker/sonarqube.yml: sonar_compose
 
 # Installed definitions also describe read-only live checks, not job or config updates.
-# Daily: declared_surface install=10 assert=3; SURFACE-EMPTY flags unmatched prefixes.
+# Daily: declared_surface install=15 assert=3; SURFACE-EMPTY flags unmatched prefixes.
 # ASSERT-DRIFT / ASSERT-MISSING / ASSERT-TARGET-MISSING: adopt-live or change-runtime.
 # Count pending decisions once per path. Workers never run live assertions or --ping,
 # even with --dry-run.
@@ -133,8 +143,55 @@ keep_labels: ["enhancement", "bugfix", "factory:done", "factory:blocked", "facto
 worker:
   astra_model: gpt-6.3-astra
 
+# Bound only the one-shot --launch-pending wait for the scan lock.
+handoff_lock_wait_seconds: 10
+
 # Workers have no deadline or attempt limit. Counters identify runs and receipts.
 # Only the authorized daily review applies cleanup after publishing its report.
 # Use --cleanup dry for a read-only preview. The tick never deletes resources.
 retention_days: 1
 cleanup_mode: apply
+
+# SHA256 of .github/workflows/quality.yml as stored in Git. Enroll one validated repo at a time.
+ci_repositories:
+  aethen22org/software-factory: "55341fde09824fd1055e6cd4a626c21b29ae0cc93e9bf31fc71fb52f914bde99"
+
+# Enrolled repos run tools in CI. The others still require the local quality receipt.
+quality:
+  receipt_required: true
+  coverage_min: 80
+  max_issues: 0
+  duplication_max: 3
+  ratings: A
+  languages: [python, javascript, kotlin, go, terraform, dockerfile, shell, yaml]
+  iac_no_coverage: [terraform, dockerfile, shell, yaml]
+  exceptions_path: docs/QUALITY-GATES.md
+  sonar_url: ""
+  sonar_token_env: SONAR_TOKEN
+  tools:
+    python: [sonar, semgrep, bandit, osv, pip-audit]
+    javascript: [sonar, semgrep, osv]
+    kotlin: [sonar, semgrep, osv]
+    go: [sonar, semgrep, golangci, govulncheck, osv]
+    terraform: [sonar, tflint, trivy]
+    dockerfile: [sonar, semgrep, trivy]
+    shell: [semgrep]
+    yaml: [sonar, semgrep, trivy]
+  tool_versions:
+    go: 1.27.5
+    sonar-scanner: 8.5.0.16571
+    golangci-lint: 2.16.0
+    govulncheck: 1.11.0
+    tflint: 0.66.0
+    tflint-aws: 0.50.0
+    tflint-opa: 0.12.0
+    trivy: 0.77.0
+    osv-scanner: 2.8.1
+    sonarqube: library/sonarqube:community
+    coverage: 7.18.1
+    bandit: 1.9.4
+    pip: 26.3.1
+    pip-audit: 2.10.1
+    zizmor: 1.34.0
+    semgrep: 1.190.0
+    semgrep-rules: bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3

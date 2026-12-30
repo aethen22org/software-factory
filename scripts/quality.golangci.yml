@@ -1,0 +1,12 @@
+version: "2"
+run:
+  relative-path-mode: wd
+linters:
+  default: none
+  enable:
+    - gosec
+    - staticcheck
+    - govet
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

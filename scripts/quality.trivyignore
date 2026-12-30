@@ -1,0 +1,2 @@
+# Trusted factory Trivy ignore file: suppresses nothing.
+# Waivers belong to docs/QUALITY-GATES.md (tool, rule, path, hash, reason, expiry).

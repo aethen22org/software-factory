@@ -39,21 +39,28 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import factory_config                                 # noqa: E402
+import log_enrich                                     # noqa: E402
 import runtime_surface                                # noqa: E402
 
 # Source prefix in the default branch -> runtime destination key from resolve_locations().
 # Config-driven (#27 §1); this list is only the fallback for a config with no sync_surface.
 DEFAULT_SURFACE = factory_config.DEFAULT_SYNC_SURFACE
+HEADS_PREFIX = "refs/heads/"
+ENV_TEMPLATE = ".env.example"
 
 # Runtime directories that are never installed content: byte-code caches and git metadata.
 # The runtime walk prunes them so a cached .py can never look like STRAY-RUNTIME (#9).
 JUNK_DIRS = {"__pycache__", ".git"}
 PROTECTED_DESTINATIONS = {"config.yaml", ".env", "cron", "runtime"}
 RUNTIME_EXCEPTION = ("runtime", "software-factory")
+DRIFT_DETAIL_LIMIT = 20
+_YAML_KEY = re.compile(r'''(?:-\s+)?(?:[\w.-]+|"[^"]*"|'[^']*'):(?:\s|$)''')
+_ENV_KEY = re.compile(r"^[ \t]*(?:export[ \t]+)?[\w.-]+[ \t]*=", re.M)
 
 
 class SyncRefusedError(RuntimeError):
@@ -91,15 +98,7 @@ def _surface(cfg):
     return factory_config.sync_surface(cfg)
 
 
-def resolve_locations(cfg=None):
-    """env -> config paths: -> derived. Returns repo root, hermes home, runtime destinations.
-
-    Acceptance is the shared rule (factory_config.find_config): only a config declaring owners
-    or gate_owner counts, so a runtime copy never accepts Hermes' own config.yaml.
-    """
-    derived_root = _derived_repo_root()
-    if cfg is None:
-        _config_path, cfg = factory_config.find_config(__file__)
+def _resolve_paths(cfg, derived_root):
     block = cfg.get("paths")
     block = block if isinstance(block, dict) else {}
     paths = {"local_root": factory_config.directory_path(cfg.get("local_root") or derived_root)}
@@ -126,8 +125,20 @@ def resolve_locations(cfg=None):
 
     for key in (*defaults, *block):
         resolve(key)
+    return paths
+
+
+def resolve_locations(cfg=None):
+    """env -> config paths: -> derived. Returns repo root, hermes home, runtime destinations.
+
+    Acceptance is the shared rule (factory_config.find_config): only a config declaring owners
+    or gate_owner counts, so a runtime copy never accepts Hermes' own config.yaml.
+    """
+    derived_root = _derived_repo_root()
+    if cfg is None:
+        _config_path, cfg = factory_config.find_config(__file__)
+    paths = _resolve_paths(cfg, derived_root)
     surface = _surface(cfg)
-    destinations = {}
     assertions = factory_config.assert_surface(cfg)
     for prefix, key in surface + assertions:
         if not paths.get(key):
@@ -136,12 +147,10 @@ def resolve_locations(cfg=None):
                 f"none of: {', '.join(sorted(paths))}; add it under paths:")
         if any(part in ("", ".", "..", ".env") for part in prefix.split("/")) or "\\" in prefix:
             raise SyncRefusedError(f"invalid surface path {prefix}")
-    for prefix, key in surface:
-        destinations[prefix] = paths[key]
     paths["default_branch"] = str(cfg.get("default_branch") or "")
     paths["assert_surface"] = assertions
     paths["surface"] = surface
-    paths["destinations"] = destinations
+    paths["destinations"] = {prefix: paths[key] for prefix, key in surface}
     return paths
 
 
@@ -168,7 +177,7 @@ def _bare(ref):
     """refs/remotes/origin/main, origin/main and refs/heads/main all compare as 'main'."""
     out = str(ref)
     while True:
-        for pre in ("refs/remotes/", "refs/heads/", "origin/"):
+        for pre in ("refs/remotes/", HEADS_PREFIX, "origin/"):
             if out.startswith(pre):
                 out = out[len(pre):]
                 break
@@ -216,7 +225,7 @@ def remote_commit(repo_root, default):
     Never a local or remote-tracking ref: a stale tracking ref could pass a staleness check
     while origin already moved (#35 F4).
     """
-    ok, out = _git_text(repo_root, ["ls-remote", "origin", "refs/heads/" + default])
+    ok, out = _git_text(repo_root, ["ls-remote", "origin", HEADS_PREFIX + default])
     if not ok or not out:
         return ""
     first = out.splitlines()[0].split()[0]
@@ -253,7 +262,7 @@ def commit_present(repo_root, sha):
 
 def refresh_remote(repo_root, default):
     """Fetch origin's default branch so the pinned commit's objects exist locally (#35 F4)."""
-    ok, err = _git_text(repo_root, ["fetch", "-q", "origin", "refs/heads/" + default])
+    ok, err = _git_text(repo_root, ["fetch", "-q", "origin", HEADS_PREFIX + default])
     return ok, err
 
 
@@ -368,24 +377,22 @@ def restore_untracked(repo_root, default):
         return _migrate(repo_root, default, restore=True)
 
 
-def _migrate(repo_root, default, restore):
-    home = _migration_dir(repo_root)
-    manifest = _migration_path(home, "manifest.json")
-    if restore and not home.exists():
-        return ["untrack-migration restored=0 (no snapshot)"]
-    ok, head = _git_text(repo_root, ["rev-parse", "HEAD"])
-    if not ok or not _is_sha(head):
-        raise SyncRefusedError("cannot identify migration checkout")
+def _migration_inventory(repo_root, allowed):
+    files = {}
+    for rel in sorted(allowed):
+        target = _migration_path(repo_root, rel)
+        if target.exists():
+            files[rel] = {"id": _file_id(target)}
+    return files
+
+
+def _migration_journal(repo_root, default, home, manifest, head, restore):
     if not home.exists():
         incoming = incoming_sha(repo_root, default)
         allowed = _migration_files(repo_root, head, incoming)
         if not _git(repo_root, ["diff", "--cached", "--quiet", "HEAD", "--", *UNTRACKED_MIGRATION])[0]:
             raise SyncRefusedError("staged migration paths")
-        files = {}
-        for rel in sorted(allowed):
-            target = _migration_path(repo_root, rel)
-            if target.exists():
-                files[rel] = {"id": _file_id(target)}
+        files = _migration_inventory(repo_root, allowed)
         home.mkdir(mode=0o700)
         journal = {"source": head, "incoming": incoming, "files": files}
         factory_config.save_json(manifest, journal)
@@ -397,44 +404,66 @@ def _migrate(repo_root, default, restore):
                 or (not restore and incoming != incoming_sha(repo_root, default))):
             raise SyncRefusedError("migration checkout changed; retain snapshot")
         allowed = _migration_files(repo_root, journal["source"], incoming)
-    if not files.keys() <= allowed:
+    if files.keys() - allowed:
         raise SyncRefusedError("unowned migration entry")
+    return journal
+
+
+def _migration_snapshot(target, backup, rel, record, restore):
+    if not restore and not backup.exists():
+        if "sha256" in record or _file_id(target) != record["id"]:
+            raise SyncRefusedError(f"migration source changed: {rel}")
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        target.rename(backup)
+    # If interrupted immediately after either rename, the original inode
+    # proves which side owns the file. Never adopt a recreated log on retry.
+    current = backup if backup.exists() else target
+    if _file_id(current) != record["id"]:
+        raise SyncRefusedError(f"migration file changed: {rel}")
+    blob = current.read_bytes()
+    digest = hashlib.sha256(blob).hexdigest()
+    if (restore or "sha256" in record) and digest != record.get("sha256"):
+        raise SyncRefusedError(f"migration checksum mismatch: {rel}")
+    return current, digest, len(blob)
+
+
+def _migrate_file(repo_root, home, rel, record, restore, lines):
+    if not rel.startswith(("logs/", "docs/specs/")):
+        raise SyncRefusedError("invalid migration prefix")
+    target = _migration_path(repo_root, rel)
+    backup = _migration_path(home, rel)
+    current, digest, size = _migration_snapshot(target, backup, rel, record, restore)
+    if not restore:
+        if target.exists():
+            raise SyncRefusedError(f"writer recreated {rel}; retain both files")
+        record["sha256"] = digest
+        lines.append(f"untrack-migration saved {rel} bytes={size}")
+    elif current == target:
+        return False  # repeat after a successful rename
+    elif target.exists():
+        lines.append(f"untrack-migration kept-newer {rel}; reconcile saved copy before resuming")
+        return False
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        backup.rename(target)
+        lines.append(f"untrack-migration restored {rel} bytes={size}")
+    return True
+
+
+def _migrate(repo_root, default, restore):
+    home = _migration_dir(repo_root)
+    manifest = _migration_path(home, "manifest.json")
+    if restore and not home.exists():
+        return ["untrack-migration restored=0 (no snapshot)"]
+    ok, head = _git_text(repo_root, ["rev-parse", "HEAD"])
+    if not ok or not _is_sha(head):
+        raise SyncRefusedError("cannot identify migration checkout")
+    journal = _migration_journal(repo_root, default, home, manifest, head, restore)
+    files, incoming = journal["files"], journal["incoming"]
     lines, count = [], 0
     for rel, record in files.items():
-        if not rel.startswith(("logs/", "docs/specs/")):
-            raise SyncRefusedError("invalid migration prefix")
-        target = _migration_path(repo_root, rel)
-        backup = _migration_path(home, rel)
-        if not restore and not backup.exists():
-            if "sha256" in record or _file_id(target) != record["id"]:
-                raise SyncRefusedError(f"migration source changed: {rel}")
-            backup.parent.mkdir(parents=True, exist_ok=True)
-            target.rename(backup)
-        # If interrupted immediately after either rename, the original inode
-        # proves which side owns the file. Never adopt a recreated log on retry.
-        current = backup if backup.exists() else target
-        if _file_id(current) != record["id"]:
-            raise SyncRefusedError(f"migration file changed: {rel}")
-        blob = current.read_bytes()
-        digest = hashlib.sha256(blob).hexdigest()
-        if restore or "sha256" in record:
-            if digest != record.get("sha256"):
-                raise SyncRefusedError(f"migration checksum mismatch: {rel}")
-        if not restore:
-            if target.exists():
-                raise SyncRefusedError(f"writer recreated {rel}; retain both files")
-            record["sha256"] = digest
-            lines.append(f"untrack-migration saved {rel} bytes={len(blob)}")
-        elif current == target:
-            continue  # repeat after a successful rename
-        elif target.exists():
-            lines.append(f"untrack-migration kept-newer {rel}; reconcile saved copy before resuming")
-            continue
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            backup.rename(target)
-            lines.append(f"untrack-migration restored {rel} bytes={len(blob)}")
-        count += 1
+        if _migrate_file(repo_root, home, rel, record, restore, lines):
+            count += 1
     if not restore:
         factory_config.save_json(manifest, journal)
     elif not any(_migration_path(home, rel).exists() for rel in files):
@@ -448,8 +477,8 @@ def _migrate(repo_root, default, restore):
 def head_branch(repo_root):
     """HEAD as a branch name, or detached:<sha> when symbolic-ref HEAD does not resolve."""
     ok, ref = _git_text(repo_root, ["symbolic-ref", "HEAD"])
-    if ok and ref.startswith("refs/heads/"):
-        return ref[len("refs/heads/"):]
+    if ok and ref.startswith(HEADS_PREFIX):
+        return ref[len(HEADS_PREFIX):]
     ok2, sha = _git_text(repo_root, ["rev-parse", "--short", "HEAD"])
     return f"detached:{sha}" if ok2 else "unknown"
 
@@ -506,7 +535,7 @@ def _runtime_only(path, default_dirs):
     Ownership, not noise (#27 §2): these are reported as USER-CONFIG and never written, never
     refused. A .py/.md in a directory the default branch actually has IS repo-owned drift.
     """
-    if not (path.endswith(".py") or path.endswith(".md")):
+    if not path.endswith((".py", ".md")):
         return True
     d = os.path.dirname(path)
     return bool(d) and d not in default_dirs
@@ -539,7 +568,7 @@ def granted_runtime(paths):
     exception = _canonical(os.path.join(home, *RUNTIME_EXCEPTION))
     granted = []
     for prefix, key in paths.get("surface") or []:
-        if prefix not in ("runtime", ".env.example"):
+        if prefix not in ("runtime", ENV_TEMPLATE):
             continue
         dest = paths.get(key) or ""
         if not dest:
@@ -588,6 +617,37 @@ def authority(paths):
     return "unprivileged"
 
 
+def _unsafe_component(part):
+    is_reserved = getattr(os.path, "isreserved", None)
+    return (part == ".env" or part.endswith((" ", ".")) or ":" in part or
+            (is_reserved is not None and is_reserved(part)))
+
+
+def _safe_components(root, parts, target, is_file):
+    current = root
+    for part in parts:
+        if _unsafe_component(part):
+            return False
+        current = os.path.join(current, part)
+        if runtime_surface.redirected(current):
+            return False
+        expected_type = os.path.isfile if current == target and is_file else os.path.isdir
+        if os.path.lexists(current) and not expected_type(current):
+            return False
+    return True
+
+
+def _permitted_destination(parts, target, is_file, granted):
+    if parts[0] in PROTECTED_DESTINATIONS:
+        # runtime/ is reachable only through a declared mapping into runtime/software-factory.
+        if parts[:2] != RUNTIME_EXCEPTION or not any(
+                g == target or _inside(g, target) for g in granted):
+            return False
+    if is_file and parts == RUNTIME_EXCEPTION:
+        return False
+    return True
+
+
 def _allowed(home, path, is_file, granted=()):
     """Validate every component before descending. Never follow a redirected destination."""
     if not os.path.isabs(path) or ".." in path.replace("\\", "/").split("/"):
@@ -597,34 +657,27 @@ def _allowed(home, path, is_file, granted=()):
         if target == root or os.path.commonpath([root, target]) != root:
             return False
         parts = tuple(os.path.relpath(target, root).split(os.sep))
-        if parts[0] in PROTECTED_DESTINATIONS:
-            # runtime/ is reachable only through a declared mapping into runtime/software-factory.
-            if parts[:2] != RUNTIME_EXCEPTION or not any(
-                    g == target or _inside(g, target) for g in granted):
-                return False
-        if is_file and parts == RUNTIME_EXCEPTION:
+        if not _permitted_destination(parts, target, is_file, granted):
             return False
         if runtime_surface.redirected(root):
             return False
-        current = root
-        for part in parts:
-            if (part == ".env" or part.endswith((" ", ".")) or ":" in part or
-                    (hasattr(os.path, "isreserved") and os.path.isreserved(part))):
-                return False
-            current = os.path.join(current, part)
-            if runtime_surface.redirected(current):
-                return False
-            if os.path.lexists(current):
-                if current == target and is_file:
-                    if not os.path.isfile(current):
-                        return False
-                elif not os.path.isdir(current):
-                    return False
+        if not _safe_components(root, parts, target, is_file):
+            return False
         # Also exclude alternate spellings such as Windows short-name aliases.
         return _canonical(os.path.realpath(target)) == os.path.join(
             _canonical(os.path.realpath(root)), *parts)
     except (OSError, ValueError):
         return False
+
+
+def _directory_collisions(files, roots, protected):
+    for path in files.keys() | roots.keys():
+        parent = path if path in roots else os.path.dirname(path)
+        while parent != os.path.dirname(parent):
+            if parent in files:
+                protected.add(f"DESTINATION-PROTECTED {files[parent][0]} {parent} (directory collision)")
+                break
+            parent = os.path.dirname(parent)
 
 
 def _install_plan(paths, names):
@@ -667,13 +720,7 @@ def _install_plan(paths, names):
         if name != prefix:
             path = os.path.join(path, name[len(prefix) + 1:])
         register(prefix, path, name)
-    for path in files.keys() | roots.keys():
-        parent = path if path in roots else os.path.dirname(path)
-        while parent != os.path.dirname(parent):
-            if parent in files:
-                protected.add(f"DESTINATION-PROTECTED {files[parent][0]} {parent} (directory collision)")
-                break
-            parent = os.path.dirname(parent)
+    _directory_collisions(files, roots, protected)
     return files, roots, sorted(protected), blocked
 
 
@@ -722,16 +769,82 @@ def _validate_progress(paths):
         raise SyncRefusedError(f"DESTINATION-PROTECTED progress {paths['progress']}")
 
 
-def sync(check_only=False):
-    """Preflight the whole install, then compare and repair from a single remote commit."""
-    _, local = factory_config.find_config(__file__)
-    paths = resolve_locations(local)
+def _yaml_value(lines, index):
+    """An indented scalar is data, even when its parent isn't a known secret key."""
+    def level(line):
+        # A sequence can start at the same indent as its key.
+        return len(line) - len(line.lstrip().removeprefix("- "))
+
+    indent = level(lines[index])
+    key = _YAML_KEY.match(lines[index].lstrip())
+    for i in range(index - 1, -1, -1):
+        if not indent:
+            break
+        parent = lines[i].lstrip()
+        if not parent or parent.startswith("#") or level(lines[i]) >= indent:
+            continue
+        # A literal or folded block can itself contain key-looking text.
+        indicator = r"\s*[|>][+0-9-]*\s*(?:#.*)?$"
+        if re.match(indicator, parent.removeprefix("-")) or re.search(":" + indicator, parent):
+            return True
+        # A child key needs a mapping parent, not an already-started scalar.
+        entry = _YAML_KEY.match(parent)
+        if entry and (not key or parent[entry.end():].partition("#")[0].strip()):
+            return True
+        indent = level(lines[i])
+    return False
+
+
+def _drift_token(lines, index, name):
+    """Look for a leading name, not a match inside a quoted string or assignment value."""
+    # In a definition a bare word can be a scalar (even a top-level list item),
+    # not a heading as in a skill. Only consider keys and comments there.
+    line = lines[index].lstrip()
+    if not line.startswith("#"):
+        if name.endswith((".yaml", ".yml")) and not _YAML_KEY.match(line):
+            return "unnamed"
+        if name == ENV_TEMPLATE and not _ENV_KEY.match(line):
+            return "unnamed"
+    match = re.match(r"[ \t#*-]*([A-Za-z_][A-Za-z0-9_.:#-]{0,31})", lines[index])
+    if not match:
+        return "unnamed"
+    # A compact key:value pair must not expose the value, even if it looks like a name.
+    token = re.sub(r":.+", "", match[1])
+    # A short, innocent-looking name can continue a multiline credential. Check it in
+    # context, stopping before any assignment on this line so we can still name its key.
+    prefix = "".join(lines[:index]) + lines[index][:match.start(1)]
+    if any(prefix.count(q) % 2 for q in ('"""', "'''")) or _yaml_value(lines, index):
+        return "unnamed"
+    if name == ENV_TEMPLATE:
+        # The shared credential redactor recognizes shell names, not dotted dotenv keys.
+        prefix = _ENV_KEY.sub("KEY=", prefix)
+    if not log_enrich.strip_credentials(prefix + token).endswith(token):
+        return "unnamed"
+    return token if log_enrich.sanitize(token, 32) == token else "unnamed"
+
+
+def _drift_detail(blob, installed, name=""):
+    """Count runtime changes relative to the blob. An absent copy needs the entire blob."""
+    before = blob.decode("utf-8", errors="replace").splitlines(keepends=True)
+    if installed is None:
+        before, after = [], before
+    else:
+        after = installed.decode("utf-8", errors="replace").splitlines(keepends=True)
+    added = removed = 0
+    token = None
+    for op, i, end_i, j, end_j in SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        added += end_j - j
+        removed += end_i - i
+        if token is None:
+            token = _drift_token(after, j, name) if j < end_j else _drift_token(before, i, name)
+    return added, removed, token or "unnamed"
+
+
+def _sync_source(paths, check_only):
+    """Report branch mismatches on audit, refuse them before an install."""
     repo_root = paths["repo_root"]
-    role = authority(paths)
-    if not check_only and role != "orchestrator":
-        raise SyncRefusedError(f"install requires the orchestrator context (role={role}); run "
-                               "FACTORY_ORCHESTRATOR=1 python scripts/sync-runtime.py from the "
-                               "control-plane checkout. Stage workers never install (#35 F2)")
     # Which branch is canonical is origin's own answer, never the checkout or its config (#35 F1).
     remote_branch, remote_sha = remote_head(repo_root)
     cfg_default = str(paths["default_branch"] or "")
@@ -754,10 +867,18 @@ def sync(check_only=False):
     if local_ref and not check_only:
         raise SyncRefusedError(f"{branch} has no remote counterpart; refusing to sync")
 
+    return branch, {"default": default, "head": head,
+                    "refused": refused, "local_ref": local_ref,
+                    "remote_branch": remote_branch, "remote_sha": remote_sha,
+                    "cfg_default": cfg_default, "unverifiable": unverifiable, "conflict": conflict}
+
+
+def _sync_commit(repo_root, branch, source, check_only):
+    default = source["default"]
     # Pin the LIVE remote commit for inventory, blobs, declarations, marker and assertions,
     # then require its objects to be readable locally (#35 F1/F4). A topic branch naming
     # itself never reaches this point: the default came from origin HEAD.
-    sha = remote_commit(repo_root, branch) or remote_sha
+    sha = remote_commit(repo_root, branch) or source["remote_sha"]
     if not _is_sha(sha):
         raise GitError(f"cannot resolve {branch} on origin: git ls-remote reported no commit")
     if not commit_present(repo_root, sha):
@@ -771,6 +892,82 @@ def sync(check_only=False):
     # bytes always come from the pinned remote commit, so --check names the divergence and the
     # orchestrator fetches + --ff-only before syncing (#35 F4).
     stale_head = bool(ok_head and _is_sha(head_sha) and head_sha != sha)
+    return {"sha": sha, "stale_source": stale_source, "stale_head": stale_head, "head_sha": head_sha}
+
+
+def _sync_inventory(paths, sha, check_only):
+    repo_root = paths["repo_root"]
+    surface = paths["surface"]
+    names = set(default_files(repo_root, sha, surface))
+    missing = set(_tracked_paths(repo_root, surface)) - names
+    empty = sorted(p for p, _ in surface if not any(n == p or n.startswith(p + "/") for n in names))
+    files, roots, protected, blocked = _install_plan(paths, names | missing)
+    if protected and not check_only:
+        raise SyncRefusedError("; ".join(protected))
+    # Install refuses globally on any unsafe mapping; --check still audits the paths that
+    # validated, without traversing an unsafe root (#35 F5).
+    files = _safe(files, blocked)
+    stray, user = _ownership(files, _safe(roots, blocked), names)
+    if not check_only and (missing or stray):
+        detail = [f"MISSING-IN-DEFAULT {p}" for p in sorted(missing)]
+        detail.extend(f"STRAY-RUNTIME {p}" for p in stray)
+        raise SyncRefusedError("unmerged content, nothing copied: " + " ".join(detail))
+
+    diagnostics = {"missing_in_default": sorted(missing), "stray_runtime": stray,
+                   "user_config": _user_groups(user, surface), "user_paths": user,
+                   "protected": protected, "empty": empty}
+    return files, names, blocked, diagnostics
+
+
+def _sync_assertions(paths, sha, names, role):
+    repo_root = paths["repo_root"]
+    # An assertion may be declared before its install source exists. Only merged
+    # definition bytes count, even if the installed file and working tree agree.
+    artifacts = {a for a, _ in paths["assert_surface"]}
+    available = names
+    if artifacts - names:
+        available = names | set(default_files(repo_root, sha, paths["assert_surface"]))
+    definitions = {a: _blob(repo_root, sha, a) for a in sorted(artifacts & available)}
+    # Live stores are read only by the orchestrator and the daily audit; a stage worker or an
+    # unmarked caller reads nothing there, and the skip is visible instead of silent (#35 F2).
+    assertions = (runtime_surface.audit(paths, definitions) if role in ("orchestrator", "audit")
+                  else [f"AUDIT-SKIPPED {a}" for a in sorted(artifacts)])
+    return definitions, assertions
+
+
+def _sync_files(repo_root, sha, files, names, definitions, check_only):
+    drift_details = {}
+    for name, dst in sorted(files.values()):
+        if name not in names:
+            continue
+        blob = definitions[name] if name in definitions else _blob(repo_root, sha, name)
+        installed = None
+        if os.path.isfile(dst):
+            with open(dst, "rb") as fh:
+                installed = fh.read()
+            if installed == blob:
+                continue
+        drift_details[name] = _drift_detail(blob, installed, name)
+        if not check_only:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as fh:
+                fh.write(blob)
+    return drift_details
+
+
+def sync(check_only=False):
+    """Preflight the whole install, then compare and repair from a single remote commit."""
+    _, local = factory_config.find_config(__file__)
+    paths = resolve_locations(local)
+    repo_root = paths["repo_root"]
+    role = authority(paths)
+    if not check_only and role != "orchestrator":
+        raise SyncRefusedError(f"install requires the orchestrator context (role={role}); run "
+                               "FACTORY_ORCHESTRATOR=1 python scripts/sync-runtime.py from the "
+                               "control-plane checkout. Stage workers never install (#35 F2)")
+    branch, source = _sync_source(paths, check_only)
+    source.update(_sync_commit(repo_root, branch, source, check_only))
+    sha = source["sha"]
     config_blob = _blob(repo_root, sha, "config.yaml")
     merged = factory_config.parse_config_text(config_blob.decode("utf-8"))
     if not factory_config.is_factory_config(merged):
@@ -783,59 +980,15 @@ def sync(check_only=False):
         paths = approved
         _validate_progress(paths)
 
-    surface = paths["surface"]
-    names = set(default_files(repo_root, sha, surface))
-    missing = set(_tracked_paths(repo_root, surface)) - names
-    empty = sorted(p for p, _ in surface if not any(n == p or n.startswith(p + "/") for n in names))
-    files, roots, protected, blocked = _install_plan(paths, names | missing)
-    if protected and not check_only:
-        raise SyncRefusedError("; ".join(protected))
-    # Install refuses globally on any unsafe mapping; --check still audits the paths that
-    # validated, without traversing an unsafe root (#35 F5).
-    stray, user = _ownership(_safe(files, blocked), _safe(roots, blocked), names)
-    if not check_only and (missing or stray):
-        detail = [f"MISSING-IN-DEFAULT {p}" for p in sorted(missing)]
-        detail.extend(f"STRAY-RUNTIME {p}" for p in stray)
-        raise SyncRefusedError("unmerged content, nothing copied: " + " ".join(detail))
-
-    # An assertion may be declared before its install source exists. Only merged
-    # definition bytes count, even if the installed file and working tree agree.
-    artifacts = {a for a, _ in paths["assert_surface"]}
-    available = names
-    if artifacts - names:
-        available = names | set(default_files(repo_root, sha, paths["assert_surface"]))
-    definitions = {a: _blob(repo_root, sha, a) for a in sorted(artifacts & available)}
-    # Live stores are read only by the orchestrator and the daily audit; a stage worker or an
-    # unmarked caller reads nothing there, and the skip is visible instead of silent (#35 F2).
-    assertions = (runtime_surface.audit(paths, definitions) if role in ("orchestrator", "audit")
-                  else [f"AUDIT-SKIPPED {a}" for a in sorted(artifacts)])
-    changed, marker = [], None
-    for name, dst in sorted(files.values()):
-        if _canonical(dst) in blocked:
-            continue
-        if name not in names:
-            continue
-        blob = definitions[name] if name in definitions else _blob(repo_root, sha, name)
-        if os.path.isfile(dst):
-            with open(dst, "rb") as fh:
-                if fh.read() == blob:
-                    continue
-        changed.append(name)
-        if not check_only:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(dst, "wb") as fh:
-                fh.write(blob)
+    files, names, blocked, diagnostics = _sync_inventory(paths, sha, check_only)
+    definitions, assertions = _sync_assertions(paths, sha, names, role)
+    drift_details = _sync_files(repo_root, sha, files, names, definitions, check_only)
+    marker = None
     if _canonical(os.path.join(paths["runtime_scripts"], factory_config.MARKER_NAME)) not in blocked:
         marker = _sync_marker(config_blob, paths["runtime_scripts"], check_only)
-    return {"changed": changed, "missing_in_default": sorted(missing),
-            "stray_runtime": stray, "user_config": _user_groups(user, surface), "user_paths": user,
-            "assertions": assertions, "protected": protected, "empty": empty,
-            "sha": sha, "default": default, "head": head,
-            "refused": refused, "local_ref": local_ref, "marker": marker,
-            "role": role, "remote_branch": remote_branch, "remote_sha": remote_sha,
-            "cfg_default": cfg_default, "unverifiable": unverifiable, "conflict": conflict,
-            "stale_source": stale_source, "stale_head": stale_head, "head_sha": head_sha,
-            "surface": surface, "destinations": paths["destinations"],
+    return {**source, **diagnostics, "role": role, "assertions": assertions, "marker": marker,
+            "changed": list(drift_details), "drift_details": drift_details,
+            "surface": paths["surface"], "destinations": paths["destinations"],
             "progress": approved["progress"], "hermes_home": approved["hermes_home"]}
 
 
@@ -914,7 +1067,7 @@ def _decisions(result):
     return states
 
 
-def ping_report(item, result, dest_of):
+def ping_report(item, result):
     """Owner-facing drift report (#27 §3): one line per user subtree or assertion.
 
     Sorted by path, no timestamps, and the last line is the bot marker — comments are posted
@@ -941,7 +1094,7 @@ def ping_report(item, result, dest_of):
     return "\n".join(lines)
 
 
-def log_drift(item, result, dest_of, progress):
+def log_drift(item, result, progress):
     """Keep all relative names on a single row so the daily report can list every file."""
     rows = []
     groups = result["user_config"]
@@ -996,98 +1149,115 @@ def _opt(args, flag):
     return None
 
 
+def _untrack(args):
+    # One-time #45 rollout step (#21): move the control plane onto the local-only log and
+    # specs without losing or blocking the live files. Orchestrator-only, like --ping: a
+    # stage worker never rearranges the checkout it is not allowed to update.
+    paths = resolve_locations()
+    role = authority(paths)
+    if role != "orchestrator" or _truthy("FACTORY_STAGE_WORKER"):
+        raise SyncRefusedError(f"untrack migration requires the orchestrator context "
+                               f"(role={role}); set FACTORY_ORCHESTRATOR=1 from the "
+                               "control-plane checkout")
+    if sorted(args) not in (["--preserve-untracked", "--writers-stopped"],
+                            ["--restore-untracked", "--writers-stopped"]):
+        raise SyncRefusedError("stop all legacy writers until restore; confirm with --writers-stopped")
+    default = resolve_default_branch(paths["repo_root"], paths.get("default_branch"))
+    lines = (preserve_untracked(paths["repo_root"], default) if "--preserve-untracked" in args
+             else restore_untracked(paths["repo_root"], default))
+    for line in lines:
+        print(line)
+
+
+def _ping(args, item, result):
+    # Ping is orchestrator-only, preview included: a worker's report would land on the
+    # item it is working as owner noise (#27 adversary F2, #35 F2).
+    if result["role"] != "orchestrator":
+        raise SyncRefusedError(f"--ping requires the orchestrator context "
+                               f"(role={result['role']}); set FACTORY_ORCHESTRATOR=1 from "
+                               "the control-plane checkout. Workers never ping, not even "
+                               "with --dry-run (#35 F2)")
+    groups = result["user_config"]
+    dry = "--dry-run" in args
+    if not groups and not result["assertions"]:
+        print(f"drift-pinged item={item} user_config=0 comment=none")
+        return
+    body = ping_report(item, result)
+    # A dry-run previews the report: it writes neither the comment nor the job log, so a
+    # preview cannot append drift rows the owner was never shown and inflate the daily
+    # review's pending_user_decisions (#29 review F1).
+    if dry:
+        print(body)
+    else:
+        _validate_progress(result)
+        post_ping(item, body)
+        log_drift(item, result, result["progress"])
+    print(f"drift-pinged item={item} user_config={len(groups)}"
+          + (" dry-run=yes drift_rows=0" if dry else ""))
+
+
+def _print_source_details(result):
+    if result["local_ref"]:
+        print(f"LOCAL-REF {result['default']} has no remote counterpart: sync would refuse")
+    if result["unverifiable"]:
+        print("REMOTE-UNVERIFIED origin HEAD reports no resolvable default branch: sync would refuse")
+    if result["conflict"]:
+        print(f"DEFAULT-CONFLICT config default_branch {result['cfg_default']} != "
+              f"origin {result['remote_branch']}")
+    if result["stale_source"]:
+        print(f"REMOTE-COMMIT-MISSING {result['sha']} of {result['default']} is not present "
+              "locally: git fetch origin first")
+    if result["stale_head"]:
+        print(f"HEAD-STALE {result['head_sha']} != {result['default']} {result['sha']}")
+    if result["refused"]:
+        print(f"HEAD {result['head']} != {result['default']}")
+    # Reports, never refusals: the marker is generated by sync, so drift here is diagnosable.
+    if result["marker"] == "drift":
+        print(f"MARKER-DRIFT {factory_config.MARKER_NAME} differs from "
+              f"{result['default']}:config.yaml")
+    elif result["marker"] == "missing":
+        print(f"MARKER-MISSING {factory_config.MARKER_NAME} absent from runtime scripts")
+
+
+def _print_check(args, result):
+    if not result["protected"]:
+        print("DRIFT " + (" ".join(result["changed"]) if result["changed"] else "none"))
+    for name in result["changed"][:DRIFT_DETAIL_LIMIT]:
+        added, removed, token = result["drift_details"][name]
+        print(f"DRIFT-DETAIL {name} +{added}/-{removed} {token}")
+    hidden = len(result["changed"]) - DRIFT_DETAIL_LIMIT
+    if hidden > 0:
+        print(f"DRIFT-DETAIL TRUNCATED hidden={hidden}")
+    for line in result["protected"]:
+        print(line)
+    for prefix in result["empty"]:
+        print(f"SURFACE-EMPTY {prefix}")
+    for rel in result["missing_in_default"]:
+        print(f"MISSING-IN-DEFAULT {rel}")
+    for rel in result["stray_runtime"]:
+        print(f"STRAY-RUNTIME {rel}")
+    groups = result["user_config"]
+    for root, paths in groups.items():
+        print(f"USER-CONFIG {_user_label(root, paths)}")
+    if groups and "--user-paths" in args:
+        # Private child-process output for the daily audit. Never parse formatted labels.
+        print("USER-PATHS " + json.dumps(groups, sort_keys=True))
+    _print_source_details(result)
+    for line in result["assertions"]:
+        print(line)
+
+
 def main():
     args = sys.argv[1:]
     if "--preserve-untracked" in args or "--restore-untracked" in args:
-        # One-time #45 rollout step (#21): move the control plane onto the local-only log and
-        # specs without losing or blocking the live files. Orchestrator-only, like --ping: a
-        # stage worker never rearranges the checkout it is not allowed to update.
-        paths = resolve_locations()
-        role = authority(paths)
-        if role != "orchestrator" or _truthy("FACTORY_STAGE_WORKER"):
-            raise SyncRefusedError(f"untrack migration requires the orchestrator context "
-                                   f"(role={role}); set FACTORY_ORCHESTRATOR=1 from the "
-                                   "control-plane checkout")
-        if sorted(args) not in (["--preserve-untracked", "--writers-stopped"],
-                                ["--restore-untracked", "--writers-stopped"]):
-            raise SyncRefusedError("stop all legacy writers until restore; confirm with --writers-stopped")
-        default = resolve_default_branch(paths["repo_root"], paths.get("default_branch"))
-        lines = (preserve_untracked(paths["repo_root"], default) if "--preserve-untracked" in args
-                 else restore_untracked(paths["repo_root"], default))
-        for line in lines:
-            print(line)
-        return
+        return _untrack(args)
     check = "--check" in args or "--dry-run" in args or "--user-paths" in args
     item = _opt(args, "--ping")
-    # --ping reports and asks: it runs the check path so no runtime content is ever written.
     result = sync(check or item is not None)
     if item is not None:
-        # Ping is orchestrator-only, preview included: a worker's report would land on the
-        # item it is working as owner noise (#27 adversary F2, #35 F2).
-        if result["role"] != "orchestrator":
-            raise SyncRefusedError(f"--ping requires the orchestrator context "
-                                   f"(role={result['role']}); set FACTORY_ORCHESTRATOR=1 from "
-                                   "the control-plane checkout. Workers never ping, not even "
-                                   "with --dry-run (#35 F2)")
-        dest_of = result["destinations"]
-        groups = result["user_config"]
-        dry = "--dry-run" in args
-        if not groups and not result["assertions"]:
-            print(f"drift-pinged item={item} user_config=0 comment=none")
-            return
-        body = ping_report(item, result, dest_of)
-        # A dry-run previews the report: it writes neither the comment nor the job log, so a
-        # preview cannot append drift rows the owner was never shown and inflate the daily
-        # review's pending_user_decisions (#29 review F1).
-        if dry:
-            print(body)
-        else:
-            _validate_progress(result)
-            post_ping(item, body)
-            log_drift(item, result, dest_of, result["progress"])
-        print(f"drift-pinged item={item} user_config={len(groups)}"
-              + (" dry-run=yes drift_rows=0" if dry else ""))
-        return
+        return _ping(args, item, result)
     if check:
-        if not result["protected"]:
-            print("DRIFT " + (" ".join(result["changed"]) if result["changed"] else "none"))
-        for line in result["protected"]:
-            print(line)
-        for prefix in result["empty"]:
-            print(f"SURFACE-EMPTY {prefix}")
-        for rel in result["missing_in_default"]:
-            print(f"MISSING-IN-DEFAULT {rel}")
-        for rel in result["stray_runtime"]:
-            print(f"STRAY-RUNTIME {rel}")
-        groups = result["user_config"]
-        for root, paths in groups.items():
-            print(f"USER-CONFIG {_user_label(root, paths)}")
-        if groups and "--user-paths" in args:
-            # Private child-process output for the daily audit. Never parse formatted labels.
-            print("USER-PATHS " + json.dumps(groups, sort_keys=True))
-        if result["local_ref"]:
-            print(f"LOCAL-REF {result['default']} has no remote counterpart: sync would refuse")
-        if result["unverifiable"]:
-            print("REMOTE-UNVERIFIED origin HEAD reports no resolvable default branch: sync would refuse")
-        if result["conflict"]:
-            print(f"DEFAULT-CONFLICT config default_branch {result['cfg_default']} != "
-                  f"origin {result['remote_branch']}")
-        if result["stale_source"]:
-            print(f"REMOTE-COMMIT-MISSING {result['sha']} of {result['default']} is not present "
-                  "locally: git fetch origin first")
-        if result["stale_head"]:
-            print(f"HEAD-STALE {result['head_sha']} != {result['default']} {result['sha']}")
-        if result["refused"]:
-            print(f"HEAD {result['head']} != {result['default']}")
-        # Reports, never refusals: the marker is generated by sync, so drift here is diagnosable.
-        if result["marker"] == "drift":
-            print(f"MARKER-DRIFT {factory_config.MARKER_NAME} differs from "
-                  f"{result['default']}:config.yaml")
-        elif result["marker"] == "missing":
-            print(f"MARKER-MISSING {factory_config.MARKER_NAME} absent from runtime scripts")
-        for line in result["assertions"]:
-            print(line)
-        return
+        return _print_check(args, result)
     progress = result["progress"]
     for prefix in result["empty"]:
         print(f"SURFACE-EMPTY {prefix}")

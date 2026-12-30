@@ -190,6 +190,10 @@ def pr_evidence(repo, branch, pr, default, scan, gate_owner="aethen22"):
             or data.get("baseRefName") != default):
         raise Keep("PR not merged into default or identity changed")
     tip = _oid(data.get("headRefOid"))
+    return _reviewed_tip(repo, pr, tip, scan, gate_owner)
+
+
+def _reviewed_tip(repo, pr, tip, scan, gate_owner):
     # After a branch is deleted the PR still records the merged head. Verify
     # fresh declarations against that head, without invoking tick-side writes.
     inline = rows(f"repos/{repo}/pulls/{pr}/comments")
@@ -205,6 +209,10 @@ def pr_evidence(repo, branch, pr, default, scan, gate_owner="aethen22"):
     ids = set(map(str, roots)) | set(inventory["findings"])
     if not ids:
         return tip
+    return _verified_verdict(scan, gate_owner, pr, tip, inventory, ids, reviews, inline)
+
+
+def _verified_verdict(scan, gate_owner, pr, tip, inventory, ids, reviews, inline):
     # A reply, an earlier vote or an owner-looking marker on a foreign review
     # cannot retire a thread. Require a single later report on the merged head.
     at = inventory.get("at")
@@ -281,7 +289,7 @@ def _local(root, ref):
 def _worktrees(root):
     listing = git(root, "worktree", "list", "--porcelain", "-z")
     for block in listing.strip("\0").split("\0\0"):
-        values = dict(line.partition(" ")[::2] for line in block.split("\0"))
+        values = {line.partition(" ")[0]: line.partition(" ")[2] for line in block.split("\0")}
         if not values.get("worktree"):
             raise Blocked("unreadable worktree list")
         yield canonical(values["worktree"]), values.get("branch")
@@ -457,23 +465,27 @@ def remove_clone(loc, repo, root, base, removed, apply, default="", *, check_wor
                 raise Keep("clone changed during cleanup")
         if not apply:
             return 1
-        slot, journal = _reservation(loc, root)
-        slot.mkdir(mode=0o700)  # exclusive reservation; a collision is NEVER ours to delete
-        moved = slot / "checkout"
-        with journal.open("x", encoding="utf-8") as fh:
-            json.dump(_receipt(repo, slot, root), fh)
-            fh.flush()
-            os.fsync(fh.fileno())
-        root.rename(moved)
-        try:
-            if check(moved) != initial or os.path.lexists(root):
-                raise Keep("clone changed during quarantine")
-            shutil.rmtree(moved, onerror=_retry_readonly)
-            if moved.exists() or os.path.lexists(root):
-                raise Blocked("clone remains")
-        except (Keep, OSError):
-            recover_clone(loc, repo)
-            raise
-        slot.rmdir()
-        journal.unlink()
+        _quarantine_clone(loc, repo, root, check, initial)
     return 1
+
+
+def _quarantine_clone(loc, repo, root, check, initial):
+    slot, journal = _reservation(loc, root)
+    slot.mkdir(mode=0o700)  # exclusive reservation; a collision is NEVER ours to delete
+    moved = slot / "checkout"
+    with journal.open("x", encoding="utf-8") as fh:
+        json.dump(_receipt(repo, slot, root), fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    root.rename(moved)
+    try:
+        if check(moved) != initial or os.path.lexists(root):
+            raise Keep("clone changed during quarantine")
+        shutil.rmtree(moved, onerror=_retry_readonly)
+        if moved.exists() or os.path.lexists(root):
+            raise Blocked("clone remains")
+    except (Keep, OSError):
+        recover_clone(loc, repo)
+        raise
+    slot.rmdir()
+    journal.unlink()

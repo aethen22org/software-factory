@@ -19,11 +19,32 @@ wrong checkout or unexpected local changes: preserve work and report blocked.
 1. Implement only the approved spec, restricted further by the assigned scope.
    Follow repository instructions and existing tests. Additional coding skills
    supplement this contract; they do not expand scope or replace it.
-2. Add regression tests, run the target's required suites and inspect the diff.
+   For an approved new repository or CI maintenance task, follow “Quality workflow
+   enrollment and maintenance” in `software-factory/references/control-plane.md`.
+   Use the trusted factory generator and operator-approved release. Leave
+   enrollment, pin approval and runner registration to the operator.
+2. Add regression tests, run focused checks and inspect the diff.
    Commit only intended paths. Push the non-default `factory-<repo>-<issue>`
    branch normally. Verify the remote head, open or update one PR against the
    verified base with `Closes #<n>` and include commands, results and remaining risks.
-3. On success post an issue receipt. The first two lines must be exactly
+3. If the assignment includes `ci_quality: true`, report the local checks and
+   pushed revision in step 4, then exit. Leave the full suite, coverage, scanners
+   and Sonar to CI. Do not wait, fabricate a quality receipt or claim CI passed.
+   The scanner checks the approved workflow before dispatching review.
+
+   For other assignments run the required suites and the trusted factory `python scripts/quality_gate.py
+   --repo-path <target> --head <full pushed oid> --key <repo#issue> --attempt <attempt>`
+   for every detected language, never `--only`. Use the approved factory config, not
+   a product's config. For LCOV and JaCoCo/Kover use the trusted build's fresh
+   untracked reports and `<report>.factory` head/digest sidecars described in
+   `docs/QUALITY-GATES.md`. Never stamp a pre-existing artifact retroactively.
+   Wait for the head's `sonar` job if CI provides analysis.
+   Post the generated `Factory quality: <status> N=<oid>` issue comment unchanged,
+   including `Factory head`, languages, coverage, tools, exceptions, commands, risks
+   and the final bot marker. Read back the exact comment ID, author, timestamps and
+   body; recheck the remote head. A failed, blocked, missing or unverifiable report
+   means failed delivery. Do not advance, install tools or reuse an earlier head.
+4. On success post a separate issue receipt. The first two lines must be exactly
    `Factory coding: N=<full pushed oid>` and `Attempt <attempt>: PR #<number>`.
    Include the PR URL, test evidence and final bot marker. Verify the PR and report,
    set `factory:review` and release only your working lock. If tests, publication or

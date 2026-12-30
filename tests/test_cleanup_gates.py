@@ -187,6 +187,24 @@ class CleanupGateTest(unittest.TestCase):
         self.assertEqual(git(self.clone, "branch", "--list", BRANCH), branches)
         self.assertTrue(os.path.isdir(self.wt) and os.path.isdir(self.clone))
 
+    def test_quality_preview_requires_terminal_item_and_dead_workers(self):
+        report = Path(self.l["runs"], SAFE + "-quality-1.json")
+        keep = [report.with_name(SAFE + "-quality-0.json"), report.with_suffix(".json.bak"),
+                Path(self.l["state"], "toolset.json"), Path(self.control, "docs/QUALITY-GATES.md"),
+                Path(self.control, "tests/fixtures/terraform/plan.json")]
+        for path in [report, *keep]:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}")
+        for args in ({"pid_state": "live"}, {"pid_state": "unknown"}, {"labels": ["factory:review"]}):
+            self.assertNotIn(report.name, str(run_plan(self.l, False, **args)))
+        result = run_plan(self.l, False)
+        self.assertIn("cleanup removable runs/" + report.name, result["lines"])
+        self.assertEqual(result["counts"]["files_removed"], 4)
+        self.assertTrue(report.exists())
+        run_plan(self.l, True)
+        self.assertFalse(report.exists())
+        self.assertTrue(all(path.exists() for path in keep))
+
     def test_apply_removes_worktree_scratch_and_merged_branch(self):
         # Another live item needs the clone, so both ref deletions can be inspected.
         led = hygiene._read(self.l["ledger"])
@@ -458,7 +476,7 @@ class CleanupGateTest(unittest.TestCase):
         other = Path(self.l["state"], "merge-evidence.md")          # no item prefix
         other.write_text("not this item\n")
         with mock.patch.object(scan, "STATE", self.l["state"]), \
-             mock.patch.object(scan, "run", lambda args, timeout=60: (True, "")):
+             mock.patch.object(scan, "run", return_value=(True, "")):
             produced = []
             for suffix in hygiene.factory_config.COMMENT_SUFFIXES:
                 scan._post_comment(ITEM, 9, "evidence body", suffix=suffix)

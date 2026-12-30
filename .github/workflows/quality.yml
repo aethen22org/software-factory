@@ -1,0 +1,11 @@
+# Managed by software-factory/scripts/quality_workflow.py
+name: Software Factory quality
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  quality:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    uses: aethen22org/software-factory/.github/workflows/shared-quality.yml@5ba76857239d265ff32f1680cf65dac05cd94f59

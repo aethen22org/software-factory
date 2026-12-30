@@ -1,0 +1,13 @@
+**
+!requirements-tools.txt
+!scripts
+!scripts/quality*
+!scripts/factory_config.py
+!scripts/policies/
+!config.yaml
+!.github
+!.github/actionlint.yaml
+!docker
+!docker/runner
+!docker/runner/tools.sh
+!docker/runner/Dockerfile

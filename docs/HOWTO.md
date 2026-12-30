@@ -87,7 +87,9 @@ Config discovery accepts only a factory config — one that declares `owners` or
 
 `runtime_scripts`, `skill_dir` and `strata_skill_dir` install the scripts and separate factory and Strata skills. `factory_runtime` installs the definitions in `$HERMES_HOME/runtime/software-factory/`, and `factory_env_example` installs just `.env.example` there. The profile root, `.env`, `config.yaml`, `cron/` and all other `runtime/` paths stay protected. `assert_surface` compares the same merged YAML against `live_config` and `live_jobs`; it never applies settings or registers jobs.
 
-`DRIFT` lists bytes sync can repair. `MISSING-IN-DEFAULT`, `STRAY-RUNTIME` and `DESTINATION-PROTECTED` block writes. `SURFACE-EMPTY` means a prefix matched nothing. For `USER-CONFIG`, choose `keep-runtime` or `adopt-repo`; sync never overwrites it. For `ASSERT-DRIFT`, `ASSERT-MISSING` or `ASSERT-TARGET-MISSING`, choose `adopt-live` (review a sanitized repo change) or `change-runtime` (owner changes the setting or job). Neither type of decision blocks an install.
+`DRIFT` lists every file sync can repair. For the first 20 paths in sorted order, `DRIFT-DETAIL <path> +N/-M <token>` counts lines added to or removed from the runtime relative to the merged blob. A missing copy counts the whole blob as additions. The token is a safe identifier from the first changed line, or `unnamed`. `DRIFT-DETAIL TRUNCATED hidden=<count>` reports any remaining paths. These details also appear in the daily audit and never count as owner decisions.
+
+`MISSING-IN-DEFAULT`, `STRAY-RUNTIME` and `DESTINATION-PROTECTED` block writes. `SURFACE-EMPTY` means a prefix matched nothing. For `USER-CONFIG`, choose `keep-runtime` or `adopt-repo`; sync never overwrites it. For `ASSERT-DRIFT`, `ASSERT-MISSING` or `ASSERT-TARGET-MISSING`, choose `adopt-live` (review a sanitized repo change) or `change-runtime` (owner changes the setting or job). Neither type of decision blocks an install.
 
 Each of the five [worker skills](WORKER-LIFECYCLE.md) has its own installation destination. Only the orchestrator runs `--ping <repo#issue>`. It posts one bot-marked comment and logs one row per assertion or user-owned directory. A clean audit posts nothing. Workers never run live assertions or `--ping`, even with `--dry-run` (preview only). The daily audit prints `declared_surface install=10 assert=3`. Only unanswered assertions count toward `drift pending_owner_decisions`. User-owned directories and files have separate counts, and the JSON report retains every path.
 
@@ -152,7 +154,11 @@ Each revision needs fresh approval.
 
 The [worker launcher](WORKER-LIFECYCLE.md) selects the provider, checks the
 installed skills and records every attempt. Use `--launch-pending` only for the
-exact outstanding key and action. Never launch a second process by hand.
+exact outstanding key and action. It waits up to `handoff_lock_wait_seconds`
+for the scan lock (default 10 seconds, maximum 120; 0 tries once). On expiry it
+prints `HANDOFF-FAILED` to stderr and exits 1 without starting a worker or
+changing labels or pending work. Retry the pair only if it is still outstanding.
+Never launch a second process by hand.
 No deadline or retry count blocks a worker. For a stuck item inspect
 `state/pending.json`, `state/ledger.json` and the latest local transcript.
 

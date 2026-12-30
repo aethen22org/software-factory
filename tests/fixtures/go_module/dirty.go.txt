@@ -1,0 +1,8 @@
+package quality
+
+import "os"
+
+// Deliberate gosec G302 test; never called or deployed.
+func unsafePermissions(path string) error {
+	return os.Chmod(path, 0777)
+}

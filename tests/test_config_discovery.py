@@ -75,7 +75,8 @@ def factory_cfg(tmp, repo_name="repo"):
 class env_clean(unittest.TestCase):
     """Base that isolates the FACTORY_*/HERMES_HOME overrides for in-process discovery."""
 
-    KEYS = ("FACTORY_REPO", "FACTORY_CONFIG", "FACTORY_LEDGER", "FACTORY_PROGRESS", "HERMES_HOME")
+    KEYS = ("FACTORY_REPO", "FACTORY_CONFIG", "FACTORY_LEDGER", "FACTORY_PROGRESS",
+            "FACTORY_RUNS", "FACTORY_STATE", "HERMES_HOME")
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="fsf-cfg10-")
@@ -469,6 +470,44 @@ class UnreadableCandidateTest(env_clean):
         msg = str(ctx.exception)
         self.assertEqual(msg.count("unreadable"), 2)
         self.assertIn("factory config not found", msg)
+
+
+class ReportLocationTest(env_clean):
+    """#53 REPORTPATH53 and TOOLSTATE53: reports and the inventory follow the control plane.
+
+    A CI runner inherits the Windows repo_root from config.yaml and never sets FACTORY_REPO,
+    so the expanded path names a drive directory that does not exist on the host. Falling back
+    to the checkout keeps the artifact beside the analysis; an explicit override stays
+    authoritative and a real control-plane root is never replaced."""
+
+    def test_runs_and_state_resolve_inside_the_existing_control_plane(self):
+        cfg_mod = self.load("cfg_report_paths", os.path.join(SCRIPTS, "factory_config.py"))
+        repo = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(repo, "scripts"), exist_ok=True)
+        with open(os.path.join(repo, "config.yaml"), "w", encoding="utf-8") as fh:
+            fh.write(factory_cfg(self.tmp))
+        script = os.path.join(repo, "scripts", "quality_gate.py")
+        self.assertEqual(np(cfg_mod.runs_path(script)), np(repo) + "/runs")
+        self.assertEqual(np(cfg_mod.state_path(script)), np(repo) + "/state")
+
+    def test_a_runner_without_the_control_plane_root_falls_back_to_its_checkout(self):
+        checkout = os.path.join(self.tmp, "ci")
+        scripts = os.path.join(checkout, "scripts")
+        os.makedirs(scripts)
+        shutil.copy(os.path.join(SCRIPTS, "factory_config.py"), scripts)
+        with open(os.path.join(checkout, "config.yaml"), "w", encoding="utf-8") as fh:
+            fh.write(factory_cfg(os.path.join(self.tmp, "not-this-host")))
+        script = os.path.join(scripts, "quality_gate.py")
+        cfg = self.load("cfg_ci_paths", os.path.join(scripts, "factory_config.py"))
+        self.assertEqual(np(cfg.runs_path(script)), np(checkout) + "/runs")
+        self.assertEqual(np(cfg.state_path(script)), np(checkout) + "/state")
+        os.environ["FACTORY_REPO"] = explicit = os.path.join(self.tmp, "explicit")
+        self.assertEqual(np(cfg.runs_path(script)), np(explicit) + "/runs")
+        self.assertEqual(np(cfg.state_path(script)), np(explicit) + "/state")
+        os.environ["FACTORY_RUNS"] = runs = os.path.join(self.tmp, "runner-temp")
+        os.environ["FACTORY_STATE"] = state = os.path.join(self.tmp, "inventory")
+        self.assertEqual(np(cfg.runs_path(script)), np(runs))
+        self.assertEqual(np(cfg.state_path(script)), np(state))
 
 
 if __name__ == "__main__":

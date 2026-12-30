@@ -63,9 +63,14 @@ TRANSCRIPT = "\n".join([
 OLD_KEYS = {"ts", "kind", "item", "stage", "status", "duration_s", "worker", "error", "note"}
 
 
-def log_line(env, args):
+def run_log(env, args):
     p = subprocess.run([sys.executable, LOG_SCRIPT, *args], env=env, capture_output=True)
     assert p.returncode == 0, dec(p.stderr)
+    return dec(p.stdout)
+
+
+def log_line(env, args):
+    run_log(env, args)
     with open(env["FACTORY_PROGRESS"], encoding="utf-8") as fh:
         return json.loads(fh.read().strip().splitlines()[-1])
 
@@ -316,6 +321,33 @@ class LogEventTest(unittest.TestCase):
                                     "--status", "ok", "--duration", "12", "--worker", "strata"])
         self.assertEqual(set(event), OLD_KEYS)
 
+    def test_missing_duration_warns_once_and_preserves_the_stage_event(self):
+        out = run_log(self.env, ["--stage", "coding", "--status", "ok"])
+        lines = Path(self.env["FACTORY_PROGRESS"]).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        event = json.loads(lines[0])
+        self.assertEqual(set(event), OLD_KEYS)
+        self.assertEqual(event["duration_s"], 0.0)
+        self.assertEqual(len(out.splitlines()), 2)
+        self.assertIn('logged {"kind": "stage", "item": "", "stage": "coding", "status": "ok"}', out)
+        self.assertEqual(out.count("duration-zero"), 1)
+        self.assertIn("scanner", out)
+        self.assertIn("run transcript", out)
+
+    def test_zero_warning_only_for_terminal_stages_without_a_measurement(self):
+        for status in ("ok", "fail", "blocked", "escalated"):
+            with self.subTest(status=status):
+                out = run_log(self.env, ["--stage", "coding", "--status", status, "--duration", "0",
+                                         "--error", "private detail", "--transcript", os.path.join(self.tmp, "missing.out")])
+                self.assertEqual(out.count("duration-zero"), 1)
+                self.assertNotIn("private detail", out)
+                self.assertNotIn("missing.out", out)
+        for args in (["--status", "skipped"], ["--kind", "proposal"], ["--duration", "1"]):
+            with self.subTest(args=args):
+                out = run_log(self.env, ["--stage", "coding", *args])
+                self.assertNotIn("duration-zero", out)
+                self.assertEqual(len(out.splitlines()), 1)
+
     def test_serialized_cli_and_transcript_strip_entire_credentials(self):
         sample = ("Authorization: Bearer harmless-sample\n-----BEGIN PRIVATE KEY-----\n"
                   "SYNTHETIC PAYLOAD\n-----END PRIVATE KEY-----\nFOO='short value'\n"
@@ -399,13 +431,15 @@ class LogEventTest(unittest.TestCase):
         transcript = os.path.join(self.tmp, "x-coding-1.out")
         with open(transcript, "w", encoding="utf-8") as fh:
             fh.write(TRANSCRIPT)
-        before = len(open(self.env["FACTORY_PROGRESS"], encoding="utf-8").read().splitlines()) \
-            if os.path.isfile(self.env["FACTORY_PROGRESS"]) else 0
-        event = log_line(self.env, ["--item", "aethen22org/software-factory#45",
-                                    "--stage", "coding", "--status", "ok", "--worker", "strata",
-                                    "--transcript", transcript])
-        after = len(open(self.env["FACTORY_PROGRESS"], encoding="utf-8").read().splitlines())
-        self.assertEqual(after - before, 1)
+        progress = Path(self.env["FACTORY_PROGRESS"])
+        before = len(progress.read_text(encoding="utf-8").splitlines()) if progress.exists() else 0
+        out = run_log(self.env, ["--item", "aethen22org/software-factory#45",
+                                 "--stage", "coding", "--status", "ok", "--worker", "strata",
+                                 "--transcript", transcript])
+        self.assertNotIn("duration-zero", out)
+        lines = progress.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines) - before, 1)
+        event = json.loads(lines[-1])
         self.assertEqual(event["duration_s"], 549.0)      # measured from the footer
         self.assertEqual(event["tool_calls"], 21)
         self.assertNotIn(TOKEN, json.dumps(event))

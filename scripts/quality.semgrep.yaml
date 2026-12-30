@@ -1,0 +1,6 @@
+rules:
+  - id: factory-yaml-privileged
+    languages: [yaml]
+    severity: ERROR
+    message: Do not enable privileged execution
+    pattern: 'privileged: true'

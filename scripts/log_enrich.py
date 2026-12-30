@@ -34,7 +34,11 @@ FIELD_KEYS = ("thought", "commands", "tools", "answers", "actions", "tool_calls"
 # --- redaction ---------------------------------------------------------------------------
 # Redact whole values before tokenising lists, cutting blocks or capping fields. An
 # unterminated PEM consumes the remainder; leaking a fragment is worse than omission.
-_PEM = re.compile(r"-----BEGIN [^-\r\n]+-----.*?(?:-----END [^-\r\n]+-----|\Z)", re.S | re.I)
+_REDACTED = "<redacted>"
+_PEM_BEGIN = re.compile(r"-----BEGIN [^-\r\n]+-----", re.I)
+_PEM_END = re.compile(r"-----END [^-\r\n]+-----", re.I)
+_THINK_BEGIN = re.compile(r"<think>", re.I)
+_THINK_END = re.compile(r"</think>", re.I)
 _QUOTED = r'''(?:"(?:[^"\\]|\\.)*(?:"|\\?\Z)|'(?:[^'\\]|\\.)*(?:'|\\?\Z))'''
 # Match the value before the single-line redactor can orphan a continuation.
 # Header folding (indented lines) and shell continuations may occur together.
@@ -60,10 +64,23 @@ _PREFIXED = re.compile(r"\b(gh[pousr]_|github_pat_|oauth_|xox[baprs]-|sk-[a-z]*-
 _LONG = re.compile(r"[A-Za-z0-9_+/-]{20,}")
 
 
+def _remove_blocks(text, opening, closing, replacement):
+    """Remove whole private blocks, including the tail after a missing terminator."""
+    parts, start = [], 0
+    while match := opening.search(text, start):
+        parts.extend((text[start:match.start()], replacement))
+        end = closing.search(text, match.end())
+        if not end:
+            return "".join(parts)
+        start = end.end()
+    parts.append(text[start:])
+    return "".join(parts)
+
+
 def strip_credentials(value):
-    out = str(value or "")
-    for rx in (_PEM, _AUTH_HDR, _ASSIGN_QUOTED, _ASSIGN_BLOCK, _ASSIGN, _PREFIXED):
-        out = rx.sub("<redacted>", out)
+    out = _remove_blocks(str(value or ""), _PEM_BEGIN, _PEM_END, _REDACTED)
+    for rx in (_AUTH_HDR, _ASSIGN_QUOTED, _ASSIGN_BLOCK, _ASSIGN, _PREFIXED):
+        out = rx.sub(_REDACTED, out)
     return out
 
 
@@ -79,7 +96,7 @@ def _redact(value):
                 r"push:factory-[\w.-]+-\d+(?:@[0-9a-f]{7,40})?", match.string):
             # push:<branch>(@<sha>): the branch name is verified Git identity, not a secret.
             return match[0]
-        return "<redacted>"
+        return _REDACTED
 
     return _LONG.sub(replace, out)
 
@@ -167,9 +184,8 @@ _TOOL_NAMES = {"Read": "read_file", "Write": "write_file", "Patch": "patch",
                "Grep": "search_files", "Find": "search_files", "Proc": "process_manage",
                "Delegate": "delegate_task"}
 _SEPARATOR = re.compile(r"^\s*[─═]{8,}\s*$")  # ASCII dashes also occur inside unittest output
-_COMMAND = re.compile(r"^\s*[^\w\s]*\s*\$\s*(.+?)(?:\s+\d+(?:\.\d+)?s)?\s*$")
+_SHELL_MARK = re.compile(r"[^\w\s]*\s*\$")
 _THINK = re.compile(r"^\s*∴\s*Thought for\s+(\d+)s")
-_DURATION = re.compile(r"^\s*Duration:\s*(.+?)\s*$")
 _MESSAGES = re.compile(r"^\s*Messages:\s*(\d{1,12})\s*\((\d{1,12})\s*user[^)]*?(\d{1,12})\s*tool calls?\)\s*$", re.I)
 _TOOLNAME = re.compile(r"\b(read_file|write_file|patch|search_files|terminal|execute_code|"
                        r"browser_exec|browser_vault|vision_analyze|delegate_task|skill_view|"
@@ -180,15 +196,24 @@ def _duration_seconds(raw):
     """'9m 9s' / '1h 2m 3s' / '45s' -> float seconds; anything unparsable -> None."""
     if not re.fullmatch(r"(?:\d{1,9}\s*[hms]\s*){1,3}", str(raw or "")):
         return None
-    parts = re.findall(r"(\d+)\s*([hms])", raw)
+    parts = re.findall(r"(\d{1,9})\s*([hms])", raw)
     total = 0.0
     for n, unit in parts:
         total += int(n) * {"h": 3600, "m": 60, "s": 1}[unit]
     return total
 
 
-def _is_tool_line(line):
-    return bool(re.match(r"^\s*[^\w\s]*\s*\$", line))
+def _command(line):
+    """Hermes shell marker, command and optional trailing elapsed time."""
+    text = line.lstrip()
+    marker = _SHELL_MARK.match(text)
+    if not marker:
+        return None
+    command = text[marker.end():].strip()
+    pieces = command.rsplit(None, 1)
+    if len(pieces) == 2 and re.fullmatch(r"\d+(?:\.\d+)?s", pieces[1]):
+        return pieces[0]
+    return command
 
 
 def _blocks(lines):
@@ -222,8 +247,7 @@ def footer(text):
         return None
     rows = match[0].strip().splitlines()
     messages = _MESSAGES.fullmatch(rows[-1])
-    duration = _DURATION.fullmatch(rows[-2])
-    seconds = _duration_seconds(duration[1]) if duration else None
+    seconds = _duration_seconds(rows[-2].strip().removeprefix("Duration:").strip())
     if not messages or seconds is None:
         return None
     return len(text) - len(tail) + last, int(messages[3]), seconds
@@ -231,44 +255,64 @@ def footer(text):
 
 def _narrative(block):
     """Public status/answer blocks only, never prompts, reasoning traces or tool output."""
-    if any(_is_tool_line(line) or _TOOLNAME.search(line) or re.match(
+    if any(_command(line) is not None or _TOOLNAME.search(line) or re.match(
             r"^\s*(?:Query:|System:|User:|Prompt:|Tool(?: output| result)?:|Output:|Result:|"
             r"Thinking:|Reasoning:|<think>|\[tool)", line, re.I) for line in block):
         return ""
     return "\n".join(block).strip().removeprefix("☤ Hermes\n").strip()
 
 
+def _confirmed_actions(command, result):
+    """Labels and gates come only from the scanner's confirmed writes and reads."""
+    preview = (re.search(r"(?:^|\s)--dry-run\b", command) or
+               (re.match(r"git (?:-C \S+ )?push\b", command) and
+                re.search(r"\s-[a-zA-Z]*n[a-zA-Z]*(?:\s|$)", command)))
+    if preview or re.search(
+            r"(?im)\[rejected\]|\[remote rejected\]|\[blocked:|^(?:fatal:|error:|FAILED\b)", result):
+        return
+    if re.match(r"git (?:-C \S+ )?commit\b", command):
+        commit = re.search(r"(?m)^\[[^\]\n]+ ([0-9a-f]{7,40})\]", result)
+        if commit:
+            yield f"commit:{commit[1]}"
+    elif re.match(r"git (?:-C \S+ )?push\b", command):
+        for push in re.finditer(r"(?m)^[0-9a-f]+\.\.([0-9a-f]{7,40})\s+\S+ -> ([\w./-]+)$", result):
+            yield f"push:{push[2]}@{push[1]}"
+    elif re.match(r"(?:(?:python[\d.]*|py) -m (?:unittest|pytest)|pytest|npm test)\b", command):
+        tested = re.search(r"(?im)^(\d+)/(\d+) tests? passed\b", result)
+        ran = re.search(r"(?m)^Ran (\d{1,9}) tests? in [\d.]+s\s+OK(?: \(skipped=(\d{1,9})\))?$", result)
+        if tested:
+            yield f"tests:{tested[1]}/{tested[2]}"
+        elif ran:
+            yield f"tests:{int(ran[1]) - int(ran[2] or 0)}/{ran[1]}"
+
+
 def _result_actions(block):
-    """Pair a command with its own result, never with prose or the next tool.
-    Labels and gates come from the scanner's confirmed writes/reads, not shell flags."""
+    """Pair a command with its own result, never with prose or the next tool."""
     command, output = "", []
     for line in [*block, "$ end"]:
-        cmd = _COMMAND.match(line)
-        if not cmd:
+        cmd = _command(line)
+        if cmd is None:
             output.append(line.strip())
             continue
-        result = "\n".join(output)
-        preview = (re.search(r"(?:^|\s)--dry-run\b", command) or
-                   (re.match(r"git (?:-C \S+ )?push\b", command) and
-                    re.search(r"\s-[a-zA-Z]*n[a-zA-Z]*(?:\s|$)", command)))
-        if not preview and not re.search(
-                r"(?im)\[rejected\]|\[remote rejected\]|\[blocked:|^(?:fatal:|error:|FAILED\b)", result):
-            if re.match(r"git (?:-C \S+ )?commit\b", command):
-                commit = re.search(r"(?m)^\[[^\]\n]+ ([0-9a-f]{7,40})\]", result)
-                if commit:
-                    yield f"commit:{commit[1]}"
-            elif re.match(r"git (?:-C \S+ )?push\b", command):
-                for push in re.finditer(r"(?m)^[0-9a-f]+\.\.([0-9a-f]{7,40})\s+\S+ -> ([\w./-]+)$", result):
-                    yield f"push:{push[2]}@{push[1]}"
-            elif re.match(r"(?:(?:python[\d.]*|py) -m (?:unittest|pytest)|pytest|npm test)\b", command):
-                tested = re.search(r"(?im)^(\d+)/(\d+) tests? passed\b", result)
-                ran = re.search(r"(?m)^Ran (\d{1,9}) tests? in [\d.]+s\s+OK(?: \(skipped=(\d{1,9})\))?$", result)
-                if tested:
-                    yield f"tests:{tested[1]}/{tested[2]}"
-                elif ran:
-                    yield f"tests:{int(ran[1]) - int(ran[2] or 0)}/{ran[1]}"
-        command = "" if "[BLOCKED:" in line or "✗" in line else cmd[1].strip()
+        yield from _confirmed_actions(command, "\n".join(output))
+        command = "" if "[BLOCKED:" in line or "✗" in line else cmd
         output = []
+
+
+def _observed_tools(lines):
+    commands = []
+    tools = ["terminal"] if any(_command(line) is not None for line in lines) else []
+    for line in lines:
+        label = _TOOL_LABEL.match(line)
+        if label:
+            tools.append(_TOOL_NAMES[label[1]])
+            continue
+        cmd = _command(line)
+        if cmd is None:
+            tools.extend(name for name in _TOOLNAME.findall(line) if name not in tools)
+        elif cmd:
+            commands.append(cmd)
+    return commands, tools
 
 
 def extract_transcript(path):
@@ -285,7 +329,7 @@ def extract_transcript(path):
         return {}
     cut, calls, seconds = end
     public = _ANSI.sub("", text[:cut])
-    public = re.sub(r"<think>.*?(?:</think>|\Z)", "", public, flags=re.I | re.S)
+    public = _remove_blocks(public, _THINK_BEGIN, _THINK_END, "")
     # Strip whole credentials first. A header or assignment can itself contain
     # action-shaped text that would lose the credential context during parsing.
     # Hermes places its reasoning marker *after* the entire private block.
@@ -301,23 +345,8 @@ def extract_transcript(path):
         blocks.append(block)
     lines = [line for block in blocks for line in block]
 
-    commands, tools = [], []
+    commands, tools = _observed_tools(lines)
     actions = [action for block in blocks for action in _result_actions(block)]
-    if any(_is_tool_line(line) for line in lines):
-        tools.append("terminal")
-    for line in lines:
-        label = _TOOL_LABEL.match(line)
-        if label:
-            tools.append(_TOOL_NAMES[label[1]])
-            continue
-        if _is_tool_line(line):
-            cmd = _COMMAND.match(line)
-            if cmd and cmd.group(1).strip():
-                commands.append(cmd.group(1).strip())
-            continue  # attempts are not evidence of a write, even if they contain report text
-        for name in _TOOLNAME.findall(line):
-            if name not in tools:
-                tools.append(name)
 
     # A transcript can quote any number of older reports. Only the scanner's
     # authenticated, attempt-bound PR snapshot attributes findings and votes.

@@ -22,9 +22,9 @@ from pathlib import Path
 from unittest import mock
 
 try:
-    from test_sync_runtime import ROOT, _load, dec, git, make_repo, merge_fixture, sync_env
+    from test_sync_runtime import ROOT, _load, dec, git, make_repo, merge_fixture, run_sync, sync_env
 except ImportError:                                  # imported as tests.test_daily_review
-    from tests.test_sync_runtime import ROOT, _load, dec, git, make_repo, merge_fixture, sync_env
+    from tests.test_sync_runtime import ROOT, _load, dec, git, make_repo, merge_fixture, run_sync, sync_env
 
 REVIEW_SCRIPT = os.path.join(ROOT, "scripts", "daily-review.py")
 REPO = "aethen22org/software-factory"
@@ -226,6 +226,28 @@ class LiveDecisionTest(unittest.TestCase):
         _, answered = self.run_report()
         self.assertEqual(answered, {**drift, "user_config_roots": 1, "user_config_paths": 1})
 
+    def test_skill_drift_detail_does_not_change_owner_decisions(self):
+        name = "skills/factory-review/SKILL.md"
+        (self.repo / name).parent.mkdir(parents=True)
+        (self.repo / name).write_bytes(b"# Review\n")
+        merge_fixture(self.repo)
+        p, _ = run_sync(str(self.repo), str(self.repo.parent))
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        hooks = self.home / "scripts/hooks"
+        hooks.mkdir()
+        for file in ("one.py", "two.py"):
+            (hooks / file).write_bytes(b"owner file")
+        clean, before = self.run_report()
+        self.assertNotIn("DRIFT-DETAIL", clean)
+        (self.home / name).write_bytes(b"# Review\nRead-back fields: private fixture text\n")
+        out, after = self.run_report()
+        audit = out.split("drift audit ", 1)[1].split("drift pending_owner_decisions=", 1)[0]
+        self.assertIn(f"DRIFT {name}\nDRIFT-DETAIL {name} +1/-0 Read-back\n", audit)
+        self.assertNotIn("private fixture text", out)
+        self.assertIn("declared_surface install=15 assert=3", out)
+        self.assertIn("drift pending_owner_decisions=3 files=5 user_config_roots=1 user_config_paths=2", out)
+        self.assertEqual(after, before)
+
     def test_counts_declarations_and_separates_install_diagnostics(self):
         out, _ = self.run_report()
         self.assertIn("SURFACE-EMPTY skills/strata-first", out)
@@ -233,13 +255,15 @@ class LiveDecisionTest(unittest.TestCase):
         roles = [f"skills/factory-{role}/SKILL.md" for role in ("triage", "spec", "coding", "review", "adversary")]
         for name in (*roles, ".env.example", "skills/strata-first/SKILL.md", "skills/strata-first/scripts/strata.py",
                      "scripts/daily-review.py", "scripts/runtime_surface.py", "scripts/sync-runtime.py",
-                     "scripts/factory_config.py", "runtime/cron-daily-review.yaml"):
+                     "scripts/factory_config.py", "runtime/cron-daily-review.yaml",
+                     "docs/QUALITY-GATES.md", "docs/TOOLSET-INSTALL.md", "requirements-tools.txt",
+                     "sonar-project.properties", "docker/sonarqube.yml"):
             (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / name).write_bytes(Path(ROOT, name).read_bytes())
         merge_fixture(self.repo)
         out, drift = self.run_report()
         self.assertEqual(out, self.run_report()[0])
-        self.assertIn("declared_surface install=10 assert=3", out)
+        self.assertIn("declared_surface install=15 assert=3", out)
         self.assertNotIn("SURFACE-EMPTY", out)
         byte_line = next(line for line in out.splitlines() if "DRIFT .env.example" in line)
         for name in git(str(self.repo), "ls-files").splitlines():
@@ -291,13 +315,86 @@ class LiveDecisionTest(unittest.TestCase):
         self.assertEqual(health["avg_s"], 15)
         self.assertNotIn("CHOKEPOINT:slow", out)
 
+    def test_worker_summaries_recover_slow_runs_without_counting_extra_stages(self):
+        # The two zero-duration results from #53, each followed by its scanner measurement.
+        runs = (("coding", "blocked", 13776.0), ("adversary", "fail", 18261.0))
+        for stage, status, seconds in runs:
+            key = {"ts": _utc(), "item": f"{REPO}#53", "stage": stage, "attempt": 1}
+            append(self.progress, {**key, "kind": "stage", "status": status, "duration_s": 0, "worker": "codex"})
+            append(self.progress, {**key, "kind": "worker-summary", "duration_s": seconds})
+
+        out, _ = self.run_report()
+        self.assertEqual(out, self.run_report()[0])
+        data = report(None, self.env)
+        self.assertEqual(data["stages"], len(runs))
+        self.assertIn("ticks=0 stages=2\n", out)
+        for stage, status, seconds in runs:
+            health = data["health"][stage]
+            self.assertEqual((health["n"], health["fail"], health["escalated"]), (1, int(status == "fail"), 0))
+            self.assertEqual(health["avg_s"], seconds)
+            line = next(s for s in out.splitlines() if s.startswith(f"stage {stage} "))
+            self.assertIn(f"avg_s={seconds:.0f} workers={{'codex': 1}}", line)
+            self.assertIn("CHOKEPOINT:slow", line)
+
+    def test_first_usable_summary_for_exact_attempt_can_cross_window_boundary(self):
+        key = {"ts": _utc(), "item": f"{REPO}#53", "stage": "coding", "attempt": 1}
+        append(self.progress, {**key, "kind": "stage", "status": "ok", "duration_s": 0})
+        summary = {**key, "kind": "worker-summary", "duration_s": 90}
+        for mismatch in ({"attempt": 2}, {"stage": "review"}, {"item": key["item"].upper()},
+                         {"attempt": True}, {"attempt": 1.0}, {"duration_s": 0}, {"duration_s": 86401}):
+            append(self.progress, {**summary, **mismatch})
+        append(self.progress, {**summary, "ts": "2020-01-01T00:00:00Z", "duration_s": 13776.0})
+        append(self.progress, summary)
+
+        out, _ = self.run_report()
+        self.assertEqual(report(None, self.env)["health"]["coding"]["avg_s"], 13776.0)
+        self.assertIn("stage coding n=1 fail=0 escalated=0 avg_s=13776 workers={'none': 1} CHOKEPOINT:slow", out)
+
+    def test_untimed_results_do_not_dilute_reported_or_recovered_seconds(self):
+        base = {"ts": _utc(), "item": f"{REPO}#53", "stage": "coding"}
+        stage = {**base, "kind": "stage", "status": "ok"}
+        summary = {**base, "kind": "worker-summary"}
+        append(self.progress, {**stage, "attempt": 1, "duration_s": "12"})
+        append(self.progress, {**summary, "attempt": 1, "duration_s": 300})
+        append(self.progress, {**stage, "attempt": 2, "duration_s": 0})
+        append(self.progress, {**stage, "attempt": 3, "status": "escalated", "duration_s": 1798343913})
+        append(self.progress, {**summary, "attempt": 3, "duration_s": 18})
+        append(self.progress, {**stage, "attempt": 4})
+        append(self.progress, {**summary, "attempt": 4, "duration_s": 30})
+        append(self.progress, {**stage, "attempt": 5})
+        append(self.progress, {**summary, "attempt": 5, "duration_s": 1798343913})
+
+        out, _ = self.run_report()
+        self.assertIn("stage coding n=5 fail=0 escalated=1 avg_s=20", out)
+        self.assertEqual(report(None, self.env)["health"]["coding"]["avg_s"], (12 + 18 + 30) / 3)
+
+    def test_skipped_and_non_integer_attempts_never_borrow_timing(self):
+        base = {"ts": _utc(), "item": f"{REPO}#53", "stage": "review"}
+        stage = {**base, "kind": "stage", "status": "ok", "duration_s": 0}
+        summary = {**base, "kind": "worker-summary", "duration_s": 900}
+        append(self.progress, {**stage, "attempt": 1, "status": "skipped"})
+        append(self.progress, {**summary, "attempt": 1})
+        for fields in ({}, {"attempt": "1"}, {"attempt": True}, {"attempt": 1.0}):
+            append(self.progress, {**stage, **fields})
+            append(self.progress, {**summary, **fields})
+
+        out, _ = self.run_report()
+        self.assertIn("stage review n=5 fail=0 escalated=0 avg_s=0", out)
+        self.assertEqual(report(None, self.env)["health"]["review"]["avg_s"], 0)
+
     def test_only_the_scheduled_job_applies_retention_automatically(self):
         append(self.progress, {"kind": "tick", "ts": "2020-01-01T00:00:00+00:00"})
         self.run_report()
         progress = Path(self.progress)
         self.assertIn("2020-", progress.read_text())
         job = self.review.parse_config(Path(ROOT, "runtime/cron-daily-review.yaml"))["job"]
-        script = Path(ROOT, "scripts", job["script"])
+        # Exercise the installed job inside the throwaway fixture. The real worker
+        # checkout must never qualify as a daily cleanup principal.
+        scripts = self.home / "scripts"
+        scripts.mkdir()
+        for source in Path(ROOT, "scripts").glob("*.py"):
+            (scripts / source.name).write_bytes(source.read_bytes())
+        script = scripts / job["script"]
         env = dict(self.env, PATH=str(self.home))
         for key in ("FACTORY_DAILY", "FACTORY_ORCHESTRATOR", "FACTORY_STAGE_WORKER"):
             env.pop(key, None)
@@ -310,6 +407,7 @@ class LiveDecisionTest(unittest.TestCase):
     def test_failed_report_publish_preserves_cleanup_inputs(self):
         with mock.patch.dict(os.environ, self.env), \
                 mock.patch.object(sys, "argv", [REVIEW_SCRIPT, "--cleanup", "apply"]), \
+                mock.patch.object(self.review.file_hygiene, "authorized", return_value=True), \
                 mock.patch.object(self.review.factory_config, "save_json", side_effect=PermissionError), \
                 mock.patch.object(self.review.file_hygiene, "plan") as cleanup, \
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(PermissionError):

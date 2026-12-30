@@ -166,7 +166,7 @@ def scratch_files(loc, safe):
     """Match complete names; a prefix, a suffix or a bare issue number isn't ownership."""
     stage = r"(?:triage|spec|coding|review|review-recheck|adversary)"
     comments = "|".join(map(re.escape, factory_config.COMMENT_SUFFIXES))
-    shapes = {"runs": rf"{stage}-[1-9]\d*\.out",
+    shapes = {"runs": rf"(?:{stage}-[1-9]\d*\.out|quality-[1-9]\d*\.json)",
               "state": rf"(?:{stage}-[1-9]\d*\.(?:stamp|md|pid|prompt)|(?:{comments})\.md)"}
     for directory, shape in shapes.items():
         folder = direct(loc[directory])
@@ -262,9 +262,41 @@ def eligible(key, entry, led, pending):
             raise Keep("ambiguous scratch key")
 
 
-def _prepare(loc, cfg, key, led, pending):
-    entry = led[key]
-    eligible(key, entry, led, pending)
+def _peers(led, pending, key, repo):
+    peers = [(k, e) for k, e in led.items() if k != key]
+    for field, other, row in _pending_rows(pending):
+        if other == key:
+            continue
+        if isinstance(row, str):
+            row = {"key": other}
+        # A pending-only handoff does not appear in the ledger's shared-clone
+        # check. Preserve inventory until the two sources agree.
+        if (repo and other not in led and (field in ("work", "spawned") or "handoff" in row or pids(row))
+                and (other.casefold().startswith(repo.casefold() + "#")
+                     or str(row.get("repo")).casefold() == repo.casefold())):
+            raise Keep("pending item still needs clone")
+        peers.append((other, row))
+    return peers
+
+
+def _check_peer_identity(key, repo, branch, other, peer):
+    if _safe(other).casefold() == _safe(key).casefold():
+        raise Keep("ambiguous scratch key")
+    if branch and peer.get("branch") == branch and other.casefold().startswith(repo.casefold() + "#"):
+        raise Keep("branch ownership ambiguous")
+
+
+def _check_peer_paths(loc, peer, root, wt, files):
+    for field in ("run_out", "collected_out", "worktree"):
+        if not peer.get(field):
+            continue
+        path = direct(peer[field])
+        if (path in files or (wt and (path == wt or wt in path.parents)) or
+                (root and root != direct(loc["repo_root"]) and (path == root or root in path.parents))):
+            raise Keep("resource referenced by another item")
+
+
+def _terminal_target(loc, cfg, key, entry):
     repo, num = split_key(key)
     root = None
     branch = None
@@ -280,41 +312,31 @@ def _prepare(loc, cfg, key, led, pending):
             raise Keep("branch ownership ambiguous")
     else:
         card_terminal(key, cfg)
-    owner, wt = resources.worktree(loc, entry, _safe(key), root, _scan())
-    files = _scratch(loc, key)
-    if not done and (wt or files or root != direct(loc["repo_root"])):
-        raise Keep("Done required for disposal")
-    peers = [(k, e) for k, e in led.items() if k != key]
-    for field, other, row in _pending_rows(pending):
-        if other == key:
-            continue
-        if isinstance(row, str):
-            row = {"key": other}
-        # A pending-only handoff does not appear in the ledger's shared-clone
-        # check. Preserve inventory until the two sources agree.
-        if (repo and other not in led and (field in ("work", "spawned") or "handoff" in row or pids(row))
-                and (other.casefold().startswith(repo.casefold() + "#")
-                     or str(row.get("repo")).casefold() == repo.casefold())):
-            raise Keep("pending item still needs clone")
-        peers.append((other, row))
-    for other, peer in peers:
-        if _safe(other).casefold() == _safe(key).casefold():
-            raise Keep("ambiguous scratch key")
-        if branch and peer.get("branch") == branch and other.casefold().startswith(repo.casefold() + "#"):
-            raise Keep("branch ownership ambiguous")
-        for field in ("run_out", "collected_out", "worktree"):
-            if not peer.get(field):
-                continue
-            path = direct(peer[field])
-            if (path in files or (wt and (path == wt or wt in path.parents)) or
-                    (root and root != direct(loc["repo_root"]) and (path == root or root in path.parents))):
-                raise Keep("resource referenced by another item")
+    return repo, num, root, branch, done
+
+
+def _validate_checkout(owner, root, wt, num, branch):
     ref = "refs/heads/" + branch if branch and owner == root else None
     checkout = resources.checkout_state(owner, wt, num, ref)
     if checkout and owner != root:
         # Launcher worktrees registered in the control plane are detached from
         # its default, not the item's PR. Never use the item tip to prove them.
         resources.git(owner, "merge-base", "--is-ancestor", checkout.head, "refs/remotes/origin/HEAD")
+    return checkout
+
+
+def _prepare(loc, cfg, key, led, pending):
+    entry = led[key]
+    eligible(key, entry, led, pending)
+    repo, num, root, branch, done = _terminal_target(loc, cfg, key, entry)
+    owner, wt = resources.worktree(loc, entry, _safe(key), root, _scan())
+    files = _scratch(loc, key)
+    if not done and (wt or files or root != direct(loc["repo_root"])):
+        raise Keep("Done required for disposal")
+    for other, peer in _peers(led, pending, key, repo):
+        _check_peer_identity(key, repo, branch, other, peer)
+        _check_peer_paths(loc, peer, root, wt, files)
+    checkout = _validate_checkout(owner, root, wt, num, branch)
     refs = None
     if repo:
         refs = resources.branch_plan(root, repo, branch, entry, wt, _scan(),
@@ -331,38 +353,17 @@ def _check_activity(loc, key, entry, pending, files):
         raise Keep("pid or scratch changed during cleanup")
 
 
-def _execute(candidate, counts, apply, loc, key, entry, pending):
-    repo, root, owner, wt, checkout, files, refs = candidate
-
-    def check_local(*, inspect_tree=False):
-        # scan.lock coordinates factory writers, not editors or external workers.
-        if inspect_tree and wt:
-            expected = refs[0] if refs and owner == root else None
-            if resources.checkout_state(owner, wt, split_key(key)[1], expected) != checkout:
-                raise Keep("worktree changed during cleanup")
-        _check_activity(loc, key, entry, pending, files)
-
-    if apply and refs:
-        resources.verify_origin(root, repo)
-    check_local(inspect_tree=True)
-    if refs:
-        ref, local, remote, base, _default = refs
-        counts["branches_remote"] += resources.delete_remote(root, ref, remote, apply)
+def _check_checkout(candidate, loc, key, entry, pending):
+    # scan.lock coordinates factory writers, not editors or external workers.
+    _, root, owner, wt, checkout, files, refs = candidate
     if wt:
-        if apply:
-            check_local(inspect_tree=True)
-            flags = ["--force"] if checkout.spec else []
-            resources.git(owner, "worktree", "remove", *flags, str(wt))
-            if wt.exists():
-                raise Blocked("worktree remains")
-        counts["worktrees_removed"] += 1
-        counts["files_removed"] += int(checkout.spec is not None)
-    if refs:
-        if apply:
-            check_local()
-        counts["branches_local"] += resources.delete_local(root, ref, local, apply)
-    if apply:
-        check_local()
+        expected = refs[0] if refs and owner == root else None
+        if resources.checkout_state(owner, wt, split_key(key)[1], expected) != checkout:
+            raise Keep("worktree changed during cleanup")
+    _check_activity(loc, key, entry, pending, files)
+
+
+def _remove_scratch(files, counts, apply):
     for path in sorted(files, key=lambda p: p.suffix == ".pid"):
         if apply:
             if _scratch_stamp(path) != files[path]:
@@ -371,100 +372,152 @@ def _execute(candidate, counts, apply, loc, key, entry, pending):
         counts["files_removed"] += 1
 
 
+def _remove_worktree(owner, wt, checkout):
+    flags = ["--force"] if checkout.spec else []
+    resources.git(owner, "worktree", "remove", *flags, str(wt))
+    if wt.exists():
+        raise Blocked("worktree remains")
+
+
+def _execute(candidate, counts, apply, loc, key, entry, pending):
+    repo, root, owner, wt, checkout, files, refs = candidate
+
+    if apply and refs:
+        resources.verify_origin(root, repo)
+    _check_checkout(candidate, loc, key, entry, pending)
+    if refs:
+        ref, local, remote, _, _ = refs
+        counts["branches_remote"] += resources.delete_remote(root, ref, remote, apply)
+    if wt:
+        if apply:
+            _check_checkout(candidate, loc, key, entry, pending)
+            _remove_worktree(owner, wt, checkout)
+        counts["worktrees_removed"] += 1
+        counts["files_removed"] += int(checkout.spec is not None)
+    if refs:
+        if apply:
+            _check_activity(loc, key, entry, pending, files)
+        counts["branches_local"] += resources.delete_local(root, ref, local, apply)
+    if apply:
+        _check_activity(loc, key, entry, pending, files)
+    _remove_scratch(files, counts, apply)
+
+
+class _Cleanup:
+    """One ledger snapshot shared by the preview, locked recheck and disposal."""
+
+    def __init__(self, loc, cfg, apply):
+        self.loc, self.cfg, self.apply = loc, cfg, apply
+        self.counts = dict.fromkeys(("logs_purged", "ledger_purged", "pending_purged", "files_removed",
+                                     "worktrees_removed", "clones_removed", "branches_local",
+                                     "branches_remote", "blocked", "kept"), 0)
+        self.lines = []
+        self.prepared = {}
+
+    def failed(self, key, exc):
+        blocked = not isinstance(exc, Keep) or isinstance(exc, Blocked)
+        self.counts["blocked" if blocked else "kept"] += 1
+        reason = str(exc) if isinstance(exc, Keep) else type(exc).__name__
+        self.lines.append(f"cleanup {'blocked' if blocked else 'keep'} {key} {reason}")
+
+    def check_snapshot(self, reason):
+        if self.led != _read(self.loc["ledger"]) or self.pending != _read(self.pending_path):
+            raise Blocked(reason)
+
+    def lock(self):
+        return factory_config.file_lock(Path(self.loc["state"], "scan.lock")) if self.apply else nullcontext()
+
+    def prepare(self):
+        self.pending_path = Path(self.loc["state"], "pending.json")
+        self.led, self.pending = _read(self.loc["ledger"]), _read(self.pending_path)
+        if not all(isinstance(e, dict) for e in self.led.values()):
+            raise Blocked("invalid ledger")
+        for key in sorted(self.led):
+            try:
+                self.prepared[key] = _prepare(self.loc, self.cfg, key, self.led, self.pending)
+            except resources.Quarantined as exc:
+                # A recovery pass can only restore. Never adopt an occupied slot for deletion.
+                if self.apply:
+                    with self.lock():
+                        self.check_snapshot("scan state changed during recovery")
+                        eligible(key, self.led[key], self.led, self.pending)
+                        resources.recover_clone(self.loc, split_key(key)[0])
+                        self.lines.append(f"cleanup restored {key} interrupted quarantine; retry next run")
+                self.failed(key, exc)
+            except (Keep, OSError, TypeError, ValueError) as exc:
+                self.failed(key, exc)
+
+    def dispose_items(self):
+        finished = set()
+        for key, candidate in self.prepared.items():
+            try:
+                # Re-probe pids, labels, pending work, paths, PR and OIDs under the lock.
+                if self.apply and candidate != _prepare(self.loc, self.cfg, key, self.led, self.pending):
+                    raise Blocked("item evidence changed")
+                _execute(candidate, self.counts, self.apply, self.loc, key, self.led[key], self.pending)
+                if not self.apply:
+                    self.lines.extend(f"cleanup removable runs/{p.name}" for p in candidate[5]
+                                      if p.suffix == ".json")
+                finished.add(key)
+            except (Keep, OSError, TypeError, ValueError) as exc:
+                self.failed(key, exc)
+        return finished
+
+    def remove_clone(self, repo, keys):
+        _, root, _, _, _, _, refs = self.prepared[min(keys)]
+        removed = [(self.prepared[k][3], self.prepared[k][6][0]) for k in keys]
+
+        def check_workers():
+            # Remote reads and quarantine can take minutes. No scratch may reappear.
+            for key in keys:
+                files = self.prepared[key][5]
+                _check_activity(self.loc, key, self.led[key], self.pending, {} if self.apply else files)
+                if self.apply and any(pid and pid_state(pid) != "dead" for _, pid in files.values()):
+                    raise Keep("scratch pid reused")
+
+        self.counts["clones_removed"] += resources.remove_clone(
+            self.loc, repo, root, refs[3], removed, self.apply, refs[4], check_workers=check_workers)
+
+    def finish(self, finished):
+        for repo in sorted({self.prepared[k][0] for k in finished} - {""}):
+            keys = {k for k in self.led if k.casefold().startswith(repo.casefold() + "#")}
+            if not keys.issubset(finished):
+                self.lines.append(f"cleanup keep-clone {repo} other ledger items")
+                continue
+            try:
+                self.remove_clone(repo, keys)
+            except (Keep, OSError, TypeError, ValueError) as exc:
+                finished.difference_update(keys)
+                self.failed(repo, exc)
+        updated, removed = prune_pending(self.pending, finished)
+        if self.apply and removed:
+            factory_config.save_json(self.pending_path, updated)
+        self.counts["pending_purged"] = removed
+        if self.apply and finished:
+            factory_config.save_json(self.loc["ledger"], {k: v for k, v in self.led.items() if k not in finished})
+        self.counts["ledger_purged"] = len(finished)
+
+
 def plan(loc, cfg, apply=False):
     """Prepare without holding up the tick. Revalidate under its lock before writes."""
-    counts = dict.fromkeys(("logs_purged", "ledger_purged", "pending_purged", "files_removed",
-                            "worktrees_removed", "clones_removed", "branches_local",
-                            "branches_remote", "blocked", "kept"), 0)
-    lines = []
-    result = {"counts": counts, "lines": lines}
-
-    def failed(key, exc):
-        blocked = not isinstance(exc, Keep) or isinstance(exc, Blocked)
-        counts["blocked" if blocked else "kept"] += 1
-        reason = str(exc) if isinstance(exc, Keep) else type(exc).__name__
-        lines.append(f"cleanup {'blocked' if blocked else 'keep'} {key} {reason}")
-
+    cleanup = _Cleanup(loc, cfg, apply)
     if apply and not authorized(loc):
-        failed("apply", Blocked("daily/orchestrator authority required"))
-        return result
-    try:
-        days = retention_days(cfg)
-        kept, dropped = purge_log(loc["progress"], days, apply)
-        counts["logs_purged"] = dropped
-        lines.append(f"cleanup log-retention days={days:g} kept={kept} purged={dropped}")
-        pending_path = Path(loc["state"], "pending.json")
-        led, pending = _read(loc["ledger"]), _read(pending_path)
-        if not all(isinstance(e, dict) for e in led.values()):
-            raise Blocked("invalid ledger")
-        prepared = {}
-        for key in sorted(led):
-            try:
-                prepared[key] = _prepare(loc, cfg, key, led, pending)
-            except resources.Quarantined as exc:
-                # Recovery is a separate, restore-only pass. Never adopt an
-                # occupied slot as a deletion candidate, even after a crash.
-                if apply:
-                    with factory_config.file_lock(Path(loc["state"], "scan.lock")):
-                        if led != _read(loc["ledger"]) or pending != _read(pending_path):
-                            raise Blocked("scan state changed during recovery")
-                        eligible(key, led[key], led, pending)
-                        resources.recover_clone(loc, split_key(key)[0])
-                        lines.append(f"cleanup restored {key} interrupted quarantine; retry next run")
-                failed(key, exc)
-            except (Keep, OSError, TypeError, ValueError) as exc:
-                failed(key, exc)
-        if not prepared:
-            return result
-        lock = factory_config.file_lock(Path(loc["state"], "scan.lock")) if apply else nullcontext()
-        with lock:
-            if apply and (led != _read(loc["ledger"]) or pending != _read(pending_path)):
-                raise Blocked("scan state changed; retry next run")
-            finished = set()
-            for key, candidate in prepared.items():
-                try:
+        cleanup.failed("apply", Blocked("daily/orchestrator authority required"))
+    else:
+        try:
+            days = retention_days(cfg)
+            kept, dropped = purge_log(loc["progress"], days, apply)
+            cleanup.counts["logs_purged"] = dropped
+            cleanup.lines.append(f"cleanup log-retention days={days:g} kept={kept} purged={dropped}")
+            cleanup.prepare()
+            if cleanup.prepared:
+                with cleanup.lock():
                     if apply:
-                        # Re-probe pids, labels, pending work, paths, PR and OIDs;
-                        # never execute a stale preview after waiting for the lock.
-                        if candidate != _prepare(loc, cfg, key, led, pending):
-                            raise Blocked("item evidence changed")
-                    _execute(candidate, counts, apply, loc, key, led[key], pending)
-                    finished.add(key)
-                except (Keep, OSError, TypeError, ValueError) as exc:
-                    failed(key, exc)
-            for repo in sorted({prepared[k][0] for k in finished} - {""}):
-                keys = {k for k in led if k.casefold().startswith(repo.casefold() + "#")}
-                if not keys <= finished:
-                    lines.append(f"cleanup keep-clone {repo} other ledger items")
-                    continue
-                _, root, _, _, _, _, refs = prepared[min(keys)]
-                removed = [(prepared[k][3], prepared[k][6][0]) for k in keys]
-
-                def check_workers():
-                    # The final remote reads and quarantine can take minutes.
-                    # No scratch may reappear, even for an already cleaned key.
-                    for key in keys:
-                        files = prepared[key][5]
-                        _check_activity(loc, key, led[key], pending, {} if apply else files)
-                        if apply and any(pid and pid_state(pid) != "dead" for _, pid in files.values()):
-                            raise Keep("scratch pid reused")
-
-                try:
-                    counts["clones_removed"] += resources.remove_clone(
-                        loc, repo, root, refs[3], removed, apply, refs[4], check_workers=check_workers)
-                except (Keep, OSError, TypeError, ValueError) as exc:
-                    finished.difference_update(keys)
-                    failed(repo, exc)
-            updated, removed = prune_pending(pending, finished)
-            if apply and removed:
-                factory_config.save_json(pending_path, updated)
-            counts["pending_purged"] = removed
-            if apply and finished:
-                factory_config.save_json(loc["ledger"], {k: v for k, v in led.items() if k not in finished})
-            counts["ledger_purged"] = len(finished)
-    except (Keep, OSError, TypeError, ValueError, OverflowError) as exc:
-        failed("state", exc)
-    return result
+                        cleanup.check_snapshot("scan state changed; retry next run")
+                    cleanup.finish(cleanup.dispose_items())
+        except (Keep, OSError, TypeError, ValueError, OverflowError) as exc:
+            cleanup.failed("state", exc)
+    return {"counts": cleanup.counts, "lines": cleanup.lines}
 
 
 def cleanup_event(counts, mode):
@@ -472,3 +525,15 @@ def cleanup_event(counts, mode):
             "status": "blocked" if counts.get("blocked") else "ok",
             "note": f"mode={mode} " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())),
             "actions": [f"cleanup:{k}={v}" for k, v in sorted(counts.items()) if v]}
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Preview reviewed, terminal-item cleanup only.")
+    parser.add_argument("--cleanup", choices=["dry"], required=True)
+    parser.parse_args()
+    _, config = factory_config.find_config(__file__)
+    preview = plan(resolve(config), config)
+    print(*preview["lines"], sep="\n")
+    sys.exit(int(bool(preview["counts"]["blocked"])))

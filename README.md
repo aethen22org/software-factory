@@ -27,6 +27,7 @@ for how the scanner handles a failed or uncertain run.
 ## Operating the factory
 
 - [Set up the profile and scheduled jobs](docs/SETUP-MANUAL.md).
+- [Run the private Docker CI pilot](docs/LOCAL-CI.md) and [try the isolated Hermes reviewer](docs/HERMES-PILOT.md).
 - [Bootstrap labels and use operator commands](docs/HOWTO.md).
 - [Review the configuration and cleanup rules](skills/software-factory/references/control-plane.md).
 - Run the offline suite with `python -m unittest discover -s tests` from this checkout.

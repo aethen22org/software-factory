@@ -18,31 +18,63 @@ acceptance, in every module: a config must declare owners or gate_owner.
 
 Stdlib only: yaml is not guaranteed in the interpreter that runs cron scripts.
 """
+import base64
+import hashlib
 import json
 import ntpath
 import os
+import re
 import tempfile
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
 MARKER_NAME = "factory-config.yaml"
+CONFIG_NAME = "config.yaml"
 
 # Only these per-item Markdown files belong to _post_comment and daily cleanup.
 COMMENT_SUFFIXES = ("merge-evidence", "forge-ping", "review-turns-ping")
 
 
+def _acquire(lock, wait):
+    if os.name == "nt":
+        import msvcrt
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+        except PermissionError as exc:
+            if wait:
+                raise
+            # The Windows CRT reports a conflicting non-blocking byte lock as EACCES.
+            raise BlockingIOError("lock busy") from exc
+    else:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+
+
+def _acquire_until(lock, deadline):
+    while True:
+        try:
+            _acquire(lock, False)
+            return
+        except OSError as exc:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.2, remaining))
+                if time.monotonic() < deadline:
+                    continue
+            raise BlockingIOError(f"timed out waiting for {lock.name}") from exc
+
+
 @contextmanager
-def file_lock(path, *, wait=False):
-    """Lock a stable sidecar, not the file that an atomic replace retires."""
+def file_lock(path, *, wait=False, timeout=None):
+    """Lock a stable sidecar. A timeout overrides wait and bounds non-blocking retries."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "a+b") as lock:
         lock.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+        if timeout is None:
+            _acquire(lock, wait)
         else:
-            import fcntl
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            _acquire_until(lock, time.monotonic() + timeout)
         yield
 
 
@@ -63,6 +95,30 @@ def worker_login(cfg):
     return cfg.get("worker_login", cfg.get("gate_owner", "aethen22"))
 
 
+def ci_workflow_pin(cfg, repo):
+    """Only the control plane can enroll a repository or approve a new quality workflow."""
+    repos = cfg.get("ci_repositories", {})
+    if not isinstance(repos, dict):
+        raise ValueError("ci_repositories must map owner/repo to a workflow SHA256")
+    pins = [pin for name, pin in repos.items() if name.casefold() == repo.casefold()]
+    if not pins:
+        return None
+    if len(pins) != 1 or not isinstance(pins[0], str) or not re.fullmatch("[0-9a-f]{64}", pins[0]):
+        raise ValueError("invalid or ambiguous workflow SHA256 in ci_repositories")
+    return pins[0]
+
+
+def verify_ci_workflow(content, pin):
+    """Check GitHub's Contents response for the raw workflow bytes at the PR head."""
+    if (not isinstance(content, dict) or content.get("type") != "file"
+            or content.get("path") != ".github/workflows/quality.yml"
+            or content.get("encoding") != "base64" or not isinstance(content.get("content"), str)):
+        raise ValueError("unreadable CI workflow")
+    raw = base64.b64decode(content["content"].replace("\n", ""), validate=True)
+    if hashlib.sha256(raw).hexdigest() != pin:
+        raise ValueError("unapproved CI workflow")
+
+
 def valid_duration(value):
     """Validate self-reported elapsed seconds, never a worker's runtime."""
     try:
@@ -74,9 +130,8 @@ def valid_duration(value):
 def append_progress(path, text):
     # Open only after acquiring the lock: even an appender queued during rotation
     # must write to the replacement, not to an unlinked old inode.
-    with file_lock(os.fspath(path) + ".lock", wait=True):
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(text)
+    with file_lock(os.fspath(path) + ".lock", wait=True), open(path, "a", encoding="utf-8") as fh:
+        fh.write(text)
 
 
 @contextmanager
@@ -193,13 +248,36 @@ def _scalar(value):
     return int(value) if value.isdigit() else value
 
 
-def parse_config_text(text):
-    """The same stdlib YAML subset for working files, live settings and Git blobs.
+def _literal_block(lines, i, indent, strip_newline):
+    block = []
+    margin = None
+    while i < len(lines):
+        raw = lines[i]
+        if raw.strip():
+            depth = len(raw) - len(raw.lstrip())
+            if depth <= indent:
+                break
+            margin = margin or depth
+        block.append(raw[margin:] if raw.strip() else "")
+        i += 1
+    return "\n".join(block).rstrip("\n") + ("" if strip_newline else "\n"), i
 
-    Tokenize literal blocks before discarding comments/blank lines. Support both
-    indented sequences and the indentless sequences emitted by YAML dumpers.
-    """
-    lines = text.splitlines()
+
+def _mapping_value(key, value):
+    if not value or value.startswith("#"):
+        return None
+    try:
+        return _scalar(value)
+    except ValueError as exc:
+        raise ValueError(f"{key}: {exc}") from exc
+
+
+def _sequence_scalar(item):
+    return item.startswith(("'", '"')) or (": " not in item and not item.endswith(":"))
+
+
+def _config_tokens(lines):
+    """Preserve comments and blank lines inside literal blocks."""
     tokens = []
     i = 0
     while i < len(lines):
@@ -211,7 +289,7 @@ def parse_config_text(text):
         indent = len(line) - len(line.lstrip())
         if body.startswith("- "):
             item = body[2:].strip()
-            if (": " not in item and not item.endswith(":")) or item.startswith(("'", '"')):
+            if _sequence_scalar(item):
                 tokens.append((indent, None, _scalar(item)))
                 continue
             tokens.append((indent, None, None))
@@ -222,22 +300,25 @@ def parse_config_text(text):
             raise ValueError("expected a mapping entry")
         value = value.strip()
         if value.partition(" #")[0].rstrip() in ("|", "|-"):
-            block = []
-            margin = None
-            while i < len(lines):
-                raw = lines[i]
-                if raw.strip():
-                    depth = len(raw) - len(raw.lstrip())
-                    if depth <= indent:
-                        break
-                    margin = margin or depth
-                block.append(raw[margin:] if raw.strip() else "")
-                i += 1
-            value = "\n".join(block).rstrip("\n") + ("" if value.startswith("|-") else "\n")
+            value, i = _literal_block(lines, i, indent, value.startswith("|-"))
         else:
-            value = _scalar(value) if value and not value.startswith("#") else None
+            value = _mapping_value(key, value)
         tokens.append((indent, key.strip(), value))
+    return tokens
 
+
+def _child_container(tokens, i, indent, key):
+    if key is not None and i + 1 < len(tokens):
+        depth, next_key, _ = tokens[i + 1]
+        if next_key is None and depth >= indent:
+            # Keep an indentless sequence on the stack for its same-depth items.
+            return indent - int(depth == indent), []
+    return indent, {}
+
+
+def parse_config_text(text):
+    """Read the factory YAML subset, including indented and indentless sequences."""
+    tokens = _config_tokens(text.splitlines())
     root = {}
     stack = [(-1, root)]
     for i, (indent, key, value) in enumerate(tokens):
@@ -249,10 +330,8 @@ def parse_config_text(text):
             stack.pop()
             parent = stack[-1][1]
         if value is None:
-            following = tokens[i + 1] if i + 1 < len(tokens) else (-1, None, None)
-            sequence = following[1] is None and following[0] >= indent and key is not None
-            value = [] if sequence else {}
-            stack.append((indent - int(sequence and following[0] == indent), value))
+            depth, value = _child_container(tokens, i, indent, key)
+            stack.append((depth, value))
         if key is None:
             if not isinstance(parent, list):
                 raise ValueError("unexpected sequence entry")
@@ -267,6 +346,16 @@ def is_factory_config(cfg):
     return isinstance(cfg, dict) and ("owners" in cfg or "gate_owner" in cfg)
 
 
+def _config_candidates(script_file, env_cfg):
+    env_repo = os.environ.get("FACTORY_REPO")
+    if env_cfg:
+        yield env_cfg
+    if env_repo:
+        yield os.path.join(env_repo, CONFIG_NAME)
+    yield os.path.join(script_dir(script_file), MARKER_NAME)
+    yield os.path.join(derived_repo_root(script_file), CONFIG_NAME)
+
+
 def find_config(script_file=None):
     """Candidates in precedence order -> (path, cfg). Never fatal on a broken candidate.
 
@@ -278,53 +367,93 @@ def find_config(script_file=None):
     naming that path instead of falling through, so a mistake cannot re-create the defect.
     Nothing qualifies -> FileNotFoundError naming every path tried, in order, with reasons.
     """
-    sdir = script_dir(script_file)
-    derived = derived_repo_root(script_file)
     env_cfg = os.environ.get("FACTORY_CONFIG")
-    env_repo = os.environ.get("FACTORY_REPO")
-    candidates = []
-    if env_cfg:
-        candidates.append(env_cfg)
-    if env_repo:
-        candidates.append(os.path.join(env_repo, "config.yaml"))
-    candidates.append(os.path.join(sdir, MARKER_NAME))
-    candidates.append(os.path.join(derived, "config.yaml"))
-    seen, tried = [], []
-    for cand in candidates:
-        if cand in seen:
-            continue
-        seen.append(cand)
+    tried = []
+    for cand in dict.fromkeys(_config_candidates(script_file, env_cfg)):
         if not os.path.isfile(cand):
             tried.append(cand)
             continue
         try:
             cfg = parse_config(cand)
-        except (UnicodeDecodeError, OSError, ValueError) as e:   # noqa: BLE001
+        except (OSError, ValueError) as e:
             tried.append(f"{cand} (unreadable: {type(e).__name__})")
             if cand == env_cfg:
                 raise FileNotFoundError(f"factory config not found: {cand} (unreadable: "
                                         f"{type(e).__name__})") from e
             continue
-        tried.append(f"{cand} (not a factory config: no owners/gate_owner)")
-        if cand == env_cfg and not is_factory_config(cfg):
-            raise FileNotFoundError(f"factory config not found: FACTORY_CONFIG override "
-                                    f"{cand} declares neither owners nor gate_owner")
         if is_factory_config(cfg):
             return cand, cfg
+        if cand == env_cfg:
+            raise FileNotFoundError(f"factory config not found: FACTORY_CONFIG override "
+                                    f"{cand} declares neither owners nor gate_owner")
+        tried.append(f"{cand} (not a factory config: no owners/gate_owner)")
     raise FileNotFoundError("factory config not found: " + "; ".join(tried))
 
 
 def progress_path(script_file):
     """Resolve the same local log for the stage writer and the daily reader."""
+    _, resolved = resolved_paths(script_file)
+    return (os.environ.get("FACTORY_PROGRESS") or _expand(resolved["paths"].get("progress") or "", resolved)
+            or os.path.join(resolved["repo_root"], "logs", "progress.jsonl"))
+
+
+def resolved_paths(script_file=None):
+    """The control plane roots every artifact writer shares: repo, runs, state, config.
+
+    Precedence matches progress_path: env override -> config paths -> location derived from
+    the script. Stage reports belong to the control plane's runs directory, never a worker's
+    worktree, so cleanup ownership stays single-sourced (#53 review F19).
+    """
     _, cfg = find_config(script_file)
     paths = cfg.get("paths") or {}
     if not isinstance(paths, dict):
         paths = {}
     derived = derived_repo_root(script_file)
-    resolved = {"local_root": directory_path(cfg.get("local_root") or derived)}
+    resolved = {"local_root": directory_path(cfg.get("local_root") or derived), "paths": paths}
     root = os.environ.get("FACTORY_REPO") or _expand(paths.get("repo_root") or "", resolved) or derived
     resolved["repo_root"] = directory_path(root)
     resolved["config"] = (os.environ.get("FACTORY_CONFIG") or _expand(paths.get("config") or "", resolved)
-                          or os.path.join(resolved["repo_root"], "config.yaml"))
-    return (os.environ.get("FACTORY_PROGRESS") or _expand(paths.get("progress") or "", resolved)
-            or os.path.join(resolved["repo_root"], "logs", "progress.jsonl"))
+                          or os.path.join(resolved["repo_root"], CONFIG_NAME))
+    return cfg, resolved
+
+
+def report_root(script_file, resolved):
+    """The directory that owns runs/ and state/ on THIS host.
+
+    A GitHub Actions runner inherits the Windows repo_root from config.yaml and never sets
+    FACTORY_REPO, so the expanded path is a literal drive directory that does not exist there;
+    mkdir would then plant a stray tree inside the checkout. Fall back to the checkout the
+    script lives in. An explicit FACTORY_REPO or env override stays authoritative, and a real
+    control-plane root is never replaced (#53 REPORTPATH53).
+    """
+    root = resolved["repo_root"]
+    if os.environ.get("FACTORY_REPO") or os.path.isdir(root):
+        return root
+    return directory_path(derived_repo_root(script_file))
+
+
+def _child_path(script_file, resolved, env_key, config_key):
+    env = os.environ.get(env_key)
+    if env:
+        return directory_path(env)
+    root = report_root(script_file, resolved)
+    configured = resolved["paths"].get(config_key)
+    if configured:
+        return directory_path(_expand(configured, {**resolved, "repo_root": root}))
+    return directory_path(os.path.join(root, config_key))
+
+
+def runs_path(script_file):
+    """Where machine reports live: {repo_root}/runs unless config or env says otherwise."""
+    _, resolved = resolved_paths(script_file)
+    return _child_path(script_file, resolved, "FACTORY_RUNS", "runs")
+
+
+def state_path(script_file):
+    """Where the tool inventory lives: {repo_root}/state unless config or env says otherwise.
+
+    Never the caller's cwd: an inventory run from a worker worktree or a runtime copy would
+    leave an unowned state/toolset.json that hygiene never purges (#53 TOOLSTATE53).
+    """
+    _, resolved = resolved_paths(script_file)
+    return _child_path(script_file, resolved, "FACTORY_STATE", "state")

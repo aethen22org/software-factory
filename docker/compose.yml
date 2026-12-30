@@ -1,0 +1,36 @@
+# One unique Compose project per job. The host starts the listener over stdin
+# after readiness checks. No checkout, Docker socket or credentials are mounted.
+x-runner: &runner
+  image: software-factory-ci:local
+  pull_policy: never
+  working_dir: /home/runner
+  user: runner
+  init: true
+  entrypoint: ["sleep", "infinity"]
+  cpus: 4
+  mem_limit: 6g
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  factory-ci: *runner
+
+  factory-sonar:
+    <<: *runner
+    network_mode: service:sonarqube
+    depends_on: [sonarqube]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS --noproxy '*' http://127.0.0.1:9000/api/system/status | jq -e '.status == \"UP\"'"]
+      interval: 4s
+      timeout: 3s
+      retries: 45
+
+  sonarqube:
+    image: docker.io/library/sonarqube:26.12.0.136340-community@sha256:823d10b1fb7b1524c9abd339f13caefbe52a5d1e26f5b3d436099b0aa7e941dc
+    cpus: 4
+    mem_limit: 5g
+    environment:
+      SONAR_WEB_HOST: "127.0.0.1"
+    ulimits:
+      nofile: 131072
+      nproc: 8192

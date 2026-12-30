@@ -9,6 +9,12 @@ For GitHub reads, use gh --jq or --template, or read a saved file with file tool
 Unattended runs block inline Python flags, pipes to Python and temporary parsing
 scripts. Keep redirected output in a worktree-relative path.
 
+Read-back fields: a PR review report exposes `commit_id` and `submitted_at`; `commit_sha`
+and `created_at` return null, so verify a report against the fields that are populated.
+Take the receipt comment id from the paginated comment list or the creation response, since
+the reviews read never returns it, and read the receipt back with the repo-scoped endpoint
+`GET repos/<repo>/issues/comments/<id>`.
+
 Inputs: approved scope, PR head, reviewer report and all current inline threads.
 Check the issue branch and read the complete paginated discussion. An unreadable
 review is not an empty review: stop, report the missing input and log blocked.
@@ -23,8 +29,13 @@ review is not an empty review: stop, report the missing input and log blocked.
 3. Use `gh pr review --comment --body-file` for the PR report, giving each disposition,
    head, tests and outstanding decisions. Start with `Factory adversary: N=<full resulting oid>`
    and `Attempt <attempt>: PR #<number>` on separate lines. Include the shared query's
-   verdicts and push proof or `Factory findings:` alone if clean. After verifying complete
-   delivery, post an issue receipt with those same two lines, the PR report link and
+   verdicts and push proof; include `Factory findings:` if no new findings.
+   For an operator-only prerequisite, use `Factory blocker: <id> <operator-owned prerequisite>`
+   instead of a verdict. Name the prerequisite once, never a secret value, and cite the
+   earlier attempt that measured an unavailable tool rather than probing it again.
+   Verify the bot-marked PR report, log `--status blocked` and stop without a receipt
+   or lock release. Unfinished code work remains `deferred` with `--status fail`.
+   Only after verified delivery, post an issue receipt with those same two lines, the PR report link and
    final bot marker. Verify it
    before releasing only your working lock. On failure omit the receipt, preserve
    work, log and name the blocker; do not claim clean delivery.

@@ -147,7 +147,7 @@ class LedgerAndPendingTest(unittest.TestCase):
             return "", None, None, None, None, {}, None
 
         with mock.patch.object(hygiene, "authorized", return_value=True), \
-             mock.patch.object(hygiene, "pid_state", lambda pid: pid_state), \
+             mock.patch.object(hygiene, "pid_state", return_value=pid_state), \
              mock.patch.object(hygiene, "_prepare", state_only):
             return hygiene.plan(self.l, {"retention_days": 1}, apply=apply)
 
@@ -173,7 +173,7 @@ class LedgerAndPendingTest(unittest.TestCase):
                                                              "merge_sha": "a" * 40, "pid": 7}}))
                 write(l["progress"], json.dumps({"ts": stamp(0), "kind": "tick"}) + "\n")
                 with mock.patch.object(hygiene, "authorized", return_value=True), \
-                     mock.patch.object(hygiene, "pid_state", lambda pid: state):
+                     mock.patch.object(hygiene, "pid_state", return_value=state):
                     result = hygiene.plan(l, {"retention_days": 1}, apply=True)
                 self.assertEqual(result["counts"]["ledger_purged"], 0)
                 self.assertTrue(os.path.isfile(l["ledger"]))
