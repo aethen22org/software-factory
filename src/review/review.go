@@ -33,15 +33,10 @@ func github(args ...string) ([]byte, error) {
 func local(cfg config.Config) command {
 	return func(args ...string) ([]byte, error) {
 		var out bytes.Buffer
-		var err error
-		switch args[0] {
-		case "sync-runtime":
-			err = install.Audit(cfg, &out)
-		case "cleanup":
-			err = cleanup.Execute(cfg, args[2], &out)
-		default:
+		if args[0] != "sync-runtime" {
 			return nil, errors.New("unknown review step")
 		}
+		err := install.Audit(cfg, &out)
 		return out.Bytes(), err
 	}
 }
@@ -52,17 +47,18 @@ func readJSON(gh command, target any, args ...string) bool {
 }
 
 type daily struct {
-	Hours      int                     `json:"window_hours"`
-	Ticks      int                     `json:"ticks"`
-	TickErrors int                     `json:"tick_errors"`
-	Stages     int                     `json:"stages"`
-	Health     map[string]*stageHealth `json:"health"`
-	Stalled    []string                `json:"stalled"`
-	Stalls     []stall                 `json:"stall_evidence"`
-	Errors     []failure               `json:"top_errors"`
-	CI         ciReport                `json:"main_ci"`
-	Drift      driftReport             `json:"drift"`
-	Labels     labelReport             `json:"label_bootstrap"`
+	Hours      int                         `json:"window_hours"`
+	Ticks      int                         `json:"ticks"`
+	TickErrors int                         `json:"tick_errors"`
+	Stages     int                         `json:"stages"`
+	Health     map[string]*stageHealth     `json:"health"`
+	Stalled    []string                    `json:"stalled"`
+	Stalls     []stall                     `json:"stall_evidence"`
+	Errors     []failure                   `json:"top_errors"`
+	CI         ciReport                    `json:"main_ci"`
+	Drift      driftReport                 `json:"drift"`
+	Labels     labelReport                 `json:"label_bootstrap"`
+	Work       map[string]cleanup.Evidence `json:"issue_work,omitempty"`
 }
 
 func cleanupMode(cfg config.Config, requested string) (string, error) {
@@ -116,24 +112,14 @@ func run(cfg config.Config, args []string, w io.Writer, gh, self command, now ti
 	report.Drift = drift(cfg, self, recent, w)
 	report.Labels = labels(cfg, gh, w)
 
-	// Never remove the evidence if publishing the report fails. Explicit
-	// previews are read-only even when the previous report is missing.
-	if *requested != "dry" {
-		file := filepath.Join(filepath.Dir(cfg.Progress), "daily-report.json")
-		if err = config.WriteJSON(file, report); err != nil {
-			return err
+	file := filepath.Join(filepath.Dir(cfg.Progress), "daily-report.json")
+	return cleanup.Review(cfg, mode, w, func(work map[string]cleanup.Evidence) error {
+		report.Work = work
+		if *requested == "dry" {
+			return json.NewEncoder(w).Encode(work)
 		}
-	}
-	if mode == "off" {
-		fmt.Fprintln(w, "cleanup off")
-		return nil
-	}
-	output, err := self("cleanup", "--mode", mode)
-	if err != nil {
-		return fmt.Errorf("cleanup failed: %w", err)
-	}
-	_, err = w.Write(output)
-	return err
+		return config.WriteJSON(file, report)
+	})
 }
 
 // Run executes a review. The daily cron entry point selects FACTORY_DAILY.

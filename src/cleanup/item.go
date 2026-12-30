@@ -15,8 +15,8 @@ type item struct {
 	checkout                           checkout
 }
 type checkout struct {
-	head, branch, id string
-	spec             stamp
+	head, branch, id       string
+	spec, binary, coverage stamp
 }
 
 func (p *plan) registered(it item) error {
@@ -90,6 +90,10 @@ func (p *plan) spec(it item) (string, stamp, error) {
 }
 
 func (p *plan) cleanTree(path, spec string) error {
+	return p.inspectTree(path, spec, nil)
+}
+
+func (p *plan) inspectTree(path, spec string, outputs *checkout) error {
 	index, err := p.git(path, "ls-files", "-v", "--stage", "-z")
 	if err != nil {
 		return err
@@ -98,15 +102,16 @@ func (p *plan) cleanTree(path, spec string) error {
 		if line != "" && (!strings.HasPrefix(line, "H ") || strings.HasPrefix(line, "H 160000 ")) {
 			return keep("index hides local work")
 		}
+		_, name, _ := strings.Cut(line, "\t")
+		if outputs != nil && (name == coverageFile || name == binaryFile) {
+			return keep("tracked factory output")
+		}
 	}
 	status, err := p.git(path, "status", "--porcelain=v1", "-z", "--ignored", "--untracked-files=all", "--ignore-submodules=none")
 	if err != nil {
 		return err
 	}
-	if spec == "" && status == "" || spec != "" && (status == "?? "+spec+"\x00" || status == "!! "+spec+"\x00") {
-		return nil
-	}
-	return keep("uncommitted files")
+	return checkStatus(path, status, spec, outputs)
 }
 func (p *plan) checkout(it item) (checkout, error) {
 	if it.wt == "" {
@@ -131,7 +136,12 @@ func (p *plan) checkout(it item) (checkout, error) {
 	if err != nil {
 		return checkout{}, err
 	}
-	if err = p.cleanTree(it.wt, rel); err != nil {
+	c := checkout{head: tip, branch: branch, id: id, spec: spec}
+	var outputs *checkout
+	if it.num != "" && it.repo == "aethen22org/software-factory" && it.owner == it.root && config.Canonical(it.root) == config.Canonical(p.cfg.Root) {
+		outputs = &c
+	}
+	if err = p.inspectTree(it.wt, rel, outputs); err != nil {
 		return checkout{}, err
 	}
 	if it.owner != it.root {
@@ -139,7 +149,7 @@ func (p *plan) checkout(it item) (checkout, error) {
 			return checkout{}, err
 		}
 	}
-	return checkout{tip, branch, id, spec}, nil
+	return c, nil
 }
 
 func (p *plan) prepare(key string) (item, error) {
@@ -206,8 +216,10 @@ func (p *plan) removeWorktree(key string, it item) error {
 		}
 	}
 	p.counts["worktrees_removed"]++
-	if it.checkout.spec.id != "" {
-		p.counts[filesRemoved]++
+	for _, f := range []stamp{it.checkout.spec, it.checkout.binary, it.checkout.coverage} {
+		if f.id != "" {
+			p.counts[filesRemoved]++
+		}
 	}
 	return nil
 }

@@ -237,3 +237,21 @@ func TestActionsNeedOwnResults(t *testing.T) {
 		})
 	}
 }
+
+func TestTranscriptStats(t *testing.T) {
+	text := strings.Join([]string{
+		"Prompt: private\n$ repeated\n$ repeated",
+		"<think>\n$ repeated\n$ repeated\n</think>",
+		"$ git status 1.2s\n$ git status  0.9s\n$ git status",
+		"$ echo GH_TOKEN=private\n$ echo GH_TOKEN=other",
+		"✗ $ failed\n✗ $ another [BLOCKED: denied]",
+	}, rule)
+	want := TranscriptStats{Incomplete: true, RepeatedCommands: 2, BlockedCommands: 1}
+	if got := InspectTranscript([]byte(text)); got != want {
+		t.Fatal(got)
+	}
+	want.Incomplete, want.Duration, want.ToolCalls = false, 3723, 21
+	if got := InspectTranscript([]byte(text + rule + footerText)); got != want {
+		t.Fatal(got)
+	}
+}
