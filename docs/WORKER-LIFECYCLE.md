@@ -28,12 +28,21 @@ review can dispose of verified finished work.
 Add a specialty after `factory-coding` in its sequence, with a tracked `skills/<name>/SKILL.md`,
 one `sync_surface` prefix and its own `paths` destination. Never install the whole skills tree.
 
-The scan handles transitions, rechecks, forced reruns and orphan/empty retries. For a handoff
-in `state/pending.json` not already in `spawned`, the orchestrator calls
+The scan handles transitions, rechecks, forced reruns and orphan/empty retries. It reports
+each outstanding handoff in the digest as `<key> handoff <action> hold` while any recorded
+process is alive or its state is unknown. The line ends in `ready` when all have exited or
+no PID was recorded. The last process exiting changes `hold` to `ready`, waking the
+orchestrator even when GitHub is unchanged. Repeated scans keep the same line.
+
+For a handoff in `state/pending.json` not already in `spawned`, the orchestrator calls
 `python scripts/factory-scan.py --launch-pending '<key>' '<action>'` with the exact pair.
-This rechecks the request before taking a lock. Never compose another prompt or start a
-second child. Every launch verifies installed bytes against the merged factory default,
-renders the shared `factory-worker` template with run data and passes `-s software-factory`
+Only this one-shot command waits for the scan lock (`handoff_lock_wait_seconds`, default 10,
+maximum 120 seconds). Under that lock it rechecks the request, attempt and process tree before
+launching. A cached `ready` never authorizes a launch. Periodic scans do not wait.
+
+Never compose another prompt or start a second child. Every launch verifies installed
+bytes against the merged factory default, renders the shared `factory-worker` template
+with run data and passes `-s software-factory`
 then separate `-s <role>` arguments in order. Only successful launches record role names on
 `kind=spawn` and spend an attempt. A failed launch rolls back only a newly acquired lock;
 existing retry locks stay. Report missing or stale skills to the orchestrator; never self-install.

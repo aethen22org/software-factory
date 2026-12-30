@@ -209,7 +209,7 @@ class WorkerSkillsTest(unittest.TestCase):
                                  "created_at": "2026-12-24T09:00:00Z", "user": {"login": "Aethen22"}}]
                 elif not card:
                     comments = receipts()[:1 if stage == "review" else 2]
-                    led[KEY] = review_entry()
+                    led[KEY] = review_entry(windows_pids=[101])
                     for downstream in (("review", "adversary") if stage == "review" else ("adversary",)):
                         led[KEY]["review_runs"].pop(downstream)
                         led[KEY].pop(downstream + "_attempt")
@@ -258,6 +258,14 @@ class WorkerSkillsTest(unittest.TestCase):
                                 pr["reviews"] = []
                                 self.assertFalse(launch()[0])
                                 pr["reviews"] = OPEN["reviews"]
+                            with patch.object(scan, "probe_pid", return_value=(scan.PROBE_ALIVE, "running")), \
+                                    patch.object(scan, "remove_label") as remove:
+                                lines, _ = scan.scan_issues(cfg, [REPO], scan.load_ledger())
+                                self.assertIn(f"{key} handoff {action} hold", lines)
+                                self.assertEqual(launch(), (False, "worker process live/unknown; spawn suppressed"))
+                                self.assertFalse(self.calls)
+                                remove.assert_not_called()
+                                self.assertEqual(path.read_text(encoding="utf-8"), original)
                     self.lock.assert_not_called()
                     ok, msg = launch()
                     self.assertTrue(ok, msg)

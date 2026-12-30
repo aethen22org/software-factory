@@ -195,10 +195,12 @@ TRANSITION_SPAWNS = ("start-triage", "kickoff->triage", "approve-triage->spec",
                      "approve-spec->coding", "adversary-delivered->recheck-review")
 
 PROBE_ALIVE, PROBE_DEAD, PROBE_UNKNOWN = "alive", "dead", "unknown"
+HANDOFF_HOLD, HANDOFF_READY = "hold", "ready"
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 ERROR_INVALID_PARAMETER = 87
 
 _LIVENESS_CHANGED = []   # keys whose pid_state changed this tick (stderr + ledger only)
+_HANDOFF_CHANGED = []    # persist handoff verdicts even on a tick with no launches
 _REWRITE_CHANGED = set()  # persist a refusal even if the escalation write fails
 
 
@@ -726,6 +728,27 @@ def _candidate_pids(entry, stage):
     return list(dict.fromkeys(p for p in pids if p is not None))
 
 
+def _handoff_verdict(entry):
+    """Report readiness only. A launch still rechecks the whole tree under the scan lock."""
+    try:
+        states = [probe_pid(pid)[0] for pid in _candidate_pids(entry, "")]
+        return HANDOFF_READY if all(state == PROBE_DEAD for state in states) else HANDOFF_HOLD
+    except Exception:  # malformed process records or a failed probe are not evidence of exit
+        return HANDOFF_HOLD
+
+
+def _handoff_line(key, action, entry, led):
+    verdict = _handoff_verdict(entry)
+    if entry.get("handoff_state") != verdict:
+        entry["handoff_state"] = verdict
+        _HANDOFF_CHANGED.append(key)
+        log_progress({"kind": "handoff", "item": key, "stage": stage_from_action(action),
+                      "state": verdict, "worker": "none"})
+        print(f"HANDOFF {key} {action} {verdict}", file=sys.stderr)
+        led[key] = entry
+    return f"{key} handoff {action} {verdict}"
+
+
 def _duplicate_attempts(entry, stage, states=None):
     """Attempts whose recorded pid survived the probe. >=2 means two DISTINCT processes
     really are running the same stage; 1 is normal even with three pids in the tree.
@@ -1050,6 +1073,8 @@ def scan_issues(cfg, repos, led):
                         led[key] = entry
 
             lines.append(f"{key} {phase} {action}")
+            if action in HANDOFFS:
+                lines.append(_handoff_line(key, action, entry, led))
             if action != "none":
                 operator = None
                 if action == "start-triage":
@@ -1131,9 +1156,11 @@ def scan_projects(cfg, led):
             title = ((item.get("content") or {}).get("title") or "").strip()
             lines.append(f"{key} {phase} {itype}")
             if itype == "DRAFT_ISSUE" and phase == "queued" and _is_operator(creator, operators):
+                action = "triage-new-repo"
+                lines.append(_handoff_line(key, action, led.get(key, {"card_status": status}), led))
                 work.append({"key": key, "project": f"{org}/{n}", "card": cid,
                              "operator": {"actor": creator, "ts": item.get("createdAt")},
-                             "title": title, "action": "triage-new-repo"})
+                             "title": title, "action": action})
     return lines, work
 
 
@@ -3422,6 +3449,7 @@ def _revision_state(led):
 
 
 def main():
+    _HANDOFF_CHANGED.clear()
     cfg, _paths = resolve_locations()
     led = load_ledger()
     revisions = _revision_state(led)
@@ -3496,7 +3524,7 @@ def main():
         closed.pop(result["key"], None)  # persist the landing tip for at least one tick
     popped = purge_closed(cfg, led, closed)
     pending["popped"] = popped
-    if (spawned or merges or popped or _LIVENESS_CHANGED or _REWRITE_CHANGED
+    if (spawned or merges or popped or _LIVENESS_CHANGED or _HANDOFF_CHANGED or _REWRITE_CHANGED
             or revisions != _revision_state(led)):
         save_ledger(led)
     os.makedirs(STATE, exist_ok=True)
@@ -3508,6 +3536,17 @@ def main():
         "errors": sum(1 for l in digest if l.startswith("SCAN-ERROR")),
         "digest_sha": hashlib.sha1("\n".join(digest).encode("utf-8")).hexdigest()[:12],
     })
+
+
+def _handoff_lock_wait(cfg):
+    value = (cfg or {}).get("handoff_lock_wait_seconds")
+    if isinstance(value, bool):
+        return 10
+    try:
+        seconds = value if isinstance(value, int) else float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 10
+    return min(seconds, 120) if seconds >= 0 else 10
 
 
 def cli(args):
@@ -3539,8 +3578,10 @@ def cli(args):
                      and _draft_matches(Path.cwd(), args[1], body)) else 1
     cfg, _ = resolve_locations()
     os.makedirs(STATE, exist_ok=True)
-    with factory_config.file_lock(Path(STATE, "scan.lock")):
-        if args[:1] == ["--launch-pending"]:
+    launching = args[:1] == ["--launch-pending"]
+    timeout = _handoff_lock_wait(cfg) if launching else None
+    with factory_config.file_lock(Path(STATE, "scan.lock"), timeout=timeout):
+        if launching:
             if len(args) != 3:
                 raise ValueError("expected --launch-pending KEY ACTION")
             ok, msg = launch_pending(cfg, *args[1:])
