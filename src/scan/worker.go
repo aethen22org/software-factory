@@ -178,6 +178,19 @@ func (i *issue) guidance() string {
 	}
 	return ""
 }
+
+// A CI repair and its retries share the original failed revision. Ordinary
+// coding starts without a PR, and verification-only work uses verify_head.
+func (i *issue) failedHead(job row) string {
+	if job["action"] == fixCI {
+		return str(job["head"])
+	}
+	if isRetry(str(job["action"])) {
+		return str(i.entry["spawn_head"])
+	}
+	return ""
+}
+
 func (i *issue) context(job row, w worker, stage string) row {
 	ctx := row{}
 	for _, key := range []string{"project", "card", "title", "pr", "head", "approved_scope", "artifacts", "repair", "thread_ids"} {
@@ -193,6 +206,9 @@ func (i *issue) context(job row, w worker, stage string) row {
 		return ctx
 	}
 	ctx["branch"], ctx["ci_quality"] = i.branch(), i.enrolled()
+	if failed := i.failedHead(job); stage == "coding" && failed != "" {
+		ctx["ci_failed_head"] = failed
+	}
 	if job["action"] == refreshCoding {
 		delete(ctx, "repair")
 		ctx[verifyHead] = job["head"]
@@ -372,6 +388,7 @@ func (i *issue) record(job row, w worker, name string, n, pid int, started, head
 		entry["spec_local"] = true
 	}
 	if stage == "coding" {
+		head = i.failedHead(job)
 		delete(entry, "review_runs")
 		delete(entry, "pr")
 	}

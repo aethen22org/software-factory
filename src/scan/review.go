@@ -92,10 +92,23 @@ func (i *issue) qualify() error {
 		return nil
 	}
 	if err := i.quality(stageFor(i.action)); err != nil {
-		i.action = none
+		if errors.Is(err, checks.ErrFailed) && i.canFixCI() {
+			i.action = fixCI
+		} else {
+			i.action = none
+		}
 	}
 	return nil
 }
+
+// Only a delivered coding attempt may return to coding. A worker that
+// re-reports its unchanged failing head must not launch itself in a loop.
+func (i *issue) canFixCI() bool {
+	return i.action == toReview && i.phase == "review" && i.pr.data["mergeable"] == "MERGEABLE" &&
+		i.approved["merge"] != true && !slices.Contains(i.labels, i.gates()["merge"]) &&
+		i.entry["spawn_head"] != i.pr.head && str(i.entry["lock"]) == "" && i.free(i.entry)
+}
+
 func (i *issue) delivered(stage string) (bool, error) {
 	switch stage {
 	case "triage":
@@ -176,6 +189,9 @@ func (i *issue) review(readOnly bool) error {
 	}
 	if next := i.nextReview(); next != "" {
 		i.action = next
+		if !readOnly && next == toReview {
+			return i.reconcileCoding()
+		}
 		return nil
 	}
 	return i.reviewReady(readOnly)

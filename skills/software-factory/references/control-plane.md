@@ -151,7 +151,8 @@ verbatim so a multi-word stage never collapses to `review` (#23 C5).
 | `await-triage-approval` + operator comment `factory: revise triage: <notes>` | `revise-triage` |
 | `await-spec-approval` + your `factory:approve-spec` | `approve-spec->coding` |
 | `await-spec-approval` + operator comment `factory: revise spec: <notes>` | `revise-spec` |
-| `review` + delivered coding or review | pending `coding-delivered->review` or `review-delivered->adversary` |
+| `review` + coding receipt and verified CI failure on the current head | automatic `ci-failed->coding` on the same PR |
+| `review` + qualified coding or review delivery | pending `coding-delivered->review` or `review-delivered->adversary` |
 | `review` or merge preflight + `CONFLICTING` / `DIRTY` | `repair-required`; see [repair](repair.md). No readiness or automated rewrite. |
 | `await-merge` + your `factory:approve-merge` (actor-verified) or the exact comment | `approve-merge->merge` — reachable because `ready-to-merge` outranks `factory:review`/`factory:coding` |
 | `review` + adversary delivered + 0 open threads + `MERGEABLE`/`CLEAN` | `none`; the tick adds `factory:ready-to-merge` once (#23 C4) |

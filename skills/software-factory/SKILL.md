@@ -147,7 +147,9 @@ With the five quality policy files installed, the previous ten-entry baseline be
 and exits. CI runs the toolchain. The scanner verifies the pinned workflow and successful
 `quality / factory-quality` job on this exact PR head before review, readiness and landing. A
 `waiting-for-ci` or `ci-blocked` item must not spawn another worker to poll CI.
-An operator can rerun CI or request a scoped coding repair. Preserve human approvals.
+Before review, a verified failed workflow and matching failed aggregate return the
+existing PR to coding automatically (`ci-failed->coding`). Require fresh delivery,
+CI and reviews for the new head. Preserve human approvals.
 
 For other repositories coding runs the toolchain. The scanner verifies
 the exact head's quality receipt at readiness and again before landing; no receipt is approval.
