@@ -1,0 +1,204 @@
+package review
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"software-factory/config"
+)
+
+func readReport(t *testing.T, cfg config.Config) daily {
+	t.Helper()
+	var report daily
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(cfg.Progress), "daily-report.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	return report
+}
+
+const auditText = "DRIFT none\nASSERT-DRIFT runtime/cron-tick.yaml enabled\nUSER-PATHS {\"scripts/owner\":[\"scripts/owner/a\",\"scripts/owner/b\"]}\nUSER-CONFIG scripts/owner files=2\nDRIFT-DETAIL skills/x drift\nunfiltered private diagnostic\n"
+
+func TestDailyHealth(t *testing.T) {
+	f := setup(t)
+	f.cfg.Raw["stage_skills"] = obj{"coding": []any{"factory-coding"}, "review": []any{"../invalid"}}
+	f.cfg.Raw["assert_surface"] = obj{"runtime/cron-tick.yaml": "live_jobs"}
+	f.cfg.Raw["cleanup_mode"] = "apply"
+	t.Setenv("FACTORY_DAILY", "")
+	var log strings.Builder
+	log.WriteString("malformed\n{}\n")
+	write := func(row obj) {
+		if row["ts"] == nil {
+			row["ts"] = nowTime
+		}
+		raw, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintln(&log, string(raw))
+	}
+	write(obj{"kind": "tick", "ts": "2026-01-16T08:00:00", "actionable": 2, "errors": 1})
+	write(obj{"kind": "proposal", "item": "org/example#1", "note": "check labels"})
+	write(obj{"kind": "drift", "file": "scripts/owner/a", "decision": "keep-runtime"})
+	write(obj{"kind": "drift", "file": "runtime/cron-tick.yaml", "decision": "pending"})
+	write(obj{"kind": "spawn", "ts": oldTime, "item": "org/x#2", "stage": "coding", "attempt": 1, "skills": []string{"factory-coding", "sql"}, "status": "ok"})
+	for _, n := range []any{true, "1", json.RawMessage("1.0"), 2} {
+		write(obj{"kind": "worker-summary", "item": "org/x#2", "stage": "coding", "attempt": n, "duration_s": 17})
+	}
+	for _, n := range []any{0, 86401, 13776, 3} {
+		write(obj{"kind": "worker-summary", "ts": oldTime, "item": "org/x#2", "stage": "coding", "attempt": 1, "duration_s": n})
+	}
+	for n := range 6 {
+		write(obj{"kind": "stage", "item": "org/x#2", "stage": "coding", "attempt": n + 1, "duration_s": []any{0, "12", "NaN", true, nil, -1}[n], "error": "tests failed", "worker": "codex", "status": "fail"})
+	}
+	write(obj{"kind": "stage", "item": "org/x#2", "stage": "review", "attempt": 1, "duration_s": 0, "status": "skipped"})
+	write(obj{"kind": "worker-summary", "item": "org/x#2", "stage": "review", "attempt": 1, "duration_s": 42})
+	write(obj{"kind": "stage", "item": "org/x#2", "stage": "review", "status": "escalated"})
+	write(obj{"kind": "stage", "stage": "review", "ts": "invalid"})
+	if err := os.WriteFile(f.cfg.Progress, []byte(log.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	self := func(args ...string) ([]byte, error) {
+		if !slices.Equal(args, []string{"sync-runtime", "--check", "--user-paths"}) {
+			t.Fatalf("unexpected command %v", args)
+		}
+		return []byte(auditText), nil
+	}
+	if err := run(f.cfg, nil, &out, f.gh, self, now); err != nil {
+		t.Fatal(err)
+	}
+	r := readReport(t, f.cfg)
+	if r.Hours != 24 || r.Ticks != 1 || r.Stages != 8 || r.CI.Status != "passed" || r.Drift.Pending != 1 || r.Drift.Paths != 1 || r.Drift.Roots != 1 || len(r.Drift.Files) != 3 {
+		t.Fatal(r)
+	}
+	c := r.Health["coding"]
+	if c.N != 6 || c.Fail != 6 || c.Avg != 6894 || len(c.Skills) != 2 || c.Skills[0].Source != "candidate" || c.Skills[0].Count != 5 || c.Skills[1].Source != "observed" || c.Skills[1].Paths[1] != "skills/sql/SKILL.md" {
+		t.Fatal(c)
+	}
+	if h := r.Health["review"]; h.Avg != 0 || h.Escalated != 1 || h.Skills[0].Source != "unknown" {
+		t.Fatal(h)
+	}
+	if !slices.Equal(r.Stalled, []string{"org/x#2/coding"}) || r.Stalls[0].Count != 6 || r.Errors[0].Count != 6 {
+		t.Fatal(r)
+	}
+	for _, marker := range []string{"ticks actionable=1 tick_errors=1", "stage coding n=6 fail=6 escalated=0 avg_s=6894 workers={'codex': 6} CHOKEPOINT:failure-rate CHOKEPOINT:slow", "observed x1 skills/factory-coding/SKILL.md,skills/sql/SKILL.md", "CHOKEPOINT:stalled", "error x6", "proposals filed in window=1", "proposal org/example#1 check labels", "main_ci", "DRIFT none", "cleanup off"} {
+		if !strings.Contains(out.String(), marker) {
+			t.Errorf("missing %q in %s", marker, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "private") {
+		t.Error("raw diagnostics in report")
+	}
+}
+
+func TestLabelBootstrap(t *testing.T) {
+	f := setup(t)
+	f.cfg.Raw["owners"] = obj{"personal": "me", "org": "group"}
+	f.cfg.Raw["working_labels"] = obj{"test": "lock", "coding": "coding"}
+	responses := map[string]string{
+		"repo list me --json nameWithOwner --limit 1000":           `[{"nameWithOwner":"me/a"}]`,
+		"api --paginate --slurp orgs/group/repos?per_page=100":     `[[{"full_name":"group/a"},{"full_name":"group/b"}],[{"full_name":"group/c"}]]`,
+		"api --paginate --slurp repos/me/a/labels?per_page=100":    `[[{"name":"coding"}],[{"name":"lock"}]]`,
+		"api --paginate --slurp repos/group/a/labels?per_page=100": `[[{"name":"coding"}]]`,
+		"api --paginate --slurp repos/group/b/labels?per_page=100": `[null]`,
+		"api --paginate --slurp repos/group/c/labels?per_page=100": `[[{}]]`,
+	}
+	gh := func(args ...string) ([]byte, error) { return []byte(responses[strings.Join(args, " ")]), nil }
+	var out bytes.Buffer
+	r := labels(f.cfg, gh, &out)
+	if r.Repos != 4 || len(r.Gaps) != 1 || r.Gaps["group/a"][0] != "lock" || !slices.Equal(r.Unknown, []string{"group/b", "group/c"}) || strings.Contains(out.String(), "gaps none") {
+		t.Fatal(r)
+	}
+	f.cfg.Raw["working_labels"] = nil
+	if got := labels(f.cfg, gh, io.Discard); len(got.Unknown) != 4 {
+		t.Fatal(got)
+	}
+	f.cfg.Raw["working_labels"] = obj{"test": "lock"}
+	responses["api --paginate --slurp orgs/group/repos?per_page=100"] = "[[]]"
+	out.Reset()
+	if got := labels(f.cfg, gh, &out); got.Repos != 1 || !strings.Contains(out.String(), "gaps none") {
+		t.Fatal(out.String())
+	}
+	if got := labels(f.cfg, f.gh, io.Discard); len(got.Unknown) != 2 {
+		t.Fatal(got)
+	}
+}
+
+func TestDriftAnswers(t *testing.T) {
+	f := setup(t)
+	self := func(args ...string) ([]byte, error) { return []byte(auditText), nil }
+	events := []event{
+		{Kind: "drift", File: "runtime/cron-tick.yaml", Decision: "keep-runtime"},
+		{Kind: "drift", File: "scripts/owner", Decision: "keep-runtime"},
+		{Kind: "drift", File: "scripts/owner/c"},
+		{Kind: "drift", File: "scripts/other", UserPaths: []string{"scripts/other/item"}},
+		{Kind: "drift", File: "scripts/old"},
+		{Kind: "drift", File: "runtime/extra.yaml", RuntimeState: "ASSERT-MISSING"},
+	}
+	r := drift(f.cfg, self, events, io.Discard)
+	if r.Pending != 1 || r.Roots != 2 || r.Paths != 2 || len(r.Files) != 7 {
+		t.Fatal(r)
+	}
+	bad := func(args ...string) ([]byte, error) { return []byte("USER-PATHS invalid\n"), nil }
+	if drift(f.cfg, bad, nil, io.Discard).Failed == "" || drift(f.cfg, f.gh, nil, io.Discard).Failed == "" {
+		t.Error("missing failure")
+	}
+}
+
+func TestPublishBeforeCleanup(t *testing.T) {
+	t.Setenv("GITHUB_ACTIONS", "")
+	f := setup(t)
+	f.cfg.Raw["cleanup_mode"] = "apply"
+	t.Setenv("FACTORY_DAILY", "1")
+	t.Setenv("FACTORY_STAGE_WORKER", "")
+	mode := ""
+	self := func(args ...string) ([]byte, error) {
+		if args[0] == "sync-runtime" {
+			return nil, errors.New("audit unavailable")
+		}
+		mode = args[2]
+		if mode == "apply" && readReport(t, f.cfg).Drift.Failed == "" {
+			t.Fatal("expected drift failure")
+		}
+		return []byte("cleanup mode=" + mode), nil
+	}
+	preview := []string{"--cleanup", "dry"}
+	if err := run(f.cfg, preview, io.Discard, f.gh, self, now); err != nil || mode != "dry" {
+		t.Fatal(err, mode)
+	}
+	file := filepath.Join(f.cfg.Root, "daily-report.json")
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatal("preview published report")
+	}
+	if err := run(f.cfg, nil, io.Discard, f.gh, self, now); err != nil || mode != "apply" {
+		t.Fatal(err, mode)
+	}
+	mode = ""
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(file, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(f.cfg, nil, io.Discard, f.gh, self, now); err == nil || mode != "" {
+		t.Fatal("cleanup after failed publish")
+	}
+	t.Setenv("FACTORY_STAGE_WORKER", "1")
+	for _, args := range [][]string{{"--cleanup", "apply"}, {"--cleanup", "bogus"}, {"--hours", "-2"}, {"--foo"}} {
+		if err := run(f.cfg, args, io.Discard, f.gh, self, now); err == nil {
+			t.Fatal("bad options accepted", args)
+		}
+	}
+}

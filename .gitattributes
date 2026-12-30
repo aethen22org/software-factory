@@ -1,2 +1,4 @@
 .github/workflows/* text eol=lf
 docker/runner/* text eol=lf
+src/* text eol=lf
+src/** text eol=lf

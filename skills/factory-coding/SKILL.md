@@ -16,6 +16,12 @@ existing PR if any, scoped rerun and any configured specialties. Verify the repo
 branch and approved artifact against GitHub. Missing or contradictory approval,
 wrong checkout or unexpected local changes: preserve work and report blocked.
 
+When run data contains `verify_head`, test only the specified existing PR head.
+Skip implementation, commits, pushes and PR updates. Verify the approved scope
+and exact head before and after testing. Follow steps 3 and 4 for fresh quality
+evidence and a new coding receipt. On mismatch or failure, retain the lock,
+report the problem and stop. Never reuse results from the previous head.
+
 1. Implement only the approved spec, restricted further by the assigned scope.
    Follow repository instructions and existing tests. Additional coding skills
    supplement this contract; they do not expand scope or replace it.
@@ -32,7 +38,7 @@ wrong checkout or unexpected local changes: preserve work and report blocked.
    and Sonar to CI. Do not wait, fabricate a quality receipt or claim CI passed.
    The scanner checks the approved workflow before dispatching review.
 
-   For other assignments run the required suites and the trusted factory `python scripts/quality_gate.py
+   For other assignments run the required suites and the trusted factory `factory quality-gate
    --repo-path <target> --head <full pushed oid> --key <repo#issue> --attempt <attempt>`
    for every detected language, never `--only`. Use the approved factory config, not
    a product's config. For LCOV and JaCoCo/Kover use the trusted build's fresh

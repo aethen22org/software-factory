@@ -38,7 +38,7 @@ and log the missing evidence.
    the handoff to coding, so there is no spec commit and no spec push. If the comment write
    fails, keep the local file, log failure and do NOT set `factory:spec-approval`.
 4. Before setting any phase label or releasing the lock, fetch the exact posted comment
-   by ID. Verify its item, author, timestamp and marker. Save the returned body in a worktree-relative file. Redirect that file into `python scripts/factory-scan.py --verify-spec <n>`:
+   by ID. Verify its item, author, timestamp and marker. Save the returned body in a worktree-relative file. Redirect that file into `factory factory-scan --verify-spec <n>`:
    `gh api repos/<repo>/issues/comments/<id> --jq .body` supplies the issue body; for a card
    use the corresponding GraphQL readback. Require both commands to succeed. The verifier
    compares the entire pasted text against the local draft, including every section.

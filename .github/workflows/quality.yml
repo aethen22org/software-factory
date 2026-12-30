@@ -1,4 +1,4 @@
-# Managed by software-factory/scripts/quality_workflow.py
+# Managed by software-factory/bin/factory quality-workflow
 name: Software Factory quality
 on:
   pull_request:
@@ -14,4 +14,4 @@ jobs:
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'schedule' && github.repository == 'aethen22org/software-factory' &&
        github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main')
-    uses: aethen22org/software-factory/.github/workflows/shared-quality.yml@5978e83103aa980af79afbbb7b21146357309a2e
+    uses: aethen22org/software-factory/.github/workflows/shared-quality.yml@fd83f1324a6a7c81aebaf4aaeb500c0ac08b54a4

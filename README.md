@@ -12,7 +12,7 @@ both scopes. An issue from anyone else waits for an operator's acceptance.
 
 | Step | Runtime | Required before advancing |
 |---|---|---|
-| Poll every minute | Python monitor and local Strata | A verified action and no competing worker |
+| Poll every minute | Go monitor and local Strata | A verified action and no competing worker |
 | Triage | Local Strata | Operator approves the proposal |
 | Specification | Local Strata | Operator approves the full text posted to the issue |
 | Coding | GPT-6 Astra | An open pull request and a receipt for its head |
@@ -30,11 +30,32 @@ for how the scanner handles a failed or uncertain run.
 - [Run the private Docker CI pilot](docs/LOCAL-CI.md) and [try the isolated Hermes reviewer](docs/HERMES-PILOT.md).
 - [Bootstrap labels and use operator commands](docs/HOWTO.md).
 - [Review the configuration and cleanup rules](skills/software-factory/references/control-plane.md).
-- Run the offline suite with `python -m unittest discover -s tests` from this checkout.
+
+## Build and test
+
+Use Go 1.26 or newer from the checkout root. On this Windows host the local SDK
+is available at `state/tools/go/bin/go.exe` if `go` is missing from PATH.
+
+```sh
+go -C src run ./cmd/build
+bin/factory version --check
+bin/factory tool-setup --check
+go -C src test -timeout=0 ./...
+python -B -m unittest discover -s tests -t .
+```
+
+The build produces `bin/factory` (`factory.exe` on Windows). Git ignores `bin/`.
+Bump `src/version/VERSION` using MAJOR.MINOR.PATCH for releases. The check compares
+the version and a digest of Go sources and module files with this checkout.
+Rebuild after pulling changes. The installed cron entry points also check freshness.
+
+The Go CLI loads configuration once in `src/config` and passes it to each command.
+Hermes uses small Python adapters in `src/cron` for script discovery and its
+advisory agent API. CI runs both test suites, scanner controls and overall analysis.
 
 Logs, drafts, state and run outputs stay local. The authorized daily review publishes
 its report before applying one-day log retention and cleaning verified finished work.
-Preview with `python scripts/daily-review.py --cleanup dry`.
+Preview with `bin/factory daily-review --cleanup dry`.
 **Upgrading an existing clone** requires the
 [log and draft migration](skills/software-factory/references/control-plane.md#one-time-untrack-migration)
 before pulling the change that untracks these files.

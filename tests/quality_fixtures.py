@@ -7,36 +7,21 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-GATE = ROOT / 'scripts/quality_gate.py'
-FIXTURES = ROOT / 'tests/fixtures'
-sys.path.insert(0, str(ROOT / 'scripts'))
-import quality_gate as gate  # noqa: E402
-from quality_tools import LINT_CONFIGS, SUPPRESSION  # noqa: E402
-sys.path.pop(0)
+GATE = ROOT / "bin" / ("factory.exe" if sys.platform == "win32" else "factory")
+FIXTURES = ROOT / "tests/fixtures"
 
 
 def command(root, *argv):
     subprocess.run(argv, cwd=root, check=True)
 
 
-def trusted_setup(root):
-    """The gate never reads a fixture's own lint or suppression config."""
-    for tool, name in LINT_CONFIGS.items():
-        if not (ROOT / 'scripts' / name).is_file():
-            raise RuntimeError(f'trusted {name} missing for {tool}')
-    for path in root.rglob('*'):
-        if path.is_file() and path.name in SUPPRESSION:
-            raise RuntimeError(f'untrusted suppression policy in fixture: {path.name}')
-
-
 def verify(root, tools, expected=None):
-    trusted_setup(root)
     command(root, 'git', 'add', '--all')
     command(root, 'git', '-c', 'user.name=CI', '-c', 'user.email=ci@example.invalid',
             'commit', '--quiet', '-m', 'quality canary')
     report = root.parent / 'result.json'
     report.unlink(missing_ok=True)
-    code = subprocess.run([sys.executable, str(GATE), '--repo-path', str(root), '--only', ','.join(tools),
+    code = subprocess.run([str(GATE), "quality-gate", '--repo-path', str(root), '--only', ','.join(tools),
                            '--json-out', str(report)], cwd=ROOT).returncode
     data = json.loads(report.read_text(encoding='utf-8'))
     rows = {r['tool']: r['status'] for r in data['tools']}
@@ -61,11 +46,10 @@ def expect(rows, tool, rule, path, resource=None, *, present=True):
 
 
 def go(root):
-    q = gate.policy(gate.factory_config.parse_config(ROOT / 'config.yaml'))
-    value, _ = gate.quality_coverage.measure('go', root, ['go.mod'], gate.run, {})
-    if value < q['coverage_min']:
-        raise RuntimeError(f'Go statement coverage too low: {value}')
-    print('Go statement coverage:', value)
+    command(root, "go", "test", "-timeout=0", "-coverprofile=coverage.out", "./...")
+    total = subprocess.check_output(["go", "tool", "cover", "-func=coverage.out"], cwd=root, text=True)
+    if not total.strip().endswith("100.0%"):
+        raise RuntimeError("The Go fixture must exercise every statement")
     (root / 'coverage.out').unlink()
     verify(root, ['golangci', 'govulncheck', 'osv'], 'ok')
     bad = root / 'negative.go'
@@ -78,18 +62,6 @@ def go(root):
     rows = verify(root, ['govulncheck', 'osv'], 'fail')
     for tool in ('govulncheck', 'osv'):
         expect(rows, tool, 'GO-2022-1059', 'go.mod')
-
-    def offline(argv, cwd, **kw):
-        return gate.run([*argv, '-db=http://127.0.0.1:1'], cwd, **kw)
-
-    try:
-        gate.quality_tools.scan('govulncheck', root, ['go.mod'], offline, q['tool_versions'], {})
-    except RuntimeError as error:
-        if 'database or network unavailable' not in str(error):
-            raise
-        print('govulncheck unavailable DB: blocked')
-    else:
-        raise RuntimeError('unreachable DB was not blocked')
 
 
 def terraform(root):

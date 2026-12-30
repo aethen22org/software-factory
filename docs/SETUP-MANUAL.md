@@ -2,7 +2,7 @@
 
 ## Repository and access
 
-1. Install Git, GitHub CLI, Python and Hermes. Clone the control plane and check
+1. Install Git, GitHub CLI, Go 1.26+, Python and Hermes. Clone the control plane and check
    `local_root` and `paths` in [config.yaml](../config.yaml). When upgrading from
    tracked logs and drafts, use the [one-time migration](../skills/software-factory/references/control-plane.md#one-time-untrack-migration)
    before updating the checkout.
@@ -15,9 +15,9 @@
    environment. Keep the Projects token in `GH_PROJECTS_TOKEN`. Check the
    [six working labels](HOWTO.md#11-working-label-bootstrap-six-locks-before-the-first-tick)
    in every watched repository.
-4. Run `python -m unittest discover -s tests`. Only the post-merge orchestrator
+4. Follow [the build and test steps](../README.md#build-and-test). Only the post-merge orchestrator
    installs the verified remote default using [the sync procedure](HOWTO.md#2-control-plane).
-   Check for drift with `python scripts/sync-runtime.py --check` in that context.
+   Check for drift with `bin/factory sync-runtime --check` in that context.
 
 ## Hermes profile and jobs
 
@@ -39,11 +39,11 @@ with live settings and never registers, enables or changes a job.
 - [Tick](../runtime/cron-tick.yaml) runs every minute on `strata-local` while the
   gateway is running. It never cleans worktrees or branches.
 - [Daily review](../runtime/cron-daily-review.yaml) is defined for 09:00 on
-  `strata-local` and ships paused. Preview `python scripts/daily-review.py --cleanup dry`
+  `strata-local` and ships paused. Preview `bin/factory daily-review --cleanup dry`
   from the control plane before enabling cleanup. Check the proposed items,
-  branches and paths. The scheduled entry point `daily-review-job.py` sets
+  branches and paths. The scheduled entry point `daily-review-job.py` starts the Go CLI, which sets
   `FACTORY_DAILY=1` only in the daily process. Keep that variable out of the
-  shared profile. A manual `daily-review.py` run just publishes the report.
+  shared profile. A manual `bin/factory daily-review` run just publishes the report.
   The explicit preview writes neither the report nor cleanup changes.
 
 The report and log live in `logs/`. The [retention rules](../skills/software-factory/references/control-plane.md#daily-operation)

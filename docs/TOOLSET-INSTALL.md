@@ -1,10 +1,55 @@
-# Windows quality toolset
+# Factory host and CI tools
 
-Only an operator may provision the toolset, interactively, in the primary Windows checkout. No monitor, stage worker, audit, CI task or `sync-runtime.py` installs it. Use a dedicated test host with Git, curl, Docker, the Python launcher, Python 3.12 for the venv and Java 17 on PATH. The factory itself uses only the standard library.
+## Build and check the host CLI
 
-1. From the primary checkout run `python scripts/tool_setup.py --install` and confirm the prompt. Downloaded release archives are SHA-256 checked before extraction to `state/tools`; the venv uses `requirements-tools.txt`. TFLint installs the AWS and OPA plugins from the factory's trusted `scripts/quality.tflint.hcl` into `state/tools/.tflint/plugins`. The official Go module installer supplies govulncheck. Git checks out the pinned Semgrep rules. Docker pulls Community Build, without starting it or storing a token.
-2. In your tools terminal prepend the printed directories to PATH: `state/tools/bin`, `state/tools/semgrep`, `state/tools/go/bin`, the scanner's `bin` and `state/tools/venv/Scripts`. Set `FACTORY_SEMGREP_RULES` to the absolute path of `state/tools/semgrep-rules` and `TFLINT_PLUGIN_DIR` to `state/tools/.tflint/plugins` when running a runtime copy. Do not edit the Hermes profile. Use the same environment for checks. To provision manually, obtain the exact archives listed in `scripts/tool_setup.py`, compare their hashes, unpack into those same directories and use the exact pinned pip and plugin files.
-3. Run `python scripts/tool_setup.py --check` twice from your tools terminal in the primary checkout. The same operator guard as `--install` refuses a check from a worker, tick, audit, CI task or runtime copy, so a stripped environment never rewrites the operator's inventory. `state/toolset.json` records expected versions and stable statuses without timestamps. A nonzero result means the toolset is not verified. Re-run after PATH changes. Missing advisory access is a blocker, not a clean result. See [policy](QUALITY-GATES.md) for server setup and execution.
+From the trusted checkout use Go 1.26 or newer. The runner uses Go 1.27.5.
+For a checkout-local SDK, unpack Go under `state/tools/go` and add its
+`bin` directory to this terminal's PATH. The SDK and generated `bin/`
+directory stay out of Git.
+
+```powershell
+if (Test-Path .\state\tools\go\bin\go.exe) {
+    $env:PATH = "$PWD\state\tools\go\bin;$env:PATH"
+}
+go -C src run ./cmd/build
+.\bin\factory.exe version --check
+.\bin\factory.exe tool-setup --check
+```
+
+On Linux use `./bin/factory`. Rebuild if the semantic version in
+`src/version/VERSION` or any build input changes. The version check compares
+the binary to the local release and its Go source and module fingerprint.
+Installed Hermes jobs perform this check before starting.
+
+## Host packages
+
+`tool-setup --check` reports missing host commands without changing the host.
+If needed, run `.\bin\factory.exe tool-setup --install` from the primary
+checkout in an operator terminal, then repeat the check. This opt-in command
+can install missing packages immediately. It requires the checkout's
+`config.yaml` and refuses linked worktrees, Hermes sessions, workers, audits
+and CI.
+
+Enabled, installed Hermes tick and daily jobs automatically try the same
+reviewed `host_packages` entries for missing Git, GitHub CLI and Docker.
+Windows tries configured IDs through winget, Scoop and Chocolatey in that
+order. Linux uses apt-get. The manager must already be available and the
+account must have permission. If PATH changes, restart Hermes. Sign in with
+`gh`, start Docker in Linux mode and verify `docker compose version` separately.
+The installer doesn't configure authentication, grant privileges or install Go.
+
+## Linux runner
+
+Build the image following [local CI](LOCAL-CI.md). The Dockerfile checks the
+commands, builds the factory under `/opt/factory/bin` and verifies its version.
+`docker/runner/tools.sh` installs the Linux tools, including Terraform and
+actionlint, and pins the Semgrep rules and TFLint plugins.
+`requirements-tools.txt` supplies the Python test and scanning tools.
+The Sonar service image is pinned by digest in `runtime/runner-compose.yml`.
+For manual scans use an isolated environment with those same tools, advisory
+access, `FACTORY_SEMGREP_RULES` and `TFLINT_PLUGIN_DIR`. See [quality policy](QUALITY-GATES.md).
+
+### Configured quality pins
 
 | Tool | Pin |
 | --- | --- |
