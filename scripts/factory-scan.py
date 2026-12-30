@@ -987,7 +987,6 @@ def scan_issues(cfg, repos, led):
                 if forged is None:
                     # events/comments unreadable: record the blind spot, strip nothing (#7 F6).
                     lines.append(f"{key} forge-check-unavailable {stage}")
-                    forged = []
                 if forged:
                     action = _forge_escalate(cfg, key, repo, num, stage, forged, entry, led)
                     lines.append(f"{key} {phase} {action}")
@@ -998,8 +997,9 @@ def scan_issues(cfg, repos, led):
                     finished = run_finished(entry)
                     if stage == "coding" and _ci_enrolled(cfg, repo):
                         # The worker may die after publishing the exact receipt but before
-                        # writing its footer. An unreadable delivery authorizes neither action.
-                        delivered = _coding_delivery(cfg, repo, num, entry, comments)
+                        # setting the review label, releasing its lock or writing its footer.
+                        delivered = None if forged is None else _collect_ci_coding(
+                            cfg, repo, num, entry, comments, labels)
                     else:
                         delivered = finished and stage_delivered(cfg, repo, num, stage, labels, entry)
                     if entry.get("head_rewrite"):
@@ -2903,6 +2903,30 @@ def _ci_enrolled(cfg, repo):
         return True  # Never fall back to local evidence on invalid CI configuration.
 
 
+def _collect_ci_coding(cfg, repo, num, entry, comments, labels):
+    """Finish only a dead worker's verified delivery. Retry partial label edits next tick."""
+    lock = "factory:working-coding"
+    remaining = [label for label in labels if label != lock]
+    if (entry.get("stage") != "coding" or not _utc(entry.get("run_started_at"))
+            or entry.get("head_rewrite") or phase_from_labels(remaining + [REVIEW_LABEL]) != "review"):
+        return None  # preserve operator holds, other locks and unknown worker identity
+    head = _coding_delivery(cfg, repo, num, entry, comments)
+    if not head:
+        return head  # False permits an ordinary retry; None means unreadable.
+    key = f"{repo}#{num}"
+    if REVIEW_LABEL not in labels:
+        ok, msg = add_label(repo, num, REVIEW_LABEL)
+        if not ok:
+            log_progress({"kind": "prune", "item": key, "stage": "coding", "status": "fail",
+                          "worker": "none", "error": f"add {REVIEW_LABEL}: {str(msg)[:200]}"})
+            return None
+    if not release_lock(key, repo, num, lock, "coding")[0]:
+        return None
+    entry.update(phase="review", lock=None)
+    _LIVENESS_CHANGED.append(key)
+    return True
+
+
 def _coding_delivery(cfg, repo, num, entry, comments):
     """An existing branch is not delivery. Return the qualified tip, False or unreadable."""
     snapshot = {}
@@ -3101,7 +3125,6 @@ def _quality_check(cfg, repo, num, entry, pr, head, comments, stage, checks=None
         return ""
     event = {"kind": "quality", "item": f"{repo}#{num}", "stage": stage, "head": head,
              "status": "fail", "worker": "none", "languages": 0, "tools": 0, "exceptions": 0}
-    pin = None
     try:
         from quality_policy import policy, validate_evidence
 
@@ -3130,7 +3153,7 @@ def _quality_check(cfg, repo, num, entry, pr, head, comments, stage, checks=None
                 raise ValueError(f"exceptions exceed the head registry ({event['exceptions']})")
         event["status"] = "ok"
     except (ImportError, KeyError, TypeError, ValueError, IndexError) as exc:
-        if snapshot is not None and pin is not None:
+        if snapshot is not None and _ci_enrolled(cfg, repo):
             snapshot["observed_handoff"] = "waiting-for-ci" if event["status"] == "waiting" else "ci-blocked"
         event["error"] = f"pr={pr} quality {head}: {str(exc)[:120]}"
     log_progress(event)

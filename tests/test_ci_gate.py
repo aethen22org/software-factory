@@ -32,8 +32,21 @@ class CIGateTest(Harness):
         self.other_runs = []
         self.truncated = False
         self.labels = ['factory:review']
+        self.edits = []
+        self.refuse = None
 
     def gh(self, args, timeout=60):
+        if args[:3] == ['gh', 'issue', 'edit']:
+            flag, label = args[-2:]
+            self.edits.append((flag, label))
+            if flag == self.refuse:
+                return False, 'refused'
+            if flag == '--add-label':
+                self.labels.append(label)
+            else:
+                self.assertEqual(flag, '--remove-label')
+                self.labels.remove(label)
+            return True, ''
         if '/actions/' in args[-1]:
             url = args[-1]
             if '/actions/runs?' in url:
@@ -52,21 +65,33 @@ class CIGateTest(Harness):
             return True, dict(issue_item(1, self.labels), state='open')
         return super().gh(args, timeout)
 
-    def tick(self, entry, *, finished=False):
+    def tick(self, entry, *, finished=False, probe=None, forge_read=True):
         with patch.multiple(scan, run=self.gh, log_progress=self.logs.append, _LIVENESS_CHANGED=[],
-                            probe_pid=lambda pid: (scan.PROBE_DEAD, 'fixture'),
-                            run_finished=lambda row: finished, forged_labels_in_window=lambda *args: [],
+                            probe_pid=probe or (lambda pid: (scan.PROBE_DEAD, 'fixture')),
+                            run_finished=lambda row: finished,
+                            forged_labels_in_window=lambda *args: [] if forge_read else None,
                             **self.scan_state):
             lines, self.work = scan.scan_issues(CFG, [REPO], {KEY: entry})
-        return lines[0].split()[-1]
+        return next(line.split()[-1] for line in lines if line.split()[1] not in ('forge-check-unavailable', 'handoff'))
 
     def test_interrupted_coding_collects_only_exact_receipt_without_waiting_for_ci(self):
         self.labels = ['factory:working-coding']
         self.run_row.update(status='queued', conclusion=None)
         entry = dict(self.coding, pid=111, stage='coding')
         self.assertEqual(self.tick(entry), 'collect-coding')
+        self.assertEqual(self.edits, [('--add-label', 'factory:review'), ('--remove-label', 'factory:working-coding')])
+        self.assertEqual(self.labels, ['factory:review'])
+        self.assertEqual(self.tick(entry), 'waiting-for-ci')
+        self.assertEqual(self.work, [])
         self.run_row.update(status='completed', conclusion='failure')
-        self.assertEqual(self.tick(entry), 'collect-coding')
+        self.assertEqual(self.tick(entry), 'ci-blocked')
+        self.run_row.update(conclusion='success')
+        self.assertEqual(self.tick(entry), 'coding-delivered->review')
+        self.assertEqual(self.work[0]['head'], HEAD)
+
+    def test_interrupted_coding_never_releases_unverified_delivery(self):
+        self.labels = ['factory:working-coding']
+        entry = dict(self.coding, pid=111, stage='coding')
         for bad in (dict(user={'login': 'outsider'}), dict(updated_at='edited'),
                     dict(body=CHAIN[0]['body'].replace(HEAD, 'c' * 40))):
             self.comments = [dict(CHAIN[0], **bad)]
@@ -74,6 +99,32 @@ class CIGateTest(Harness):
         self.comments_read = False
         self.assertEqual(self.tick(entry), 'none')
         self.assertEqual(self.work, [])
+        self.assertEqual(self.edits, [])
+
+    def test_coding_recovery_preserves_holds_and_retries_partial_label_edits(self):
+        lock = 'factory:working-coding'
+        entry = dict(self.coding, pid=111, stage='coding', lock=lock, windows_pids=[222])
+        for hold in (scan.BLOCKED, scan.ESCALATED, scan.DONE, 'factory:working-review'):
+            self.labels = [lock, hold]
+            self.assertEqual(self.tick(entry), 'none')
+        self.labels = [lock]
+        for state in (scan.PROBE_ALIVE, scan.PROBE_UNKNOWN):
+            probe = lambda pid: (state if pid == 222 else scan.PROBE_DEAD, 'fixture')
+            self.assertEqual(self.tick(entry, probe=probe), 'none')
+        self.assertEqual(self.tick(entry, forge_read=False), 'none')
+        self.assertEqual(self.edits, [])
+        self.refuse = '--add-label'
+        self.assertEqual(self.tick(entry), 'none')
+        self.assertEqual(self.labels, [lock])
+        self.refuse = '--remove-label'
+        self.assertEqual(self.tick(entry), 'none')
+        self.assertEqual(self.labels, [lock, scan.REVIEW_LABEL])
+        self.assertEqual(entry['lock'], lock)
+        self.refuse = None
+        self.assertEqual(self.tick(entry, finished=True), 'collect-coding')
+        self.assertEqual(self.labels, [scan.REVIEW_LABEL])
+        self.assertIsNone(entry['lock'])
+        self.assertEqual(entry['phase'], 'review')
 
     def test_review_handoff_rechecks_ci_at_dispatch_and_when_pending(self):
         self.comments = CHAIN[:2]
@@ -216,4 +267,8 @@ class CIGateTest(Harness):
 
     def test_invalid_or_ambiguous_pin_blocks(self):
         for pins in ({REPO: 'invalid'}, {REPO: PIN, REPO.upper(): PIN}, []):
-            self.assertFalse(self.readiness(dict(CFG, ci_repositories=pins), comments=CHAIN)[1])
+            cfg = dict(CFG, ci_repositories=pins)
+            self.assertFalse(self.readiness(cfg, comments=CHAIN)[1])
+            text, _ = self.scan_lines(cfg, self.comments, entry=self.coding)
+            self.assertEqual(text, f'{KEY} review ci-blocked')
+            self.assertEqual(self.work, [])
