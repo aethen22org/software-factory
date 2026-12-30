@@ -170,7 +170,7 @@ quality:
     go: [sonar, semgrep, golangci, govulncheck, osv]
     terraform: [sonar, tflint, checkov, trivy]
     dockerfile: [sonar, semgrep, checkov, trivy]
-    shell: [semgrep, checkov, trivy]
+    shell: [semgrep]
     yaml: [sonar, semgrep, checkov, trivy]
   tool_versions:
     go: 1.27.5
@@ -179,6 +179,7 @@ quality:
     govulncheck: 1.1.4
     tflint: 0.66.0
     tflint-aws: 0.50.0
+    tflint-opa: 0.12.0
     trivy: 0.77.0
     osv-scanner: 2.8.1
     sonarqube: library/sonarqube:community

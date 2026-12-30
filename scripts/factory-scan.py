@@ -1050,7 +1050,10 @@ def scan_issues(cfg, repos, led):
                         entry["rerun_attempt"] = next_attempt(entry, _rstage)
                         led[key] = entry
 
-            lines.append(f"{key} {phase} {action}")
+            # Report the observed handoff independently of whether it can be
+            # dispatched. Neither the digest nor a stale pending item authorizes a launch.
+            display = snapshot.get("observed_handoff", action) if action == "none" else action
+            lines.append(f"{key} {phase} {display}")
             if action != "none":
                 operator = None
                 if action == "start-triage":
@@ -2793,6 +2796,9 @@ def _next_review(cfg, entry, snapshot, comments):
 def pr_for_issue(cfg, repo, num, entry, snapshot=None, *, with_reviews=False):
     """PR for this item, open OR merged -> (ok, pr, already_merged).
 
+    Only a successful empty branch query proves absence (False). An unreadable
+    or malformed result is unknown (None), not authority to retry a worker.
+
     No state filter (#13 review F1): spec S3 keeps the labels when the merge write succeeds
     but the state confirmation or the teardown fails, so the next tick must re-request the
     merge. An open-only read reports "no open PR" once the PR is MERGED, which made the
@@ -2816,7 +2822,9 @@ def pr_for_issue(cfg, repo, num, entry, snapshot=None, *, with_reviews=False):
                     snapshot.update(p)
                 merged = str(p.get("state") or "").upper() == "MERGED"
                 return True, p["number"], merged
-    return False, f"no PR found for branch {branch}", False
+    if ok and prs == []:
+        return False, f"no PR found for branch {branch}", False
+    return None, f"PR list unreadable for branch {branch}", False
 
 
 def merge_sha(cfg, repo, pr):
@@ -2850,7 +2858,7 @@ def _coding_delivery(cfg, repo, num, entry, comments):
     snapshot = {}
     ok, pr, merged = pr_for_issue(cfg, repo, num, entry, snapshot)
     if not ok:
-        return None
+        return ok
     if merged or not _open_identity(snapshot, repo, num):
         return False
     if comments is _UNREAD:
@@ -3224,6 +3232,7 @@ def _review_gate(cfg, repo, num, labels, entry, phase, snapshot=None, comments=N
         return "none", None, None
     if (action == "coding-delivered->review" and "quality" in cfg
             and _quality_check(cfg, repo, num, entry, pr, head, comments, "coding")):
+        snapshot["observed_handoff"] = action  # digest only; no work item or lock
         return "none", None, None
     if action or handoff:
         return action or "none", stage_from_action(action) or None, None

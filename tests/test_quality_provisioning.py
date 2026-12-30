@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs
 from unittest import mock
 
@@ -141,6 +142,11 @@ def measured_conditions(rules, **values):
              'actualValue': str(values.get(key, limit))} for key, (op, limit) in rules.items()]
 
 
+def component(language, lines=10, missed=1):
+    return {'language': language, 'measures': [{'metric': 'lines_to_cover', 'value': str(lines)},
+                                              {'metric': 'uncovered_lines', 'value': str(missed)}]}
+
+
 class SonarGateTest(unittest.TestCase):
     def setUp(self):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix='factory-sonar53-'))
@@ -242,7 +248,7 @@ class SonarGateTest(unittest.TestCase):
         state = FakeServer()
         with self.server(state), mock.patch.object(sonar.time, 'sleep'):
             server = sonar.Server('http://127.0.0.1:9000', '')
-            self.assertEqual(server.result('T1', 'factory-head'), state.status['projectStatus'])
+            self.assertEqual(server.result('T1', 'factory-head'), ('A1', state.status['projectStatus']))
             state.task = {'id': 'other', 'componentKey': 'factory-head', 'status': 'SUCCESS', 'analysisId': 'A1'}
             with self.assertRaisesRegex(RuntimeError, 'identity changed'):
                 server.result('T1', 'factory-head')
@@ -256,7 +262,10 @@ class SonarGateTest(unittest.TestCase):
         rules = sonar.conditions(CFG, True)
         evaluated = [{'metricKey': key, 'status': 'OK'} for key in rules if not key.startswith('new_')]
 
-        with mock.patch.object(server, 'measured_lines') as measured, mock.patch.object(server, 'result'):
+        with mock.patch.object(server, 'measured_lines') as measured, mock.patch.object(server, 'result'), \
+                mock.patch.object(server, 'verify_latest') as latest, \
+                mock.patch.object(server, 'components', return_value={'app.py': component('py')}):
+            server.result.side_effect = lambda *args: ('A1', server.result.return_value)
             # Scanner stub writes the metadata file the caller asked for.
             def scanner(argv, **kwargs):
                 target = Path([a for a in argv if a.startswith('-Dsonar.scanner.metadataFilePath=')][0].split('=', 1)[1])
@@ -265,7 +274,8 @@ class SonarGateTest(unittest.TestCase):
                 return mock.Mock(returncode=0)
             with mock.patch.object(sonar.subprocess, 'run', scanner):
                 def execute():
-                    return sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head', rules, ['-Dsonar.sources=.'])
+                    return sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head', rules,
+                                         ['-Dsonar.sources=.'], ['python'], ['app.py'], 'code', {'app.py'})
 
                 server.result.return_value = {'status': 'ERROR'}
                 self.assertFalse(execute())
@@ -288,7 +298,8 @@ class SonarGateTest(unittest.TestCase):
                     execute()
                 server.result.return_value['period'] = {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'}
                 self.assertTrue(execute())
-                measured.assert_called_once_with('factory-head', True)
+                measured.assert_called_once_with('factory-head', True, 'code')
+                self.assertEqual(latest.call_args_list, [mock.call('factory-head', 'head', 'A1')] * 2)
                 rows = {r['metricKey']: r for r in complete}
                 rows['new_coverage']['actualValue'] = '40'
                 self.assertFalse(execute())
@@ -351,13 +362,79 @@ class SonarGateTest(unittest.TestCase):
             self.assertEqual(server.measured_lines('sample', False), {'new_lines': 4})
             with self.assertRaises(RuntimeError):
                 server.measured_lines('sample', True)
+            with self.assertRaises(RuntimeError):
+                server.measured_lines('sample', True, 'iac')
             measures.append({'metric': 'new_lines_to_cover', 'period': {'value': '2'}})
             self.assertEqual(server.measured_lines('sample', True)['new_lines_to_cover'], 2)
+            with self.assertRaises(RuntimeError):
+                server.measured_lines('sample', True, 'iac')
+            measures[1]['period']['value'] = '0'
+            self.assertEqual(server.measured_lines('sample', True, 'iac')['new_lines_to_cover'], 0)
+            with self.assertRaises(RuntimeError):
+                server.measured_lines('sample', True, 'code')
+            measures[1]['period']['value'] = '2'
             with self.assertRaises(RuntimeError):
                 server.measured_lines('other', True)
             measures[0]['period']['value'] = '0'
             with self.assertRaises(RuntimeError):
                 server.measured_lines('sample', True)
+
+    def test_mixed_tree_delta_keeps_overall_and_only_exempts_iac(self):
+        root = Path(self.tmp)
+        sonar.command(['git', 'init', '-q'], root)
+        commit = ['git', '-c', 'user.name=CI', '-c', 'user.email=ci@example.invalid', 'commit', '-qm', 'sample']
+        (root / 'app.py').write_text('n = 1\n')
+        (root / 'main.tf').write_text('locals { n = 1 }\n')
+        sonar.command(['git', 'add', '.'], root)
+        sonar.command(commit, root)
+        base = sonar.command(['git', 'rev-parse', 'HEAD'], root).stdout.strip()
+        for path, kind in [('main.tf', 'iac'), ('app.py', 'code')]:
+            file = root / path
+            file.write_text(file.read_text().replace('1', '2'))
+            sonar.command([*commit, '-a'], root)
+            delta = sonar.delta_kind(root, base, 'HEAD')
+            self.assertEqual(delta, kind)
+            rules = sonar.conditions(CFG, True, delta)
+            self.assertIn('coverage', rules)
+            self.assertEqual('new_coverage' in rules, kind == 'code')
+            self.assertIn('new_violations', rules)
+
+    def test_sonar_components_cannot_substitute_languages_or_unmapped_hits(self):
+        files = ['scripts/app.py', 'pkg/small.go', 'main.tf', 'pkg/small_test.go', 'tests/test_app.py']
+        found = {'scripts/app.py': component('py', 1000), 'pkg/small.go': component('go', 2, 0),
+                 'main.tf': {'language': 'terraform'}}
+
+        def verify(rows):
+            sonar.analyzed_sources(rows, ['python', 'go', 'terraform'], files, 80, set(files[:2]))
+
+        verify(found)
+        for path in files[:3]:
+            with self.assertRaisesRegex(RuntimeError, 'did not analyze'):
+                verify({k: v for k, v in found.items() if k != path})
+        for bad in (component('py'), {'language': 'go'}, component('go', 2, 2),
+                    component('go', 2, 1), component('go', 1, 2)):
+            with self.assertRaises(RuntimeError):
+                verify({**found, 'pkg/small.go': bad})
+
+    def test_components_require_complete_pages_and_matching_analysis(self):
+        server = sonar.Server('http://127.0.0.1:9000', '')
+        first = {'baseComponent': {'key': 'project'}, 'paging': {'total': 101, 'pageIndex': 1, 'pageSize': 100},
+                 'components': [{'path': f'{i}.py', 'qualifier': 'FIL'} for i in range(100)]}
+        last = dict(first, paging=dict(first['paging'], pageIndex=2), components=[{'path': 'end.py', 'qualifier': 'FIL'}])
+        with mock.patch.object(server, 'api', side_effect=[first, last]) as api:
+            self.assertEqual(len(server.components('project')), 101)
+            self.assertEqual([call.kwargs['p'] for call in api.call_args_list], [1, 2])
+        for changed in (dict(last, components=[]), dict(last, components=first['components'][:1]),
+                        dict(last, paging=dict(last['paging'], total=102))):
+            with mock.patch.object(server, 'api', side_effect=[first, changed]), self.assertRaises(RuntimeError):
+                server.components('project')
+        match = {'key': 'A', 'projectVersion': 'head', 'revision': 'head'}
+        with mock.patch.object(server, 'api', return_value={'analyses': [match]}) as api:
+            server.verify_latest('project', 'head', 'A')
+            for key in match:
+                api.return_value = {'analyses': [dict(match, **{key: 'other'})]}
+                with self.assertRaisesRegex(RuntimeError, 'analysis changed'):
+                    server.verify_latest('project', 'head', 'A')
 
     def test_scanner_identity_must_match(self):
         server = sonar.Server('http://127.0.0.1:9000', '')
@@ -369,7 +446,8 @@ class SonarGateTest(unittest.TestCase):
             with mock.patch.object(sonar.subprocess, 'run', scanner):
                 with self.assertRaisesRegex(RuntimeError, 'scanner identity changed'):
                     sonar.execute(server, 'tok', Path(self.tmp), 'head', 'factory-head',
-                                  sonar.conditions(CFG, True), ['-Dsonar.sources=.'])
+                                  sonar.conditions(CFG, True), ['-Dsonar.sources=.'],
+                                  ['python'], ['app.py'], 'code', set())
 
     def test_analyze_missing_token_blocks(self):
         q = dict(CFG, sonar_url='http://127.0.0.1:9000', sonar_token_env='SONAR_TOKEN')
@@ -427,16 +505,18 @@ class SonarGateTest(unittest.TestCase):
 
         def scan(server, token, root, sha, project, options):
             seen.append(sha)
-            return {'status': 'OK', 'period': {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'},
-                    'conditions': measured_conditions(sonar.conditions(CFG, True), coverage=90, new_coverage=90),
-                    'ignoredConditions': False}
+            return 'A1', {'status': 'OK', 'period': {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'},
+                          'conditions': measured_conditions(sonar.conditions(CFG, True), coverage=90, new_coverage=90),
+                          'ignoredConditions': False}
         with mock.patch.object(sonar, 'Server') as stub, mock.patch.object(sonar, 'scan', scan), \
                 mock.patch.object(sonar, 'reference', lambda *args, **kw: seen.append(args[3])), \
-                mock.patch.object(sonar, 'base_commit', lambda root: 'e' * 40):
+                mock.patch.object(sonar, 'base_commit', lambda root: 'e' * 40), \
+                mock.patch.object(sonar, 'delta_kind', return_value='code'):
             stub.return_value.wait = lambda: None
+            stub.return_value.components.return_value = {'app.py': component('py')}
             stub.return_value.configure.side_effect = lambda *args: seen.append('configure')
             with mock.patch.dict(os.environ, {'SONAR_TOKEN': 'tok'}, clear=False):
-                self.assertTrue(sonar.analyze(Path(self.tmp), 'a' * 40, CFG, ['python'], smoke=False))
+                self.assertTrue(sonar.analyze(Path(self.tmp), 'a' * 40, CFG, ['python'], tracked=['app.py']))
         self.assertEqual(seen, ['configure', 'e' * 40, 'a' * 40])
 
     def test_ci_isolates_the_head_and_requires_both_coverage_inputs(self):
@@ -448,7 +528,7 @@ class SonarGateTest(unittest.TestCase):
         source.write_text('VALUE = 1\n')
         (root / 'config.yaml').write_bytes((ROOT / 'config.yaml').read_bytes())
         (module / 'go.mod').write_text('module example.org/fixture\n')
-        (module / 'value.go').write_text('package fixture\n')
+        (module / 'value.go').write_text('package fixture\nfunc Value() int { return 1 }\n')
         commit = ['-c', 'user.name=CI', '-c', 'user.email=ci@example.invalid', 'commit', '-qm', 'sample']
         for args in (['init', '-q'], ['add', '.'], commit):
             sonar.command(['git', *args], root)
@@ -458,8 +538,10 @@ class SonarGateTest(unittest.TestCase):
         (root / 'scripts/generated.py').write_text('VALUE = 2\n')
         report = root / 'coverage.xml'
         profile = module / 'coverage.out'
-        report.write_text(f'<coverage lines-covered="90" lines-valid="100"><sources>'
-                          f'<source>{root / "scripts"}</source></sources></coverage>')
+        report.write_text(f'<coverage lines-covered="1" lines-valid="1"><sources>'
+                          f'<source>{root / "scripts"}</source></sources><packages><package><classes>'
+                          '<class filename="example.py"><lines><line number="1" hits="1"/></lines></class>'
+                          '</classes></package></packages></coverage>')
         run = sonar.command
         go = mock.Mock(stdout='total: (statements) 100.0%\n')
 
@@ -470,8 +552,10 @@ class SonarGateTest(unittest.TestCase):
                 return go
             return run(argv, cwd, **kw)
 
-        def analyze(tree, sha, q, languages, *, smoke, coverage_paths, comparison_repo):
+        def analyze(tree, sha, q, languages, *, smoke, coverage_paths, comparison_repo, tracked, hits):
             self.assertTrue(smoke)
+            self.assertEqual(hits, {'scripts/example.py', 'tests/fixtures/go_module/value.go'})
+            self.assertTrue(hits <= set(tracked))
             self.assertEqual((sha, comparison_repo), (head, root))
             self.assertNotEqual(tree, root)
             self.assertFalse((tree / 'scripts/generated.py').exists())
@@ -500,8 +584,18 @@ class SonarGateTest(unittest.TestCase):
             report.write_text('<coverage lines-covered="79" lines-valid="100"/>')
             with self.assertRaisesRegex(RuntimeError, 'coverage'):
                 sonar.main()
-            scan.assert_not_called()
+            report.write_text('<coverage lines-covered="90" lines-valid="100"/>')
+            with self.assertRaisesRegex(RuntimeError, 'coverage lines'):
+                sonar.main()
+            report.write_bytes(original.replace(b'example.py', b'generated.py'))
+            with self.assertRaisesRegex(RuntimeError, 'unmapped Python'):
+                sonar.main()
             report.write_bytes(original)
+            profile.write_text('mode: set\nexample.org/fixture/absent.go:2.1,2.2 1 1\n')
+            with self.assertRaisesRegex(RuntimeError, 'unmapped Go'):
+                sonar.main()
+            scan.assert_not_called()
+            profile.write_text('mode: set\nexample.org/fixture/value.go:2.1,2.2 1 1\n')
             scan.side_effect = analyze
             sonar.main()
             scan.assert_called_once()
@@ -580,9 +674,11 @@ class ProvisioningTest(unittest.TestCase):
 
         def run(argv, **kwargs):
             seen.append(([str(a) for a in argv], kwargs.get('env')))
-            return mock.Mock(returncode=0, stdout='plugin aws: v0.50.0\n', stderr='')
+            return mock.Mock(returncode=0, stdout='+ ruleset.aws (0.50.0)\n+ ruleset.opa (0.12.0)\n', stderr='')
         with mock.patch.object(setup, 'call', run), mock.patch.object(setup, 'HERE', ROOT / 'scripts'):
             self.assertTrue(setup.probe('tflint-aws', '0.50.0', self.tmp / 'tools'))
+            self.assertTrue(setup.probe('tflint-opa', '0.12.0', self.tmp / 'tools'))
+            self.assertFalse(setup.probe('tflint-opa', '0.50.0', self.tmp / 'tools'))
         self.assertIn(str(ROOT / 'scripts' / 'quality.tflint.hcl'), seen[0][0])
 
         seen.clear()
@@ -676,7 +772,7 @@ class ProvisioningTest(unittest.TestCase):
                                              encoding='utf-8')
         state = self.tmp / 'control-state'
         with mock.patch.object(Path, 'cwd', return_value=primary), \
-                mock.patch.object(setup.os, 'name', 'nt'), \
+                mock.patch.object(setup, 'os', SimpleNamespace(name='nt', environ=os.environ)), \
                 mock.patch.object(sys.stdin, 'isatty', lambda: True), \
                 mock.patch.object(sys.stdout, 'isatty', lambda: True), \
                 mock.patch.dict(os.environ, {'FACTORY_STATE': str(state)}, clear=True), \

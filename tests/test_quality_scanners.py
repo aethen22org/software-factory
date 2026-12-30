@@ -79,12 +79,28 @@ class ScannerIntegrationTest(unittest.TestCase):
             status = 'OK' if value >= CFG['new_code_coverage_min'] else 'ERROR'
             rows = measured_conditions(sonar.conditions(CFG, True), coverage=overall, new_coverage=value)
             next(r for r in rows if r['metricKey'] == 'new_coverage')['status'] = status
-            return {'status': status, 'period': {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'},
-                    'conditions': rows, 'ignoredConditions': False}
+            return 'A1', {'status': status, 'period': {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'},
+                          'conditions': rows, 'ignoredConditions': False}
 
         with mock.patch.object(sonar, 'command', run), mock.patch.object(sonar, 'scan', observe):
             sonar.coverage_canary(mock.Mock(), 'test', 'canary', CFG, 'base', 'head')
         self.assertEqual(measured, [50, 100])
+
+    @unittest.skipUnless(os.environ.get('FACTORY_TEST_COVERAGE') and shutil.which('go'), 'requires coverage and Go')
+    def test_native_reports_map_to_snapshot_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build, tree = Path(tmp, 'build').resolve(), Path(tmp, 'tree').resolve()
+            module = Path('tests/fixtures/go_module')
+            (build / 'scripts').mkdir(parents=True)
+            (build / 'scripts/app.py').write_text('value = 1\n')
+            shutil.copytree(ROOT / module, build / module, ignore=shutil.ignore_patterns('coverage.out'))
+            shutil.copytree(build, tree)
+            tracked = {p.relative_to(tree).as_posix() for p in tree.rglob('*') if p.is_file()}
+            sonar.command(['coverage', 'run', '--source=scripts', 'scripts/app.py'], build)
+            sonar.command(['coverage', 'xml', '--include=scripts/*'], build)
+            sonar.command(['go', 'test', '-coverprofile=coverage.out', './...'], build / module)
+            _, hits = sonar.ci_reports(build, tree, CFG['coverage_min'], tracked)
+            self.assertEqual(hits, {'scripts/app.py', 'tests/fixtures/go_module/clamp.go'})
 
     @unittest.skipUnless(os.environ.get('FACTORY_TEST_OSV'), 'set FACTORY_TEST_OSV to the OSV executable')
     def test_real_osv_clean_vulnerable_and_mixed_tree(self):
@@ -99,7 +115,10 @@ class ScannerIntegrationTest(unittest.TestCase):
             repo = Path(tmp).resolve()
             fixture = ROOT / 'tests/fixtures/go_module'
             shutil.copyfile(fixture / 'go.mod', repo / 'go.mod')
-            files = ['go.mod']
+            # OSV runs govulncheck on vulnerable modules when Go is available.
+            # A manifest without a package causes an incomplete scan on Linux.
+            shutil.copyfile(fixture / 'clamp.go', repo / 'clamp.go')
+            files = ['go.mod', 'clamp.go']
             self.assertEqual(tools.scan('osv', repo, files, run, {}, {}), (0, [], {'go'}))
             (repo / 'web').mkdir()
             (repo / 'web/package.json').write_text('{"name":"test"}')
@@ -115,6 +134,17 @@ class ScannerIntegrationTest(unittest.TestCase):
             self.assertEqual({row['path'] for row in rows}, {'go.mod', 'requirements.txt'})
             self.assertIn('GO-2022-1059', {row['rule'] for row in rows})
             expect(rows, 'osv', 'PYSEC-2018-28', 'requirements.txt')
+
+    @unittest.skipUnless(os.environ.get('FACTORY_TEST_SEMGREP'), 'requires Semgrep and the pinned rules')
+    def test_real_semgrep_matches_the_current_registry(self):
+        version = gate.run(['semgrep', '--version'], ROOT)
+        self.assertIn(CFG['tool_versions']['semgrep'], version.stdout + version.stderr)
+        registry = exceptions.registry((ROOT / CFG['exceptions_path']).read_text(encoding='utf-8'))
+        files = gate.git(ROOT, 'ls-files', '-z').split('\0')[:-1]
+        _, rows, inspected = tools.scan('semgrep', ROOT, files, gate.run, CFG['tool_versions'], registry)
+        self.assertTrue({'go', 'python', 'yaml'} <= inspected)
+        self.assertCountEqual([row['exception'] for row in rows],
+                              [value for key, value in registry.items() if key[0] == 'semgrep'])
 
     @unittest.skipUnless(os.environ.get('FACTORY_TEST_BANDIT'), 'requires the pinned Bandit module')
     def test_real_bandit_matches_the_current_registry(self):

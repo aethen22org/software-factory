@@ -8,7 +8,7 @@ IAC = {'terraform', 'dockerfile', 'shell', 'yaml'}
 TOOLS = {'sonar', 'semgrep', 'bandit', 'osv', 'pip-audit', 'govulncheck', 'golangci',
          'tflint', 'checkov', 'trivy'}
 VERSIONS = {'go', 'sonar-scanner', 'golangci-lint', 'govulncheck', 'tflint', 'tflint-aws',
-            'trivy', 'osv-scanner', 'sonarqube', 'coverage', 'bandit', 'pip-audit', 'checkov',
+            'tflint-opa', 'trivy', 'osv-scanner', 'sonarqube', 'coverage', 'bandit', 'pip-audit', 'checkov',
             'semgrep', 'semgrep-rules'}
 LIMITS = {'coverage_min': (80, 100), 'new_code_coverage_min': (80, 100),
           'duplication_max': (0, 3), 'max_issues': (0, 0), 'new_code_max_issues': (0, 0)}

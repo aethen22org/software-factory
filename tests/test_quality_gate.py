@@ -85,17 +85,17 @@ class PolicyTest(unittest.TestCase):
         """A shell tree has no Sonar analyzer: no KeyError, and a sonar entry is invalid."""
         lines = ['Factory quality: ok N=' + 'a' * 40, 'Factory head: ' + 'a' * 40,
                  'Languages: shell', 'Coverage: none',
-                 'Tools: semgrep=local(0),checkov=local(0),trivy=local(0)', 'Exceptions: 0']
-        self.assertEqual(policy.validate_evidence(lines, {'shell'}, CFG, set())['tools'], 3)
+                 'Tools: semgrep=local(0)', 'Exceptions: 0']
+        self.assertEqual(policy.validate_evidence(lines, {'shell'}, CFG, set())['tools'], 1)
         with self.assertRaisesRegex(ValueError, 'Tools'):
             policy.validate_evidence(['Factory quality: ok N=' + 'a' * 40, 'Factory head: ' + 'a' * 40,
                                       'Languages: shell', 'Coverage: none',
-                                      'Tools: semgrep=local(0),checkov=local(0),trivy=local(0),sonar=local(0)',
+                                      'Tools: semgrep=local(0),sonar=local(0)',
                                       'Exceptions: 0'], {'shell'}, CFG, set())
         with self.assertRaisesRegex(ValueError, 'Tools'):
             policy.validate_evidence(['Factory quality: ok N=' + 'a' * 40, 'Factory head: ' + 'a' * 40,
                                       'Languages: shell', 'Coverage: none', 'Tools: semgrep=local(0),'
-                                      'checkov=local(0),trivy=local(0),sonar=ci', 'Exceptions: 0'],
+                                      'sonar=ci', 'Exceptions: 0'],
                                      {'shell'}, CFG, {'sonar'})
 
     def test_empty_language_receipt_round_trips(self):
@@ -171,6 +171,7 @@ class CoverageTest(unittest.TestCase):
                 path.with_name(path.name + '.factory').write_text(f'{head} {digest}\n')
 
             for module, hit in [('one', 9), ('two', 8)]:
+                tracked.extend([f'{module}/package.json', f'{module}/build.gradle.kts'])
                 tracked.extend([f'{module}/src/app.ts', f'{module}/src/main/kotlin/org/example/Thing.kt'])
                 lcov = repo / module / 'coverage/lcov.info'
                 export(lcov, f'SF:src/app.ts\nLF:10\nLH:{hit}\nend_of_record\n')
@@ -187,6 +188,21 @@ class CoverageTest(unittest.TestCase):
                 self.assertEqual(len(set(paths)), 2)
                 self.assertTrue(all((snap / p).is_file() for p in paths))
             self.assertIn('SF:two/src/app.ts', (snap / imported['javascript'][1]).read_text())
+            for language, path in [('javascript', lcov), ('kotlin', jacoco)]:
+                with self.subTest(language=language):
+                    original = path.read_bytes()
+                    path.unlink()
+                    with self.assertRaisesRegex(ValueError, 'missing ' + language + ' module'):
+                        coverage.import_reports(repo, snap / language, tracked, head)
+                    path.write_bytes(original)
+            # A parent manifest without source of its own needs no separate report.
+            tracked.extend(['package.json', 'build.gradle.kts', 'settings.gradle.kts'])
+            self.assertEqual(coverage.import_reports(repo, snap / 'nested', tracked, head), imported)
+            tracked.append('one/sub/package.json')
+            tracked.append('one/sub/index.ts')
+            with self.assertRaisesRegex(ValueError, 'missing javascript module'):
+                coverage.import_reports(repo, snap / 'sub', tracked, head)
+            del tracked[-2:]
             lcov.touch()
             with self.assertRaisesRegex(ValueError, 'head and build'):
                 coverage.import_reports(repo, snap / 'stale', tracked, 'b' * 40)
@@ -365,6 +381,8 @@ class AdapterTest(unittest.TestCase):
                                 lambda *a: process(0), CFG['tool_versions'])]
         configs = [c for c in built if c[1] == 'config']
         self.assertEqual(len(configs), 2)
+        self.assertIn('--skip-files', configs[0])
+        self.assertNotIn('--skip-files', configs[1])
         for argv in configs:
             self.assertNotIn('--no-progress', argv)
             self.assertNotIn('--show-suppressed', argv)
@@ -374,13 +392,46 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(len(fs), 1)
         self.assertIn('--no-progress', fs[0])
 
+    def test_module_evidence_is_separate_from_a_plan_artifact(self):
+        files = {'infra/main.tf', 'infra/plan.json', 'other/plan.json'}
+        row = {'Type': 'terraformplan', 'Target': '.', 'Misconfigurations': [{'ID': 'check', 'Status': 'PASS'}]}
+        data = {'ArtifactName': 'infra/plan.json', 'Results': [row]}
+        self.assertEqual(tools.inspected('trivy', ROOT, files, data, 'infra/plan.json'), set())
+        with self.assertRaisesRegex(RuntimeError, 'requested plan'):
+            tools.inspected('trivy', ROOT, files, data, 'other/plan.json')
+        row.update(Type='terraform', Target='other')
+        self.assertEqual(tools.inspected('trivy', ROOT, files, data, ''), set())
+        row.update(Target='infra')
+        self.assertEqual(tools.inspected('trivy', ROOT, files, data, ''), {'terraform'})
+
+    def test_plain_yaml_and_shell_need_real_inspection(self):
+        files = {'a.yml', 'b.sh'}
+        self.assertEqual(tools.inspected('semgrep', ROOT, files, {'paths': {'scanned': ['outside.sh']}}, ''), set())
+        self.assertEqual(tools.inspected('semgrep', ROOT, files, {'paths': {'scanned': ['b.sh']}}, ''), {'shell'})
+        trivy = {'Results': [{'Type': 'yaml', 'Target': 'a.yml', 'Misconfigurations': [{'ID': 'FACTORY-YAML-001'}]}]}
+        checkov = {'check_type': 'yaml', 'results': {'passed_checks': [{'file_path': '/a.yml',
+                                                                       'check_id': 'CKV_FACTORY_1'}], 'failed_checks': []}}
+        for name, report in [('trivy', trivy), ('checkov', checkov)]:
+            self.assertEqual(tools.inspected(name, ROOT, files, report, ''), {'yaml'})
+            self.assertEqual(tools.inspected(name, ROOT, files | {'missing.yaml'}, report, ''), set())
+        with mock.patch.dict(os.environ, {'TFLINT_OPA_POLICY_DIR': 'untrusted'}), \
+                mock.patch.object(gate.subprocess, 'run') as invoke:
+            gate.run(['tflint', '--format=json'], ROOT)
+            self.assertEqual(invoke.call_args.kwargs['env']['TFLINT_OPA_POLICY_DIR'], str(tools.OPA_POLICIES))
+
     def test_adapters_use_trusted_factory_configs(self):
+        fixture = 'tests/fixtures/go_module/clamp.go'
+        with mock.patch.object(tools, 'semgrep_rules', return_value=[]):
+            (argv, _, _), = tools.commands('semgrep', ROOT, ['app.go', fixture], None, CFG['tool_versions'])
+        self.assertEqual(argv[argv.index('--') + 1:], ['.', fixture])
         built = {}
         for tool in ('golangci', 'tflint', 'bandit', 'osv'):
             built[tool] = [argv for argv, _cwd, _manifest in
                            tools.commands(tool, ROOT, ['go/go.mod', 'infra/main.tf', 'a.py'],
                                           lambda *a: process(0), CFG['tool_versions'])]
         self.assertIn(str(ROOT / 'scripts' / 'quality.golangci.yml'), built['golangci'][0])
+        self.assertIn('--show-stats=false', built['golangci'][0])
+        self.assertIn('relative-path-mode: wd', tools.lint_config('golangci').read_text())
         self.assertIn(str(ROOT / 'scripts' / 'quality.tflint.hcl'), built['tflint'][0])
         self.assertIn('--ignore-nosec', built['bandit'][0])
         self.assertIn('--config=' + str(ROOT / 'scripts' / 'quality.osv.toml'), built['osv'][0])
@@ -394,7 +445,8 @@ class AdapterTest(unittest.TestCase):
 
     def test_repository_suppression_policies_are_rejected(self):
         for name in ('.semgrepignore', 'osv-scanner.toml', '.trivyignore', '.bandit', 'pkg/.checkov.yml',
-                     '.checkov.yaml', 'trivy.yaml', 'trivy.yml', 'pkg/.BANDIT'):
+                     '.checkov.yaml', 'trivy.yaml', 'trivy.yml', 'pkg/.BANDIT',
+                     '.tflint.d/policies/untrusted.rego', 'infra/.TFLINT.D/plugins/other'):
             with self.subTest(name=name):
                 with mock.patch.object(tools, 'semgrep_rules', return_value=['--config', 'rules']):
                     with self.assertRaisesRegex(RuntimeError, 'suppression'):

@@ -25,7 +25,11 @@ def run(argv, cwd, check=True):
     # receive the OS/toolchain environment, not the factory's tokens or live locations.
     # Checkov searches the user's home after the target and current directory.
     # Point all three at the disposable root checked for suppression policies.
-    extra = {'HOME': str(cwd), 'USERPROFILE': str(cwd)} if argv[0] == 'checkov' else {}
+    extra = {}
+    if argv[0] == 'checkov':
+        extra.update(HOME=str(cwd), USERPROFILE=str(cwd))
+    elif argv[0] == 'tflint':
+        extra['TFLINT_OPA_POLICY_DIR'] = str(quality_tools.OPA_POLICIES)
     return subprocess.run(argv, cwd=cwd, env=quality_env.build(extra), stdin=subprocess.DEVNULL,
                           capture_output=True, encoding='utf-8', timeout=1800, check=check)
 

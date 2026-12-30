@@ -477,6 +477,34 @@ class LifecycleTest(unittest.TestCase):
         lines, _ = scan.scan_issues(CFG, [REPO], led)
         self.assertEqual(lines, [f"{KEY} coding-in-flight collect-coding"])
 
+    def test_quality_coding_footer_distinguishes_empty_from_unreadable(self):
+        from tests.test_factory_scan_merge import OPEN
+
+        cfg = dict(CFG, quality=CONFIG["quality"])
+        footer = self.footer_file("coding.out")
+        fallback = scan.run
+        for state in (scan.PROBE_DEAD, scan.PROBE_UNKNOWN):
+            for listing, evidence, expected in (
+                    ((True, []), None, "empty-coding->respawn"),
+                    ((False, "unavailable"), None, "collect-coding"),
+                    ((True, "invalid"), None, "collect-coding"),
+                    ((True, [OPEN]), "blocked", "empty-coding->respawn"),
+                    ((True, [OPEN]), "", "collect-coding")):
+                def gh(args, **kw):
+                    return listing if args[:3] == ["gh", "pr", "list"] else fallback(args, **kw)
+
+                led = {KEY: self.entry(run_out=footer, coding_attempt=1)}
+                if state == scan.PROBE_UNKNOWN and evidence != "":
+                    expected = "none"  # never retry or collect on ambiguous proof
+                with self.subTest(state=state, listing=listing, evidence=evidence), \
+                        patch.object(scan, "probe_pid", return_value=(state, "fixture")), \
+                        patch.object(scan, "run", gh), \
+                        patch.object(scan, "_quality_check", return_value=evidence) as check:
+                    lines, work = scan.scan_issues(cfg, [REPO], led)
+                    self.assertEqual(lines, [f"{KEY} coding-in-flight {expected}"])
+                    self.assertEqual([it["action"] for it in work], [] if expected == "none" else [expected])
+                    self.assertEqual(check.called, evidence is not None)
+
     # S4 makes the comment the artifact, so the body must carry the pasted spec itself
     # (#45 review-2 F16): a link or a status sentence is not delivery evidence.
     SPEC_BODY = ("## Scope\nThe item untracks logs and specs, enriches the job log with sanitized "

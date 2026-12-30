@@ -1,8 +1,10 @@
 """Read coverage from native tools. Invalid/empty denominators are not zero coverage."""
 import hashlib
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
+
+from quality_policy import EXTENSIONS, MANIFESTS
 
 IMPORT_DIR = 'coverage-import'
 
@@ -76,6 +78,52 @@ def python_report(path, root):
     return xml_coverage(path, 'python')
 
 
+def python_hits(path, tracked):
+    """Resolve coverage.py's rebased class names and check the claimed lines against this tree."""
+    report = _xml(path)
+    roots = [PurePosixPath(s.text or '.') for s in report.findall('./sources/source')]
+    measured = {}
+    for cls in report.findall('./packages/package/classes/class'):
+        name = cls.attrib['filename'].replace('\\', '/')
+        matches = {(base / name).as_posix() for base in roots} & tracked
+        if len(matches) != 1 or not name.endswith('.py'):
+            raise RuntimeError('unmapped Python coverage source')
+        source = matches.pop()
+        length = len((path.parent / source).read_bytes().splitlines())
+        for line in cls.findall('./lines/line'):
+            number, count = int(line.attrib['number']), int(line.attrib['hits'])
+            if not 1 <= number <= length or count < 0 or (source, number) in measured:
+                raise RuntimeError('invalid Python coverage line')
+            measured[source, number] = count > 0
+    if (not measured or len(measured) != int(report.attrib['lines-valid'])
+            or sum(measured.values()) != int(report.attrib['lines-covered'])):
+        raise RuntimeError('missing or inconsistent Python coverage lines')
+    return {path for (path, _), covered in measured.items() if covered}
+
+
+def go_hits(tree, profile, tracked):
+    """Resolve Go's import paths relative to the fixture module, never by basename."""
+    folder = PurePosixPath(profile).parent
+    manifest = (tree / folder / 'go.mod').read_text(encoding='utf-8')
+    module, = re.findall(r'^module\s+(\S+)', manifest, re.M)
+    lines = (tree / profile).read_text(encoding='utf-8').splitlines()
+    if not lines or lines[0] not in ('mode: set', 'mode: count', 'mode: atomic'):
+        raise RuntimeError('invalid Go coverage header')
+    hits = set()
+    for line in lines[1:]:
+        block = re.fullmatch(r'(.+\.go):(\d+)\.\d+,(\d+)\.\d+ (\d+) (\d+)', line)
+        if not block or not block[1].startswith(module + '/') or block[1].endswith('_test.go'):
+            raise RuntimeError('invalid Go coverage block')
+        source = (folder / block[1].removeprefix(module + '/')).as_posix()
+        if source not in tracked or not 1 <= int(block[2]) <= int(block[3]) <= len((tree / source).read_bytes().splitlines()):
+            raise RuntimeError('unmapped Go coverage source')
+        if int(block[4]) and int(block[5]):
+            hits.add(source)
+    if not hits:
+        raise RuntimeError('missing Go coverage hits')
+    return hits
+
+
 def go_total(text):
     value, = re.findall(r'^total:\s+\(statements\)\s+(\d+(?:\.\d+)?)%\s*$', text, re.M)
     return percent(float(value), 100)
@@ -123,6 +171,20 @@ def _source(language, name, module, tracked):
     raise ValueError('coverage artifact describes ambiguous sources or sources outside this head')
 
 
+def _module_sources(language, tracked):
+    """Assign source files to their nearest tracked manifest, not a workspace parent."""
+    modules = {}
+    for path in tracked:
+        source = PurePosixPath(path)
+        if EXTENSIONS.get(source.suffix.lower()) != language or source.name.endswith('.gradle.kts'):
+            continue
+        for folder in source.parents:
+            if any((folder / name).as_posix() in tracked for name in MANIFESTS[language]):
+                modules[path] = folder
+                break
+    return modules
+
+
 def import_reports(repo, root, files, head):
     """Import distinct module outputs into a private destination and verify those exact bytes."""
     patterns = {'javascript': ('lcov.info', '**/coverage/lcov.info'),
@@ -131,6 +193,8 @@ def import_reports(repo, root, files, head):
     tracked = set(files)
     imported = {}
     for language, choices in patterns.items():
+        owners = _module_sources(language, tracked)
+        missing = set(owners.values())
         for path in sorted({p for pattern in choices for p in repo.glob(pattern)}):
             relative = path.relative_to(repo)
             if ',' in str(relative) or '\n' in str(relative):
@@ -147,12 +211,23 @@ def import_reports(repo, root, files, head):
                       else Path(*relative.parts[:relative.parts.index('build')]) if 'build' in relative.parts
                       else Path('.'))
             sources = {n: _source(language, n, module, tracked) for n in names}
+            # An aggregate percentage spanning multiple packages cannot prove
+            # the minimum for each. Only verified source records count, never
+            # the name of the directory containing the report.
+            measured = {owners.get(source) for source in sources.values()}
+            if None in measured or len(measured) != 1:
+                raise ValueError('coverage report must measure one tracked module')
+            missing.difference_update(measured)
             if language == 'javascript':
                 # LCOV source paths are relative to the build module, Sonar's are repo-relative.
                 lines = dest.read_text(encoding='utf-8').splitlines()
                 dest.write_text(''.join(('SF:' + sources[s[3:]] if s.startswith('SF:') else s) + '\n'
                                         for s in lines), encoding='utf-8')
             imported.setdefault(language, []).append(dest.relative_to(root).as_posix())
+        # With no reports at all measure() records the existing per-language
+        # blocker. Reject partial coverage before a subset can yield a minimum.
+        if missing and language in imported:
+            raise ValueError(f'missing {language} module coverage: {min(missing)}')
     return imported
 
 

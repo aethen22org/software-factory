@@ -986,7 +986,9 @@ class HermesSurfaceTest(unittest.TestCase):
                        "scripts/quality_env.py", "scripts/quality_tools.py", "scripts/quality_sonar.py",
                        "scripts/quality_policy.py", "scripts/quality_exceptions.py", "scripts/quality_coverage.py",
                        "scripts/quality.golangci.yml", "scripts/quality.tflint.hcl", "scripts/quality.osv.toml",
-                       "scripts/quality.trivyignore")
+                       "scripts/quality.trivyignore", "scripts/quality.trivy.rego", "scripts/quality.semgrep.yaml",
+                       "scripts/quality_checkov/__init__.py", "scripts/quality_checkov/privileged.py",
+                       "scripts/policies/quality.rego")
 
     def fixture(self, omit=()):
         role_files = [f"skills/factory-{role}/SKILL.md" for role in self.roles]

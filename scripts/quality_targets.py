@@ -7,7 +7,10 @@ from quality_policy import EXTENSIONS
 FRAMEWORKS = {'terraform': 'terraform', 'dockerfile': 'dockerfile', 'kubernetes': 'yaml',
               'openshift': 'yaml', 'github_actions': 'yaml', 'serverless': 'yaml',
               'cloudformation': 'yaml', 'azurearm': 'yaml', 'azure-arm': 'yaml', 'azure_resource_manager': 'yaml',
-              'ansible': 'yaml', 'yaml': 'yaml', 'shell': 'shell', 'bash': 'shell'}
+              'ansible': 'yaml', 'yaml': 'yaml', 'helm': 'yaml', 'kustomize': 'yaml',
+              'openapi': 'yaml', 'argo_workflows': 'yaml', 'azure_pipelines': 'yaml',
+              'bitbucket_pipelines': 'yaml', 'circleci_pipelines': 'yaml', 'gitlab_ci': 'yaml',
+              'github_configuration': 'yaml', 'gitlab_configuration': 'yaml', 'bitbucket_configuration': 'yaml'}
 PLANS = ('plan.json', 'tfplan.json', 'terraform-plan.json')
 LOCKS = {'python': ('pipfile.lock', 'poetry.lock', 'pdm.lock', 'uv.lock', 'pylock.toml'),
          'javascript': ('package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock'),
@@ -106,19 +109,27 @@ def _iac_targets(tool, data):
                 for row in report['results'][key]:
                     if not row.get('check_id'):
                         raise ValueError('missing Checkov check identity')
-                    yield kind, row['file_path']
+                    if kind != 'yaml' or row['check_id'] == 'CKV_FACTORY_1':
+                        yield kind, row['file_path']
     else:
         for row in data['Results']:
-            if row.get('Misconfigurations'):
+            if row.get('Misconfigurations') and (row['Type'].lower() != 'yaml' or any(
+                    check['ID'] == 'FACTORY-YAML-001' for check in row['Misconfigurations'])):
                 yield row['Type'].lower(), row['Target']
 
 
 def inspected(tool, root, files, data, manifest):
     """Return languages backed by actual scan paths. Plans never qualify source scans."""
     langs = set()
+    seen = set()
     if tool == 'semgrep':
         for name in data['paths']['scanned']:
-            langs.add(_language(_tracked(root, name, files)))
+            path = _tracked(root, name, files)
+            seen.add(path)
+            langs.add(_language(path))
+        for language in ('shell', 'yaml'):
+            if any(_language(p) == language and p not in seen for p in files):
+                langs.discard(language)
     elif tool == 'bandit':
         for name in data['metrics']:
             if _language(_tracked(root, name, files)) == 'python':
@@ -130,10 +141,19 @@ def inspected(tool, root, files, data, manifest):
             path = _tracked(root, raw, files)
             if manifest:
                 # A single-file invocation may report a basename relative to its own root.
+                if tool == 'trivy' and raw == '.':
+                    path = _tracked(root, data['ArtifactName'], files)
                 if kind == plan_type and (path == manifest or raw.lstrip('/') == Path(manifest).name):
                     found = True
             elif path and kind in FRAMEWORKS and FRAMEWORKS[kind] == _language(path):
+                seen.add(path)
                 langs.add(FRAMEWORKS[kind])
+            elif (tool == 'trivy' and kind == 'terraform'
+                  and any(p.endswith('.tf') and Path(p).parent == Path(raw) for p in files)):
+                # Clean checks may be grouped under the module directory.
+                langs.add('terraform')
+        if any(_language(p) == 'yaml' and p not in seen for p in files):
+            langs.discard('yaml')
         if manifest and not found:
             raise RuntimeError(f'{tool} did not inspect the requested plan')
     elif tool in ('golangci', 'govulncheck') and Path(manifest).name == 'go.mod':
