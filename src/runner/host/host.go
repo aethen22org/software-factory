@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+
+	"software-factory/spawn"
 )
 
 // Command never invokes a shell or searches the working directory for a program.
@@ -14,13 +16,13 @@ func Command(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	var cmd *exec.Cmd
 	switch {
 	case len(args) >= 2 && args[0] == "gh" && args[1] == "api":
-		cmd = exec.CommandContext(ctx, "gh", "api")
+		cmd = spawn.NoConsole(exec.CommandContext(ctx, "gh", "api"))
 	case len(args) >= 3 && args[0] == "gh" && args[1] == "repo" && args[2] == "list":
-		cmd = exec.CommandContext(ctx, "gh", "repo", "list")
+		cmd = spawn.NoConsole(exec.CommandContext(ctx, "gh", "repo", "list"))
 	case len(args) >= 3 && args[0] == "gh" && args[1] == "run" && args[2] == "download":
-		cmd = exec.CommandContext(ctx, "gh", "run", "download")
+		cmd = spawn.NoConsole(exec.CommandContext(ctx, "gh", "run", "download"))
 	case len(args) >= 2 && args[0] == "docker" && dockerCommand(args[1:]):
-		cmd = exec.CommandContext(ctx, "docker")
+		cmd = spawn.NoConsole(exec.CommandContext(ctx, "docker"))
 	default:
 		return nil, errors.New("unsupported host command")
 	}

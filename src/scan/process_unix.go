@@ -4,7 +4,6 @@ package scan
 
 import (
 	"errors"
-	"os/exec"
 	"syscall"
 )
 
@@ -21,4 +20,3 @@ func probePID(pid int) string {
 	}
 	return alive
 }
-func detach(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} }

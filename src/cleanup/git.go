@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"software-factory/config"
+	"software-factory/spawn"
 )
 
 const (
@@ -31,7 +32,7 @@ var (
 type refs struct{ ref, local, remote, base, defaultBranch string }
 
 func git(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects")
+	cmd := spawn.NoConsole(exec.Command("git", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects"))
 	cmd.Dir = dir
 	cmd.Args = append(cmd.Args, args...)
 	data, err := cmd.Output()

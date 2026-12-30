@@ -14,6 +14,7 @@ import (
 
 	"software-factory/config"
 	"software-factory/policy"
+	"software-factory/spawn"
 )
 
 func Sonar(cfg config.Config, args []string) error {
@@ -195,7 +196,7 @@ func (s *server) scan(root, project, head string, options, yaml []string) (strin
 	if len(yaml) > 0 {
 		args = append(args, "-Dsonar.yaml.activate=true", "-Dsonar.log.level=DEBUG")
 	}
-	cmd := exec.Command("sonar-scanner")
+	cmd := spawn.NoConsole(exec.Command("sonar-scanner"))
 	if err = validateScanner(cmd, root, args); err != nil {
 		return "", outcome{}, err
 	}
@@ -270,10 +271,10 @@ func (s *server) canary(project, head string, q map[string]any) error {
 		if err = config.WriteFile(filepath.Join(root, "exercise.py"), []byte(script)); err != nil {
 			return err
 		}
-		if _, err = execute(root, exec.Command("coverage", "run", "exercise.py")); err != nil {
+		if _, err = execute(root, spawn.NoConsole(exec.Command("coverage", "run", "exercise.py"))); err != nil {
 			return err
 		}
-		if _, err = execute(root, exec.Command("coverage", "xml", "--include=sample.py")); err != nil {
+		if _, err = execute(root, spawn.NoConsole(exec.Command("coverage", "xml", "--include=sample.py"))); err != nil {
 			return err
 		}
 		opts := []string{"-Dsonar.sources=sample.py", "-Dsonar.python.coverage.reportPaths=coverage.xml"}

@@ -18,6 +18,7 @@ import (
 	"go.yaml.in/yaml/v3"
 	"software-factory/config"
 	"software-factory/install"
+	"software-factory/spawn"
 )
 
 const localProvider = "strata-local"
@@ -43,12 +44,11 @@ func startWorker(w worker) (int, error) {
 		args = append(args, "-s", name)
 	}
 	args = append(args, "--provider", w.provider, "--model", w.model)
-	cmd := exec.Command("hermes")
+	cmd := spawn.Detached(exec.Command("hermes"))
 	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = w.worktree
 	cmd.Env = append(os.Environ(), "FACTORY_STAGE_WORKER=1", "HERMES_HOME="+w.cfg.Home, "FACTORY_REPO="+w.cfg.Root, "FACTORY_PROGRESS="+w.cfg.Progress, "PATH="+w.cfg.Bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	cmd.Stdout, cmd.Stderr = out, out
-	detach(cmd)
 	if err = cmd.Start(); err != nil {
 		return 0, err
 	}

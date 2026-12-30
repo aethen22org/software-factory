@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"software-factory/config"
+	"software-factory/spawn"
 )
 
 const heads = "refs/heads/"
@@ -50,7 +51,7 @@ type session struct {
 }
 
 func git(args ...string) (string, error) {
-	cmd := exec.Command("git", "--no-replace-objects")
+	cmd := spawn.NoConsole(exec.Command("git", "--no-replace-objects"))
 	cmd.Args = append(cmd.Args, args...)
 	cmd.Env = append(os.Environ(), "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never")
 	data, err := cmd.Output()
@@ -87,7 +88,7 @@ type pull struct {
 }
 
 func githubHead(repo string, pr int, branch string) (string, error) {
-	cmd := exec.Command("gh", "pr", "view")
+	cmd := spawn.NoConsole(exec.Command("gh", "pr", "view"))
 	cmd.Args = append(cmd.Args, strconv.Itoa(pr), "--repo", repo, "--json", "state,isCrossRepository,baseRefName,headRefName,headRefOid")
 	raw, err := cmd.Output()
 	if err != nil {
@@ -318,17 +319,17 @@ func testCommand(args []string) (*exec.Cmd, error) {
 	var cmd *exec.Cmd
 	switch {
 	case starts("go", "test"), starts("go", "-C", "src", "test"):
-		cmd = exec.Command("go")
+		cmd = spawn.NoConsole(exec.Command("go"))
 	case starts("python", "-m", "pytest"), starts("python", "-m", "unittest"):
-		cmd = exec.Command("python")
+		cmd = spawn.NoConsole(exec.Command("python"))
 	case starts("node", "--test"):
-		cmd = exec.Command("node")
+		cmd = spawn.NoConsole(exec.Command("node"))
 	case starts("npm", "test"):
-		cmd = exec.Command("npm")
+		cmd = spawn.NoConsole(exec.Command("npm"))
 	case starts("gradle", "test"):
-		cmd = exec.Command("gradle")
+		cmd = spawn.NoConsole(exec.Command("gradle"))
 	case starts("terraform", "test"):
-		cmd = exec.Command("terraform")
+		cmd = spawn.NoConsole(exec.Command("terraform"))
 	default:
 		return nil, errors.New("expected an approved test runner after --")
 	}

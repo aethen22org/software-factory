@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 
+	"software-factory/spawn"
 	"software-factory/version"
 )
 
@@ -23,7 +24,7 @@ func build() error {
 	if err = os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
 		return err
 	}
-	cmd := exec.Command("go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false")
+	cmd := spawn.NoConsole(exec.Command("go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false"))
 	cmd.Args = append(cmd.Args, "-ldflags", "-X software-factory/version.Source="+digest, "-o", dest, ".")
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err = cmd.Run(); err != nil {

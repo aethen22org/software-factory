@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"software-factory/config"
+	"software-factory/spawn"
 	"software-factory/workflow"
 )
 
@@ -154,7 +155,7 @@ func startManager(cfg config.Config) error {
 	}
 	defer null.Close()
 	proc, err := os.StartProcess(exe, []string{exe, "runner-manager", "--factory"}, &os.ProcAttr{
-		Dir: cfg.Scripts, Files: []*os.File{null, null, null}, Sys: detached(),
+		Dir: cfg.Scripts, Files: []*os.File{null, null, null}, Sys: spawn.DetachedAttr(),
 	})
 	if err != nil {
 		return err
