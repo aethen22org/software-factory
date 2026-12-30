@@ -532,7 +532,9 @@ class SonarGateTest(unittest.TestCase):
             self.assertFalse((tree / 'scripts/generated.py').exists())
             self.assertEqual(coverage_paths, {'python': ['coverage.xml'], 'go': ['tests/fixtures/go_module/coverage.out']})
             self.assertIn('<source>scripts</source>', (tree / 'coverage.xml').read_text())
-            self.assertEqual((tree / coverage_paths['go'][0]).read_bytes(), profile.read_bytes())
+            self.assertEqual((tree / coverage_paths['go'][0]).read_text(),
+                             'mode: set\ntests/fixtures/go_module/value.go:2.1,2.2 1 1\n')
+            self.assertEqual(profile.read_text(), 'mode: set\nexample.org/fixture/value.go:2.1,2.2 1 1\n')
             return True
 
         with mock.patch.object(sonar, 'command', command), mock.patch.object(sonar, 'analyze') as scan, \

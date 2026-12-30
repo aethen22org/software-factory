@@ -106,8 +106,8 @@ def python_hits(path, tracked):
     return {path for (path, _), covered in measured.items() if covered}
 
 
-def go_hits(tree, profile, tracked):
-    """Resolve Go's import paths relative to the fixture module, never by basename."""
+def go_report(tree, profile, tracked):
+    """Rebase only the analysis copy from Go import paths to tracked Sonar paths."""
     folder = PurePosixPath(profile).parent
     manifest = (tree / folder / 'go.mod').read_text(encoding='utf-8')
     module, = re.findall(r'^module\s+(\S+)', manifest, re.M)
@@ -115,6 +115,7 @@ def go_hits(tree, profile, tracked):
     if not lines or lines[0] not in ('mode: set', 'mode: count', 'mode: atomic'):
         raise RuntimeError('invalid Go coverage header')
     hits = set()
+    normalized = [lines[0]]
     for line in lines[1:]:
         block = re.fullmatch(r'(.+\.go):(\d+)\.\d+,(\d+)\.\d+ (\d+) (\d+)', line)
         if not block or not block[1].startswith(module + '/') or block[1].endswith('_test.go'):
@@ -122,10 +123,12 @@ def go_hits(tree, profile, tracked):
         source = (folder / block[1].removeprefix(module + '/')).as_posix()
         if source not in tracked or not 1 <= int(block[2]) <= int(block[3]) <= len((tree / source).read_bytes().splitlines()):
             raise RuntimeError('unmapped Go coverage source')
+        normalized.append(source + line[block.end(1):])
         if int(block[4]) and int(block[5]):
             hits.add(source)
     if not hits:
         raise RuntimeError('missing Go coverage hits')
+    (tree / profile).write_text('\n'.join(normalized) + '\n', encoding='utf-8', newline='\n')
     return hits
 
 

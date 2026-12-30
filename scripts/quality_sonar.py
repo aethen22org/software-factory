@@ -374,6 +374,11 @@ def analyze(root, head, q, languages, *, smoke=False, coverage_paths=None,
         if not smoke:
             raise RuntimeError('missing Sonar token')
         token = server.bootstrap()
+    if tracked is None:
+        # Local builds also use a fresh, separate analysis checkout.
+        tracked = set(snapshot_files(root))
+        for profile in (coverage_paths or {}).get('go', []):
+            hits = hits.union(quality_coverage.go_report(root, profile, tracked))
     options = coverage_options(coverage_paths or {})
     if not (root / 'sonar-project.properties').is_file():
         options.extend(['-Dsonar.sources=.', '-Dsonar.exclusions=tests/**/*.py,**/*_test.go'])
@@ -384,8 +389,7 @@ def analyze(root, head, q, languages, *, smoke=False, coverage_paths=None,
         coverage_canary(server, token, project + '-canary', q, head)
     rules = conditions(q, bool(set(languages) - IAC))
     server.configure(project, rules, languages)
-    return execute(server, token, root, head, project, rules, options, languages,
-                   tracked if tracked is not None else snapshot_files(root), hits)
+    return execute(server, token, root, head, project, rules, options, languages, tracked, hits)
 
 
 def snapshot_files(root):
@@ -436,7 +440,7 @@ def go_reports(folder, tree, minimum, tracked):
         total = command(['go', 'tool', 'cover', '-func=coverage.out'], (tree / go).parent)
         if quality_coverage.go_total(total.stdout) < minimum:
             raise RuntimeError('CI Go coverage below minimum')
-        hits.update(quality_coverage.go_hits(tree, go, tracked))
+        hits.update(quality_coverage.go_report(tree, go, tracked))
         profiles.append(go)
     return profiles, hits
 
