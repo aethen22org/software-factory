@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - factory-ci
+    - factory-sonar

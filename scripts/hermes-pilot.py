@@ -37,8 +37,8 @@ def complete(request):
     messages = request["messages"]
     if (request["model"] != MODEL or request.get("tools") or request.get("stream")
             or not messages or len(json.dumps(messages)) > 96000
-            or any(m["role"] not in ("system", "user") or not isinstance(m["content"], str)
-                   for m in messages)):
+            or any(set(m) != {"role", "content"} or m["role"] not in ("system", "user")
+                   or not isinstance(m["content"], str) for m in messages)):
         raise ValueError("Expected text-only local review")
     response = strata({"model": MODEL, "messages": messages, "max_tokens": 2048,
                        "stream": False, "reasoning_effort": "none"})
@@ -54,7 +54,8 @@ def review(image, diff):
     if not diff.strip() or len(diff) > MAX_DIFF or b"\0" in diff:
         raise ValueError("Supply a nonempty UTF-8 text diff of at most 16000 bytes")
     prompt = TASK + diff.decode("utf-8")
-    argv = ["docker", "run", "--rm", "-i", "--network=none", "--read-only", "--cap-drop=ALL",
+    argv = ["docker", "run", "--rm", "-i", "--network=none", "--log-driver=none",
+            "--read-only", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=1g", "--cpus=1",
             "--tmpfs=/tmp:rw,noexec,nosuid,size=128m", image]
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

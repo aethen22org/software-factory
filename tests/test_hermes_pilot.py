@@ -18,6 +18,21 @@ ANSWER = {"model": pilot.MODEL, "choices": [{"finish_reason": "stop",
 
 
 class PilotTest(unittest.TestCase):
+    @patch.object(pilot.sys, "argv", ["hermes-pilot.py", "--check"])
+    @patch.object(pilot.sys, "stdout", new_callable=io.StringIO)
+    @patch.object(pilot.subprocess, "check_output", return_value="sha256:example")
+    @patch.object(pilot, "strata")
+    def test_preflight_has_no_inference(self, send, build, output):
+        send.return_value = {"data": []}
+        with self.assertRaises(RuntimeError):
+            pilot.main()
+        build.assert_not_called()
+        send.reset_mock()
+        send.return_value = {"data": [{"id": pilot.MODEL}]}
+        pilot.main()
+        send.assert_called_once_with()
+        self.assertIn("sha256:example", output.getvalue())
+
     @patch.object(pilot.http.client, "HTTPConnection")
     def test_only_local_text_request(self, connection):
         response = connection.return_value.getresponse.return_value
@@ -60,7 +75,7 @@ class PilotTest(unittest.TestCase):
         self.assertEqual(report, {"advisory": True, "diff_sha256": hashlib.sha256(diff).hexdigest(),
                                   "model": pilot.MODEL, "recommendations": "Check arithmetic."})
         command = popen.call_args.args[0]
-        for flag in ("--rm", "--network=none", "--read-only", "--cap-drop=ALL"):
+        for flag in ("--rm", "--network=none", "--log-driver=none", "--read-only", "--cap-drop=ALL"):
             self.assertIn(flag, command)
         for flag in ("--env", "--mount", "-v", "-e", "--privileged"):
             self.assertNotIn(flag, command)
