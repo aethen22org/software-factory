@@ -260,6 +260,35 @@ def evidence_text(rows):
                      for r in rows)
 
 
+def timing_key(event):
+    item, stage, attempt = event.get("item"), event.get("stage"), event.get("attempt")
+    # True and 1.0 both compare equal to attempt 1 in a Python dictionary.
+    if isinstance(item, str) and item and isinstance(stage, str) and stage and type(attempt) is int:
+        return item, stage, attempt
+    return None
+
+
+def positive_duration(event):
+    value = event.get("duration_s")
+    if not factory_config.valid_duration(value):
+        return None
+    seconds = float(value)
+    return seconds if seconds > 0 else None
+
+
+def summary_spans(events):
+    """Keep the first usable transcript measurement per attempt, even outside the window."""
+    spans = {}
+    for event in events:
+        if event.get("kind") != "worker-summary":
+            continue
+        key = timing_key(event)
+        seconds = positive_duration(event)
+        if key is not None and seconds is not None:
+            spans.setdefault(key, seconds)
+    return spans
+
+
 def main():
     progress = resolve_progress()
     _config_path, cfg = factory_config.find_config(__file__)
@@ -295,6 +324,7 @@ def main():
 
     health = defaultdict(lambda: {"n": 0, "fail": 0, "esc": 0, "dur": 0.0, "timed": 0, "workers": Counter()})
     evidence = skill_evidence(events, cfg)
+    spans = summary_spans(events)
     by_stage, by_item, by_error = defaultdict(Counter), defaultdict(Counter), defaultdict(Counter)
     for e in stages:
         role = evidence(e)
@@ -309,9 +339,11 @@ def main():
             h["fail"] += 1
         if e.get("status") == "escalated":
             h["esc"] += 1
-        # A legacy epoch timestamp is still a stage result, but not a timing sample.
-        if factory_config.valid_duration(e.get("duration_s")):
-            h["dur"] += float(e["duration_s"])
+        seconds = positive_duration(e)
+        if seconds is None and e.get("status") in ("ok", "fail", "blocked", "escalated"):
+            seconds = spans.get(timing_key(e))
+        if seconds is not None:
+            h["dur"] += seconds
             h["timed"] += 1
         h["workers"][e.get("worker") or "none"] += 1
     for stage in sorted(health):

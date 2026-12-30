@@ -122,6 +122,8 @@ def main():
     event.update(detail)
     progress = resolve_progress()
     factory_config.append_progress(progress, json.dumps(event, sort_keys=True) + "\n")
+    if a.kind == "stage" and a.status in ("ok", "fail", "blocked", "escalated") and event["duration_s"] == 0:
+        print("WARNING duration-zero: the scanner will measure elapsed time from the run transcript during collection.")
     print("logged " + json.dumps({k: event[k] for k in ("kind", "item", "stage", "status")}))
 
 
