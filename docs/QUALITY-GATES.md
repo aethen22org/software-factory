@@ -15,6 +15,10 @@ IaC has no Sonar coverage metric. Shell uses the pinned shell rules rather than 
 
 ## Run and review
 
+For an enrolled repository, follow [local CI](LOCAL-CI.md). Coding posts its
+delivery after publishing the PR. The scanner verifies CI independently. The
+manual toolset and quality receipt procedure below applies to other repositories.
+
 In a clean, trusted test environment with the [toolset](TOOLSET-INSTALL.md), run `python scripts/quality_gate.py --repo-path <directory> --key owner/repo#number --head <full-sha> --attempt 1`. It analyzes detached copies, writes `runs/<safe-key>-quality-1.json` in the control plane's runs directory (`paths.runs`, or `FACTORY_RUNS`), and prints the bot-marked issue comment. A host with no control-plane root falls back to the checkout the script lives in, so a CI runner never creates a stray machine path; pass `--json-out "$RUNNER_TEMP/quality-python.json"` to keep the report outside the checkout entirely. Exit 0 is green, 1 means policy failure, 2 means blocked. `--only` is diagnostic, measures no coverage and never emits a receipt. Run builds in isolation, not alongside credentials or untrusted processes. Local Sonar gets a fresh checkout after builds, not the build directory or its generated settings. A changed build HEAD or tracked file blocks the scan.
 
 For JS/TS and Kotlin start with no reports or stamps. Capture the build's full Git HEAD, generate each module's `coverage/lcov.info` or `build/reports/{jacoco,kover}/...` and verify HEAD and tracked files are unchanged. The trusted build must write an adjacent `<report>.factory` ASCII file containing `<40-lowercase-hex-head> <64-lowercase-hex-SHA256-of-report-bytes>` immediately on success. Never derive the head from a later checkout or stamp old data. Keep both files untracked and transfer them together. This binds bytes to a trusted build, not to filesystem times; it is not authentication of an untrusted producer. Use module-relative LCOV paths. The gate checks source membership, preserves module paths, normalizes LCOV names for Sonar and measures the least-covered module.
@@ -27,7 +31,7 @@ The Terraform controls distinguish unrestricted SSH (CKV_AWS_24, AWS-0107) from 
 
 Post the report unchanged, verify its author, timestamps, body, ID and current PR head, then post a separate coding receipt only on success. Never edit a report. A push or repair needs fresh checks and a new receipt before another approval. `sonar=ci` requires a successful job named exactly `sonar`; skipped, neutral and no-CI are not Sonar evidence. Missing CI is allowed only with verified local analysis configured. Full coverage, per-language tools and the newest report for the current run are checked independently at readiness and landing.
 
-## Operator-owned actions
+## Operator-owned actions for manual analysis
 
 Provisioning, workflow publication and toolchain dependency resolution are operator decisions; no worker, tick or runtime refresh performs them.
 
