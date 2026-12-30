@@ -95,6 +95,8 @@ committed template tracked, and the template carries variable names plus placeho
 Work type: `enhancement`, `bugfix` — complexity: `complexity-low`, `complexity-medium`, `complexity-high`.
 Phase: `factory:queued`, `factory:waiting-acceptance`, `factory:triage`, `factory:awaiting-approval`, `factory:spec`, `factory:spec-approval`, `factory:coding`, `factory:review`, `factory:escalated`, `factory:ready-to-merge`, `factory:done`, `factory:blocked`.
 `factory:ready-to-merge` is added by the **tick only** (#23 C4): adversary delivered + `mergeable=MERGEABLE` + `mergeStateStatus=CLEAN` + `open_threads()==0`. Workers never add it.
+Only the tick manages `factory:escalated` for repeated operator blockers. This pause is
+not the terminal `factory:blocked` label. Workers must not change either label.
 Locks: `factory:working-triage`, `factory:working-spec`, `factory:working-coding`, `factory:working-review`, `factory:working-adversary`, `factory:working-review-recheck`.
 Gates (you only): `factory:approve-triage`, `factory:approve-spec`, `factory:approve-merge`, `factory:revise-triage`, `factory:revise-spec`, `factory:abort`.
 
@@ -141,6 +143,9 @@ verbatim so a multi-word stage never collapses to `review` (#23 C5).
 | `review` + adversary delivered + 0 open threads + `MERGEABLE`/`CLEAN` | `none`; the tick adds `factory:ready-to-merge` once (#23 C4) |
 | `review` + adversary delivered + open threads | `adversary-delivered->recheck-review` (stage `review-recheck`, lock `factory:working-review-recheck`) with no round limit (#23 C5) |
 | `review-recheck-in-flight` (lock present) | the same process and evidence checks as every other worker |
+| exited review, adversary or recheck + first or changed blocker set | `empty-<stage>->respawn`, retain the lock |
+| exited worker + same blocker IDs on consecutive attempts of that stage | `<key> <stage> blocked`; add `factory:escalated` before releasing the lock, no respawn |
+| `escalated` | `none` until a fresh operator `factory: rerun <stage>`; keep the label until delivery is proved |
 | unreadable mergeability / thread read | `none`, `kind=ready-check status=fail` in the job log + stderr — fails closed, never labels (#23 C4) |
 | any phase + your `factory:abort` | `abort` |
 | `*-in-flight` (working label) | keep the lock while alive or uncertain. Only confirmed exits can trigger a retry. |
@@ -155,6 +160,26 @@ comments for the count and IDs. A top-level comment identifies a finding.
 Replies fold into their parent. Unknown entries cannot yield a clean verdict.
 Unverified reads block readiness. Rechecks use the outstanding IDs until they
 are resolved, with no attempt limit.
+
+`Factory blocker: <id> <operator-owned prerequisite>` is a disposition for missing
+provisioning, permission, a secret or a waiver decision. It is not a code deferral
+(`Factory verdict: <id> deferred`, still a failed delivery). A blocker overrides
+even a fixed or withdrawn verdict for the same ID. It cannot prove delivery, trigger
+a recheck or permit readiness. A later report must explicitly retire the ID.
+
+Keep the stage/attempt/PR headers and findings declaration. Name the prerequisite
+once without values, cite the earlier tool measurement instead of repeating it,
+verify the bot-marked PR report, log `--status blocked` and stop with the lock held.
+The scanner authenticates the current attempt, logs one sanitized `kind=blocker`
+row per attempt and compares sorted IDs, not descriptions or ticks. It rechecks
+all candidate processes before escalation. Live or unknown workers and unreadable
+evidence never authorize this transition. A successful pause logs `kind=escalated`;
+there is no issue comment. Cards have no issue label to apply.
+
+The tick clears the blocker escalation directly, outside ordinary `keep_labels`
+pruning, only after the forced attempt delivers. A failed removal leaves the label
+in place and logs `kind=prune status=fail`. A blocked rerun cannot reopen its own
+pause. The verified merge gate still takes precedence over a rerun.
 
 `ready_to_merge()` is reached from the `review` phase only (#23 F6). Spec C4 also listed
 `await-merge`; that needs no call — the item already carries `factory:ready-to-merge`, and the
@@ -298,12 +323,12 @@ logs or specs. Untracking in the PR checkout does not preserve a second checkout
 ### Daily operation
 
 Job-log schema (`scripts/factory-log.py`, one JSON object per line). Core keys: `ts`, `kind`
-(`tick | stage | worker-summary | spawn | prune | proposal | sync | merge | drift | cleanup`), `item`, `stage`,
+(`tick | stage | worker-summary | spawn | prune | blocker | escalated | proposal | sync | merge | drift | cleanup`), `item`, `stage`,
 `status`, `duration_s`, `worker`, `error`, `note`, `attempt`, `approved_by`, `approved_at`.
 Additive agent detail (#45 S2), omitted when not supplied: `thought` (<= 1200 chars),
 `commands` (<= 40 x 200 chars), `tools` (<= 20, sorted), `answers` (<= 3000 chars),
 `actions` (`label-add:`/`label-remove:`/`gate:`/`commit:`/`push:`/`pr:`/`tests:`/`findings:`/
-`verdict:`), `tool_calls`. Values pass `log_enrich.sanitize()`: credential shapes and
+`verdict:`/`blocker:`), `tool_calls`. Values pass `log_enrich.sanitize()`: credential shapes and
 token-like runs become `<redacted>`; Git evidence can retain a head, commit or push OID.
 `thought` is a public work summary, never a private reasoning trace. A worker may self
 report with `--thought/--commands/--tools/--answer/--actions/--tool-calls`; the scan extracts

@@ -23,8 +23,13 @@ review is not an empty review: stop, report the missing input and log blocked.
 3. Use `gh pr review --comment --body-file` for the PR report, giving each disposition,
    head, tests and outstanding decisions. Start with `Factory adversary: N=<full resulting oid>`
    and `Attempt <attempt>: PR #<number>` on separate lines. Include the shared query's
-   verdicts and push proof or `Factory findings:` alone if clean. After verifying complete
-   delivery, post an issue receipt with those same two lines, the PR report link and
+   verdicts and push proof; include `Factory findings:` if no new findings.
+   For an operator-only prerequisite, use `Factory blocker: <id> <operator-owned prerequisite>`
+   instead of a verdict. Name the prerequisite once, never a secret value, and cite the
+   earlier attempt that measured an unavailable tool rather than probing it again.
+   Verify the bot-marked PR report, log `--status blocked` and stop without a receipt
+   or lock release. Unfinished code work remains `deferred` with `--status fail`.
+   Only after verified delivery, post an issue receipt with those same two lines, the PR report link and
    final bot marker. Verify it
    before releasing only your working lock. On failure omit the receipt, preserve
    work, log and name the blocker; do not claim clean delivery.

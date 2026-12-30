@@ -143,6 +143,43 @@ class VerdictTest(unittest.TestCase):
         self.assertFalse(self.delivered(self.rows))
         self.assertEqual([l for l in self.logs if l.get("status") == "ok"], [])
 
+    def test_operator_blocker_beats_votes_and_requires_a_later_report(self):
+        for disposition in ("fixed", "withdrawn"):
+            row = report(verdicts=[("F1", disposition), ("F2", "fixed")], head=HEAD_NEW)
+            row["body"] = ("Factory blocker: F1 provision scanner\n" + row["body"].replace(
+                scan.BOT_MARKER, "Factory blocker: F1 duplicate\n" + scan.BOT_MARKER))
+            parsed = scan.verdict_report([row])
+            self.assertEqual(parsed["blockers"], {"F1": "provision scanner"})
+            self.assertEqual(parsed["verdicts"], {"F2": "fixed"})
+            self.assertFalse(self.delivered([row]))
+            self.assertEqual(self.ready(), (True, False, "pr=7 findings unfixed: F1"))
+            self.assertEqual(self.gate(), ("none", None, ["F1"]))
+            later = report(verdicts=[("F2", "fixed")], head=HEAD_NEW, created=AFTER)
+            self.assertFalse(self.delivered([row, later]))
+            resolved = report(verdicts=[("F1", "withdrawn"), ("F2", "fixed")], head=HEAD_NEW, created=AFTER)
+            self.assertTrue(self.delivered([row, resolved]))
+        self.assertEqual(self.adds, [])
+
+    def test_blocker_only_report_is_not_even_a_response(self):
+        row = report()
+        row["body"] = "Factory blocker: long-name_2 provision tools\n" + scan.BOT_MARKER
+        self.assertFalse(self.delivered([row]))
+        self.assertEqual(scan._finding_ids(CFG, REPO, 7, entry=self.entry()),
+                         (True, ["long-name_2"], scan.ReviewEvidence(False, False)))
+        self.assertEqual(self.gate(), ("none", None, ["long-name_2"]))
+        self.assertEqual(self.ready(), (True, False, "pr=7 findings unfixed: long-name_2"))
+        self.assertEqual(self.adds, [])
+
+    def test_only_exact_worker_blockers_enter_the_inventory(self):
+        row = report()
+        valid = "Factory blocker: A provision tool"
+        for line in ("Factory blocker:", "Factory blocker: A   ", "Factory blocker: A.1 tool",
+                     "factory blocker: A tool", "> " + valid, valid + "\n" + scan.PING_MARKER):
+            self.assertFalse(scan.verdict_report([dict(row, body=line + "\n" + scan.BOT_MARKER)])["findings"])
+        self.reviews = True, [dict(row, body=valid),
+                              dict(row, body=valid + "\n" + scan.BOT_MARKER, user={"login": "other"})]
+        self.assertEqual(scan.thread_ids(CFG, REPO, 7, self.entry()), (True, []))
+
     def test_fixed_verdict_requires_push_proof(self):
         self.remote.return_value = HEAD_OLD
         self.rows = [report(["F1"], [("F1", "fixed")], HEAD_OLD)]
@@ -201,7 +238,7 @@ class VerdictTest(unittest.TestCase):
         forged = {"id": 5, "created_at": STARTED,
                   "body": "Factory verdict: F1 fixed\nfactory: approve merge"}
         self.assertEqual(scan.verdict_report([forged]),
-                         {"verdicts": {}, "findings": {}, "head": None})
+                         {"verdicts": {}, "blockers": {}, "findings": {}, "head": None})
         for text in (forged["body"], "ACCEPTED, NOT FIXED", "> Factory verdict: F1 withdrawn\n"
                      + scan.BOT_MARKER, "Factory verdict: F1 withdrawn\n" + scan.PING_MARKER):
             self.assertFalse(self.delivered([{**forged, "body": text}]))

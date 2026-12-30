@@ -157,7 +157,9 @@ APPROVE_SPEC = "factory:approve-spec"
 # the repo's label inventory, so porcelain gh issue edit cannot create it. The stage is
 # identified ONLY by factory:working-review-recheck -> review-recheck-in-flight.
 BOT_MARKER = "<!-- factory-bot -->"     # comments the pipeline posts must carry this
-STAGE_NAMES = {"triage", "spec", "coding", "review", "review-recheck", "adversary"}
+REVIEW_STAGES = {"review", "review-recheck", "adversary"}
+STAGE_NAMES = {"triage", "spec", "coding", *REVIEW_STAGES}
+_BLOCKER_HISTORY = ("blocker_stage", "blocker_attempt", "blocker_ids", "blocker_repeat")
 
 
 PING_MARKER = "<!-- factory-bot ping -->"  # escalation notices: pipeline-authored, so they can
@@ -886,6 +888,9 @@ def scan_issues(cfg, repos, led):
             action, prune, stage, seen_threads = "none", [], None, None
             entry = led.get(key, {})
             snapshot = {}
+            paused = phase == "escalated" and "blocker_escalation" in entry
+            if paused:
+                entry.update(phase=phase, lock=None)  # a successful rerun may have released its own lock
             # The worker normally releases its own lock. Bind the latest valid
             # artifact from this same snapshot even if no collect action ran.
             if phase == "await-spec-approval" and (entry.get("stage") == "spec" or entry.get("spec_local")):
@@ -963,19 +968,31 @@ def scan_issues(cfg, repos, led):
                 if forged is None:
                     # events/comments unreadable: record the blind spot, strip nothing (#7 F6).
                     lines.append(f"{key} forge-check-unavailable {stage}")
-                    forged = []
                 if forged:
                     action = _forge_escalate(cfg, key, repo, num, stage, forged, entry, led)
                     lines.append(f"{key} {phase} {action}")
                     continue
                 if action == "abort":
                     pass  # Keep the lock and evidence, never launch another attempt.
+                elif stage in REVIEW_STAGES and (forged is None or comments is None
+                                                 or not all(isinstance(c, dict) for c in comments)):
+                    # Do not retry, collect or escalate through a gap in the gate evidence.
+                    if forged is not None:
+                        _review_unavailable(key, stage, "issue comments unreadable")
                 elif dead:
                     finished = run_finished(entry)
-                    delivered = finished and stage_delivered(cfg, repo, num, stage, labels, entry)
+                    delivered = finished and stage_delivered(cfg, repo, num, stage, labels, entry,
+                                                            snapshot=snapshot)
                     if entry.get("head_rewrite"):
                         _escalate_rewrite(key, entry, f"factory:working-{stage}")
                         action = "none"  # never adopt a rewritten baseline, even on retry
+                    elif delivered is None:
+                        action = "none"  # wait for readable blocker evidence, keeping the lock
+                    elif snapshot.get("attempt_blockers"):
+                        action = _blocker_action(cfg, key, led, stage, snapshot["attempt_blockers"], sig, labels)
+                        if action == "blocked":
+                            lines.append(f"{key} {stage} blocked")
+                            continue  # no work item; the label now owns the pause
                     elif delivered:
                         action = f"collect-{stage}"
                         _capture_rerun_proof(entry, stage, repo, num, labels)
@@ -1031,12 +1048,21 @@ def scan_issues(cfg, repos, led):
                                       "worker": "none",
                                       "note": f"rerun {sig[1]} vs merge approval {actor}"})
                         led[key] = entry
+                    elif paused and (not sig[1] or sig[1] == entry["blocker_escalation"]):
+                        pass  # a command already present at escalation cannot undo it
+                    elif phase == "escalated" and not entry and not _after_escalation(repo, num, command):
+                        pass  # lost history is not permission to replay a pre-pause command
                     elif rerun_consumed(cfg, repo, num, _rstage, labels, entry, sig[1], comments):
                         # The forced attempt already delivered: drop the stale scope so the phase
                         # action below spawns clean work, not the old split.
                         if not entry.get("revise_owns_scope"):
                             entry["scope"] = ""
+                        if paused:
+                            _clear_blocker(key, repo, num, _rstage, labels, entry)
                         led[key] = entry
+                    elif paused and _rerun_started(entry, _rstage, sig[1]):
+                        # The forced run already started. Retry its proof, not the launch.
+                        pass
                     else:
                         action = f"rerun-{_rstage}"
                         entry.pop("revise_owns_scope", None)
@@ -1438,8 +1464,8 @@ def forged_labels_in_window(cfg, repo, num, started_iso, end_iso):
     if start is None or end is None:
         return []
     ok, events = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/events",
-                                "--jq", '[.[] | select(.event=="labeled")]'])
-    if not ok or not isinstance(events, list):
+                                "--jq", '[.[] | select(.event=="labeled")]'], arrays_only=True)
+    if not ok or not isinstance(events, list) or not all(isinstance(ev, dict) for ev in events):
         return None
     inside = []
     for ev in events:
@@ -1452,8 +1478,8 @@ def forged_labels_in_window(cfg, repo, num, started_iso, end_iso):
         inside.append((name, at))
     if not inside:
         return []
-    ok, comments = gh_json_pages(["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/comments"])
-    if not ok or not isinstance(comments, list):
+    comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
+    if comments is None or not all(isinstance(c, dict) for c in comments):
         return None
     bot_latest = _latest_bot_comment(comments)
     if bot_latest is None:
@@ -1576,8 +1602,14 @@ def _bind_spec(repo, num, entry, comments, gate_owner, *, before=None):
     return True
 
 
+def _review_unavailable(key, stage, reason):
+    log_progress({"kind": "ready-check", "item": key, "stage": stage,
+                  "status": "fail", "worker": "none", "error": str(reason)[:200]})
+    return None
+
+
 def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=None,
-                    strict=False, issue_comments=None):
+                    strict=False, issue_comments=None, snapshot=None):
     """Only a confirmed exit can use the duplicate-prevention shortcuts on failed reads."""
     if strict:
         started = _utc(entry.get("run_started_at"))
@@ -1596,20 +1628,40 @@ def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=Non
             header = [f"Factory review: N={pr_data['headRefOid']}", f"Attempt {attempt}: PR #{pr}"]
             return _reported_on_pr(pr_data, owner, header, started, now)
 
-    if stage in ("review", "merge"):
-        return True          # never double-post the initial review findings
-    if stage in ("adversary", "review-recheck"):
+    if stage == "merge" or (stage == "review" and not stage_attempt(entry, stage)):
+        return True          # never double-post a legacy review with no attempt to bind
+    if stage in REVIEW_STAGES:
         if entry.get("head_rewrite"):
             return False
         raw = entry.get("run_started_at")
         started = _utc(raw)
         if started is None or _future_start(repo, num, stage, raw, started):
             return True
-        ok, pr = _review_pr(cfg, repo, num, entry)
+        snapshot = {} if snapshot is None else snapshot
+        ok, pr = _review_pr(cfg, repo, num, entry, snapshot)
+        if ok:
+            ok, reason, evidence = _finding_ids(cfg, repo, pr, review_comments, entry, snapshot=snapshot)
+        else:
+            reason = pr
         if not ok:
-            return not strict
-        ok, _, evidence = _finding_ids(cfg, repo, pr, review_comments, entry)
-        if not ok or evidence.delivered is None:
+            _review_unavailable(f"{repo}#{num}", stage, reason)
+            # #39 permits collection only. An outstanding blocker needs a positive read.
+            # A failed review read cannot prove a blocker, but also cannot prove delivery.
+            return None if (snapshot.get("report") or {}).get("blockers") or entry.get("blocker_stage") == stage else not strict
+        if snapshot["report"]["blockers"]:
+            if entry.get("stage") != stage:
+                return _review_unavailable(f"{repo}#{num}", stage, "blocker stage and lock disagree")
+            # Initial review has no spawn_head. Bind the report to the current PR tip
+            # without reading the paginated comments or reviews again.
+            if not snapshot.get("remote_head") or "state" in snapshot:
+                if not _review_identity(repo, num, pr, snapshot):
+                    return _review_unavailable(f"{repo}#{num}", stage, "blocker PR identity unreadable")
+                _record_review_actions(cfg, entry, snapshot)
+            return False
+        if stage == "review":
+            # Opening a finding is legitimate review work, not a deferral.
+            return "deferred" not in snapshot["report"]["verdicts"].values()
+        if evidence.delivered is None:
             return not strict and not entry.get("head_rewrite")
         return evidence.delivered and not entry.get("head_rewrite")
     if stage == "triage":
@@ -1748,6 +1800,7 @@ def _revision_report(body, stage, num, *, local=False):
 # status=ok (#40 attempts 2/3). Verdicts are the only evidence delivery is judged on now, and
 # they are NEVER a gate signal (#7 forge guard stays untouched).
 _VERDICT_LINE = re.compile(r"^Factory verdict:\s*([A-Za-z0-9_-]+)\s+(\S+)$")
+_BLOCKER_LINE = re.compile(r"^Factory blocker:\s*([A-Za-z0-9_-]+)\s+(\S.*)$")
 _FINDINGS_LINE = re.compile(r"^Factory findings:\s*(.+)$")
 _HEAD_LINE = re.compile(r"^Factory head:\s*([0-9a-fA-F]{40})$")
 
@@ -1765,13 +1818,14 @@ def _parsable_report(body):
 
 def _report_time(row):
     # Reviews use submitted_at. An edit (updated_at) never freshens an old reply.
-    return _utc(row.get("submitted_at", row.get("created_at"))) if isinstance(row, dict) else None
+    if isinstance(row, dict):
+        return _utc(row.get("submitted_at", row.get("submittedAt", row.get("created_at"))))
 
 
 def verdict_report(items, *, started=None):
     """Union declarations, but take verdicts and proof from ONE report, never a collage."""
     findings = {}
-    report = {"verdicts": {}, "findings": findings, "head": None}
+    report = {"verdicts": {}, "blockers": {}, "findings": findings, "head": None}
     rows = sorted((r for r in items or [] if isinstance(r, dict)),
                   key=lambda r: _report_time(r) or datetime.min.replace(tzinfo=timezone.utc))
     for row in rows:
@@ -1779,12 +1833,15 @@ def verdict_report(items, *, started=None):
         if not _parsable_report(body):
             continue
         at = _report_time(row)
-        votes, heads, declared = {}, [], {}
+        votes, blockers, heads, declared = {}, {}, [], {}
         for line in body.splitlines():
             m = _VERDICT_LINE.fullmatch(line)
             if m and m[2].lower() in ("fixed", "withdrawn", "deferred"):
                 # Contradictory or duplicate lines are not a terminal decision.
                 votes[m[1]] = m[2].lower() if m[1] not in votes else "deferred"
+            m = _BLOCKER_LINE.fullmatch(line)
+            if m:
+                blockers.setdefault(m[1], m[2].strip())
             m = _FINDINGS_LINE.fullmatch(line)
             if m:
                 tokens = m[1].split()
@@ -1796,12 +1853,15 @@ def verdict_report(items, *, started=None):
                 heads.append(m[1].lower())
         findings.update(declared)
         # A partial re-list cannot silently drop an earlier verdict (notably a deferral).
-        for key in votes:
+        for key in blockers:
+            votes.pop(key, None)  # a blocker overrides even a proved fix in this body
+        for key in (*votes, *blockers):
             findings.setdefault(key, "")
         if at is None or (started and at < started):
             continue
-        if votes or "Factory findings:" in body.splitlines():
-            report.update(verdicts=votes, head=heads[0] if len(heads) == 1 else None, at=at)
+        if votes or blockers or "Factory findings:" in body.splitlines():
+            report.update(verdicts=votes, blockers=blockers, source=row,
+                          head=heads[0] if len(heads) == 1 else None, at=at)
         elif declared:
             # A reviewer may re-raise the same ID after a terminal decision.
             for key in declared:
@@ -1815,7 +1875,7 @@ def _worker_authored(row, worker):
             and bool(worker) and same_login(user["login"], worker))
 
 
-def worker_report(row, owner, pr, tip):
+def worker_report(row, owner, pr, tip, *, for_actions=False):
     """Authenticate one actual PR write for logging and cleanup, not a quoted body.
 
     Accept the REST and gh pr list shapes already read by the scan. This is not
@@ -1839,6 +1899,9 @@ def worker_report(row, owner, pr, tip):
                    for line in declarations)):
         return None
     report = verdict_report([{"body": body, "submitted_at": at}])
+    if report["blockers"]:
+        # A published blocker is an action, never a receipt or cleanup proof.
+        return dict(report, stage=stage[1], attempt=int(attempt[1]), at=at) if for_actions else None
     if report["verdicts"] and report["head"] != tip:
         return None
     if "withdrawn" in report["verdicts"].values() and not any(
@@ -1851,16 +1914,23 @@ def _record_review_actions(cfg, entry, snapshot):
     """Use the scan's snapshot, never a second read or transcript prose."""
     stage = entry.get("stage")
     started = _utc(entry.get("run_started_at"))
-    if (stage not in ("review", "adversary", "review-recheck") or not started
-            or not entry.get("run_out") or entry.get("collected_out") == entry["run_out"]):
+    collecting = entry.get("run_out") and entry.get("collected_out") != entry["run_out"]
+    selected = snapshot.get("report", {})
+    if stage not in REVIEW_STAGES or not started or not (collecting or selected.get("blockers")):
         return
     pr, tip = snapshot.get("number"), snapshot.get("headRefOid") or snapshot.get("remote_head")
     if type(pr) is not int or entry.get("pr") not in (None, pr) or not isinstance(snapshot.get("reviews"), list):
         return
     for row in snapshot["reviews"]:
-        report = worker_report(row, factory_config.worker_login(cfg), pr, tip)
+        report = worker_report(row, factory_config.worker_login(cfg), pr, tip, for_actions=True)
         if (not report or report["stage"] != stage or report["at"] < started
                 or report["attempt"] != stage_attempt(entry, stage)):
+            continue
+        if report["blockers"] and row is selected.get("source"):
+            # Only the selected, current-attempt review can trigger a label write.
+            # Revalidate it even if a previous tick already collected the footer.
+            snapshot["attempt_blockers"] = report["blockers"]
+        if not collecting:
             continue
         actions = [f"pr:{pr}"]
         # verdict_report includes votes in its inventory. Only declarations
@@ -1869,7 +1939,57 @@ def _record_review_actions(cfg, entry, snapshot):
         if ids:
             actions.append("findings:" + ",".join(ids))
         actions.extend(f"verdict:{key} {vote}" for key, vote in report["verdicts"].items())
+        actions.extend(f"blocker:{key}" for key in sorted(report["blockers"]))
         entry["run_actions"] = list(dict.fromkeys([*entry.get("run_actions", []), *actions]))
+
+
+def _blocker_action(cfg, key, led, stage, blockers, sig, labels=()):
+    """Record distinct attempts, not ticks. A refused spawn or label write can be retried."""
+    entry = led[key]
+    attempt, ids = stage_attempt(entry, stage), sorted(blockers)
+    previous = entry.get("blocker_attempt") if entry.get("blocker_stage") == stage else None
+    event = {"item": key, "stage": stage, "attempt": attempt, "worker": "none",
+             "blocker_ids": [log_enrich.sanitize(i, 120) for i in ids]}
+    if previous != attempt:
+        repeated = previous == attempt - 1 and entry.get("blocker_ids") == ids
+        note = "; ".join(dict.fromkeys(blockers[i] for i in ids))
+        if key.startswith("project:"):
+            note = "escalation unavailable: not an issue key; " + note
+        if log_progress({**event, "kind": "blocker", "status": "blocked",
+                         "note": log_enrich.sanitize(note, 1000)}) is False:
+            return "none"  # preserve the attempt until the job log accepts it
+        entry.update(blocker_stage=stage, blocker_ids=ids, blocker_attempt=attempt,
+                     blocker_repeat=repeated)
+    if not entry.get("blocker_repeat") or entry["blocker_ids"] != ids:
+        return f"empty-{stage}->respawn"
+    if not reverify_before_spawn(cfg, key, led, stage)[0]:
+        return "none"
+    if ESCALATED not in labels:
+        ok, msg = _escalate_label(key, ESCALATED)
+        if not ok:
+            print(f"ESCALATE-FAIL {key}: {str(msg)[:200]}", file=sys.stderr)
+            return "none"
+    if not key.startswith("project:"):  # cards have no lock label to release
+        repo, num = key.rsplit("#", 1)
+        if not release_lock(key, repo, int(num), f"factory:working-{stage}", stage)[0]:
+            return "none"
+    # A previous (possibly itself blocked) rerun must not reopen this escalation.
+    entry.update(phase="escalated", lock=None, blocker_escalation=sig[1] if sig else entry.get("rerun_signal_id"))
+    log_progress({**event, "kind": "escalated", "status": "escalated"})
+    return "blocked"
+
+
+def _clear_blocker(key, repo, num, stage, labels, entry):
+    """Only a delivered operator rerun can clear this keep_labels marker."""
+    ok, msg = remove_labels(repo, num, [ESCALATED])
+    if not ok:
+        log_progress({"kind": "prune", "item": key, "stage": stage, "status": "fail",
+                      "worker": "none", "error": f"remove {ESCALATED}: {str(msg)[:200]}"})
+        print(f"PRUNE-FAIL {key} remove {ESCALATED}: {str(msg)[:200]}", file=sys.stderr)
+        return
+    for field in (*_BLOCKER_HISTORY, "blocker_escalation"):
+        entry.pop(field, None)
+    entry.update(phase=phase_from_labels([l for l in labels if l != ESCALATED]), lock=None)
 
 
 def _item_git(repo, *args):
@@ -2003,6 +2123,8 @@ def verdict_delivery(repo, entry, comments, reviews, inline_ids, snapshot=None, 
     rows = comments + reviews
     # Every inline thread counts, but only the configured pipeline account can retire one.
     report = verdict_report((r for r in rows if _worker_authored(r, worker)), started=started)
+    if snapshot is not None:
+        snapshot["report"] = report  # the same authenticated body for delivery and escalation
     votes = report["verdicts"]
     proof = push_proof(entry, report, repo, snapshot)
     # Preserve the inline ID type for finding_rounds. A numeric verdict is the same ID.
@@ -2014,11 +2136,13 @@ def verdict_delivery(repo, entry, comments, reviews, inline_ids, snapshot=None, 
     if entry and (not started or started > _utc(utc_now())):
         # A ledger with no usable lower bound cannot establish retirement. A standalone
         # thread inventory (no run) may still count explicit withdrawals.
-        return list(required.values()), ReviewEvidence(False, None)
+        return list(required.values()), ReviewEvidence(False, False if report["blockers"] else None)
     retired = {key for key, word in votes.items()
                if word == "withdrawn" or (word == "fixed" and proof is True)}
     pending = [cid for key, cid in required.items()
                if key not in retired or key.startswith("unattributed-")]
+    if report["blockers"]:
+        return pending, ReviewEvidence(False, False)
     if "at" not in report:
         # Empty arrays, old reports and fresh prose are observed misses. Malformed dates
         # are not evidence of an empty run (#39); only collection may fail open on them.
@@ -2200,6 +2324,19 @@ def _triage_baseline(comments, worker, num, signal_id=None, *, approved_at=None)
     return baseline if approved_at else None
 
 
+def _after_escalation(repo, num, command):
+    """Without a ledger, only GitHub can order a rerun against the existing pause."""
+    events = _api_rows(f"repos/{repo}/issues/{num}/events")
+    if events is None or not all(isinstance(ev, dict) for ev in events):
+        return _review_unavailable(f"{repo}#{num}", "escalated", "label events unreadable")
+    requested = _utc(command.get("ts"))
+    for ev in reversed(events):
+        if (ev.get("label") or {}).get("name") == ESCALATED:
+            applied = _signal_ts(ev)
+            return bool(ev.get("event") == "labeled" and applied and requested and requested > applied)
+    return False
+
+
 def rerun_delivered(cfg, repo, num, stage, labels, entry, comments=_UNREAD):
     """Strict delivery probe for rerun consumption -> True / False / None.
 
@@ -2207,12 +2344,32 @@ def rerun_delivered(cfg, repo, num, stage, labels, entry, comments=_UNREAD):
     stage. Consumption needs the opposite direction - an unreadable read returns None and the
     signal stays live, so a network blip can never spend the owner's forced attempt (#31 C2).
     """
-    if stage in ("review", "adversary", "review-recheck"):
-        # No issue-thread artifact to probe: findings live as PR review threads, so this returns
-        # True without delivery proof. The thread gate (open_threads() == 0 at ready-to-merge),
-        # not this function, protects that path; unreadable reads below still fail closed to
-        # None (#31 I3).
-        return True
+    if stage in REVIEW_STAGES:
+        if "blocker_escalation" not in entry:
+            return True  # ordinary reruns still rely on the thread gate (#31, #39)
+        # Clearing an actual pause needs a fresh report from THIS forced attempt.
+        started = _utc(entry.get("run_started_at"))
+        if not started or entry.get("stage") != stage:
+            return None
+        snapshot = {}
+        pok, pr = _review_pr(cfg, repo, num, entry, snapshot)
+        if not pok:
+            return _review_unavailable(f"{repo}#{num}", stage, pr)
+        tok, ids, evidence = _finding_ids(cfg, repo, pr, entry=entry, snapshot=snapshot)
+        if not tok:
+            return _review_unavailable(f"{repo}#{num}", stage, ids)
+        if snapshot["report"]["blockers"] or entry.get("head_rewrite"):
+            return False
+        if stage != "review":
+            if ids or evidence.delivered is not True:
+                return False
+            # The header and terminal verdicts must come from the same PR review.
+            source = snapshot["report"].get("source")
+            snapshot["reviews"] = [r for r in snapshot["reviews"] if r is source]
+        if not _review_identity(repo, num, pr, snapshot):
+            return _review_unavailable(f"{repo}#{num}", stage, "rerun PR identity unreadable")
+        header = [f"Factory {stage}: N={snapshot['headRefOid']}", f"Attempt {stage_attempt(entry, stage)}: PR #{pr}"]
+        return _reported_on_pr(snapshot, factory_config.worker_login(cfg), header, started, _utc(utc_now()))
     if stage == "triage":
         return "factory:awaiting-approval" in labels   # labels already in hand: no gh read
     if stage == "spec":
@@ -2254,23 +2411,19 @@ def rerun_delivered(cfg, repo, num, stage, labels, entry, comments=_UNREAD):
     return None
 
 
-def rerun_consumed(cfg, repo, num, stage, labels, entry, signal_id, comments=_UNREAD):
-    """Did THIS rerun comment drive an attempt that actually delivered?
-
-    A rerun signal is spent only when all three hold: the ledger records the same comment id
-    (a newer comment is a fresh request, not a stale one), the attempt the signal drove ran
-    (`stage_attempt >= rerun_attempt`), and the artifact is positively observed on GitHub.
-    Anything else keeps the signal live so the forced attempt still happens."""
+def _rerun_started(entry, stage, signal_id):
+    """A different signal or a refused spawn cannot count as a forced attempt."""
     if entry.get("rerun_signal_id") != signal_id or entry.get("rerun_stage", stage) != stage:
         return False
-    rec = entry.get("rerun_attempt")
-    if rec is None:
-        return False
     try:
-        rec = int(rec)
+        return 0 < int(entry.get("rerun_attempt")) <= stage_attempt(entry, stage)
     except (TypeError, ValueError):
         return False
-    if stage_attempt(entry, stage) < rec:
+
+
+def rerun_consumed(cfg, repo, num, stage, labels, entry, signal_id, comments=_UNREAD):
+    """Spend a signal only after its attempt ran and its artifact was positively observed."""
+    if not _rerun_started(entry, stage, signal_id):
         return False
     if rerun_delivered(cfg, repo, num, stage, labels, entry, comments) is not True:
         return False
@@ -2525,6 +2678,9 @@ def spawn_stage_worker(cfg, item, led, selected=None):
     # PIDs forever would eventually block a retry on an unrelated reused PID.
     entry.pop("windows_pids", None)
     entry.pop("pid_state", None)  # log the new PID's first verdict, even if it matches the last
+    if entry.get("blocker_stage") and entry["blocker_stage"] != stage:
+        for field in _BLOCKER_HISTORY:
+            entry.pop(field, None)  # even a stage without blockers breaks the sequence
     if (item.get("action") == f"rerun-{stage}" and entry.get("revise_stage") == stage
             and not entry.get("revise_consumed")):
         # A successful forced run supersedes the revision's clock. Its retries belong to
@@ -2684,9 +2840,10 @@ def _reported_on_pr(snapshot, owner, header, started, received):
         oid = review.get("commit_id", commit.get("oid") if isinstance(commit, dict) else None)
         if (at and started <= at <= received and isinstance(author, dict) and same_login(author.get("login"), owner)
                 and oid == snapshot["headRefOid"]
-                and len(lines) >= 4 and lines[:2] == header and lines[-1] == BOT_MARKER
+                and len(lines) >= 4 and lines[:2] == header and _parsable_report(review.get("body"))
                 and any(line.strip() for line in lines[2:-1])
-                and not any(re.fullmatch(r"Factory verdict:\s*\S+\s+deferred", line, re.I) for line in lines)):
+                and not any(_BLOCKER_LINE.fullmatch(line) or re.fullmatch(
+                    r"Factory verdict:\s*\S+\s+deferred", line, re.I) for line in lines)):
             return True
     return False
 
@@ -2878,6 +3035,9 @@ def _finding_ids(cfg, repo, pr, comments=None, entry=None, *, snapshot=None):
     snapshot.update(number=pr, reviews=reviews)
     pending, evidence = verdict_delivery(repo, entry or {}, comments, reviews, ids, snapshot,
                                          worker=factory_config.worker_login(cfg))
+    if snapshot["report"]["blockers"] and any(not isinstance(c, dict) or not isinstance(c.get("body"), str)
+                                               or not _report_time(c) for c in comments):
+        return False, "blocker discussion unreadable", None
     _record_review_actions(cfg, entry or {}, snapshot)
     return True, pending, evidence
 
@@ -2934,11 +3094,11 @@ def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None, *, revi
     tok, ids, evidence = findings
     if not tok:
         return fail(ids)
-    if int((entry or {}).get("adversary_attempt") or 0) <= 0:
-        return True, False, f"pr={pr} adversary not delivered"
     if ids:
         pending = ",".join(sorted(map(str, ids)))
         return True, False, f"pr={pr} findings unfixed: {pending}"
+    if int((entry or {}).get("adversary_attempt") or 0) <= 0:
+        return True, False, f"pr={pr} adversary not delivered"
     if threads:
         return True, False, f"pr={pr} open threads={threads}"
     if evidence.delivered is None:
@@ -2980,6 +3140,14 @@ def _review_gate(cfg, repo, num, labels, entry, phase, snapshot=None, comments=N
         log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
                       "worker": "none", "error": str(pr)[:200]})
         return "none", None, None
+    if handoff and entry.get("stage") in REVIEW_STAGES:
+        # A missing receipt must not replay the upstream handoff for a blocked review.
+        worker = factory_config.worker_login(cfg)
+        report = verdict_report((r for r in snapshot.get("reviews") or [] if _worker_authored(r, worker)),
+                                started=_utc(entry.get("run_started_at")))
+        if report["blockers"]:
+            _record_review_actions(cfg, entry, snapshot)
+            return "none", None, sorted(report["findings"])
     if not handoff:
         findings = _finding_ids(cfg, repo, pr, entry=entry, snapshot=snapshot)
         tok, ids, evidence = findings
@@ -2991,6 +3159,8 @@ def _review_gate(cfg, repo, num, labels, entry, phase, snapshot=None, comments=N
             log_progress({"kind": "ready-check", "item": key, "stage": phase, "status": "fail",
                           "worker": "none", "error": str(ids)[:200]})
             return "none", None, None
+        if snapshot["report"]["blockers"]:
+            return "none", None, ids
     # A recheck can bind receipts to the item-branch tip already read for push proof.
     # Readiness always requires live same-repo PR identity and mergeability as well.
     if (not handoff and not entry.get("repair") and (ids or evidence.delivered is not True)
@@ -3416,7 +3586,8 @@ def launch_pending(cfg, key, action):
 
 def _revision_state(led):
     """Snapshot just the request records: pending-only and idle ticks can both change them."""
-    fields = ("repair", "ready_head", "review_runs", "spec_comment", "rerun_proof", "card_status", "collected_out")
+    fields = ("repair", "ready_head", "review_runs", "spec_comment", "rerun_proof", "card_status", "collected_out",
+              *_BLOCKER_HISTORY, "blocker_escalation")
     return {key: {k: v for k, v in entry.items() if k.startswith("revise_") or k in fields}
             for key, entry in led.items() if any(k in entry for k in (*fields, "revise_signal_id"))}
 
