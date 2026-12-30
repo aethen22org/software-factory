@@ -36,10 +36,16 @@ blocked rather than reporting a clean review.
    alone if clean. Do not rely on inline writes. For `review-recheck`, re-list the
    assigned IDs, including inline IDs, and give each a verdict per the shared query.
    Revisit the existing thread until resolved. Never start a duplicate thread.
+   In either stage, use `Factory blocker: <id> <operator-owned prerequisite>` only
+   for operator action, not an unfinished code fix (`deferred`). Name it once without
+   secret values. Cite the earlier attempt that measured an unavailable tool and do
+   not measure it again. Keep the findings declaration even on a blocked attempt.
 3. Use `gh pr review --comment --body-file` for the PR report, giving the reviewed
-   head, tests, thread IDs and verdict even if clean. For `review`, start the report
-   with `Factory review: N=<full reviewed oid>` and `Attempt <attempt>: PR #<number>`
-   on separate lines. Verify it, then post an issue receipt with those same two lines,
+   head, tests, thread IDs and dispositions even if clean. Start the report with
+   `Factory review: N=<full reviewed oid>` (or `Factory review-recheck: N=<full reviewed oid>`)
+   and `Attempt <attempt>: PR #<number>` on separate lines. Verify the bot-marked report.
+   On an operator blocker, log `--status blocked` and stop without an issue receipt or
+   lock release. For successful review, post an issue receipt with those same two lines,
    the PR report link and final bot marker. Verify delivery
    before releasing only the assigned working lock. A recheck keeps its own stage
    and attempt, not a new phase. Report failed writes or

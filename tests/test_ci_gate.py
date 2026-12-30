@@ -147,7 +147,7 @@ class CIGateTest(Harness):
         self.comments = CHAIN
 
         def findings(*args, snapshot, **kwargs):
-            snapshot.update(number=7, reviews=REVIEWS, remote_head=HEAD)
+            snapshot.update(number=7, reviews=REVIEWS, remote_head=HEAD, report={"blockers": {}})
             return True, ['thread'], scan.ReviewEvidence(True, True)
 
         with patch.object(scan, '_finding_ids', findings):
