@@ -58,6 +58,13 @@ Use the built-in Sonar way profiles and the factory's overall-code gate. Analyze
 
 Verify the compute task, analysis ID, source files, coverage mapping, comparators and measured values. The control repository runs a negative coverage example and then a fully covered example. Scanner errors never qualify as a successful negative test. On Windows put the operator-provisioned `sonar-scanner.bat` directory on PATH outside the scan tree.
 
+Community Build may omit indexed YAML from its measures API. For YAML the
+factory verifies every tracked path and its language in the scanner index,
+keeps debug output private and logs the verified count. The YAML profile on
+the pilot server has no active rules. Semgrep, Trivy and the separate workflow
+checks enforce YAML security. For the other Sonar languages, require each
+source in the analysis component tree.
+
 ## Per-finding exceptions
 
 Use the single block below in the analyzed repository at the analyzed commit. No file means no waivers. A present but malformed registry blocks the run. Request review of one entry per unavoidable finding: `id`, `tool`, `rule`, repository-relative `path`, `hash` from the machine report, a specific `reason` and `expires` (UTC date YYYY-MM-DD, exclusive). No wildcards or tool-wide ignore lists. Remove the entry when fixed; missing justification or expiry, expiration, or a changed identity leaves the finding counted. Reviewers check every exception against raw output. This mechanism cannot waive coverage, availability or the Sonar gate.

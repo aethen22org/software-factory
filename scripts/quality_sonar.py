@@ -213,14 +213,29 @@ def command(argv, cwd, *, token=None, check=True):
                           stdin=subprocess.DEVNULL, capture_output=True, encoding='utf-8', timeout=1200)
 
 
-def scan(server, token, root, sha, project, options):
+def verify_yaml_index(output, expected):
+    # Community Build indexes YAML but omits files without measures from its API.
+    # Keep the scanner log private. A missing file or format change fails closed.
+    suffix = "' indexed with language 'yaml'"
+    indexed = {line.partition("DEBUG '")[2].removesuffix(suffix)
+               for line in output.splitlines() if line.endswith(suffix)}
+    if expected - indexed:
+        raise RuntimeError('Sonar did not index every tracked YAML file')
+    print(f'Sonar verified {len(expected)} YAML files in the scanner index')
+
+
+def scan(server, token, root, sha, project, options, yaml_files=frozenset()):
     """Wait for the submitted task before using its analysis or starting another scan."""
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp, 'task.txt')
         args = ['-Dsonar.host.url=' + server.url, '-Dsonar.projectKey=' + project,
                 '-Dsonar.scm.disabled=true', '-Dsonar.scm.revision=' + sha,
                 '-Dsonar.projectVersion=' + sha, '-Dsonar.scanner.metadataFilePath=' + str(report), *options]
-        command(quality_env.sonar_command(args, root), root, token=token)
+        if yaml_files:
+            args.extend(['-Dsonar.yaml.activate=true', '-Dsonar.log.level=DEBUG'])
+        proc = command(quality_env.sonar_command(args, root), root, token=token)
+        if yaml_files:
+            verify_yaml_index(proc.stdout, yaml_files)
         lines = report.read_text(encoding='utf-8').splitlines()
         metadata = {}
         for line in lines:
@@ -295,7 +310,8 @@ def write_report(server, project, sha, status, path):
 
 
 def execute(server, token, root, sha, project, rules, options, languages, tracked, hits):
-    analysis, result = scan(server, token, root, sha, project, options)
+    yaml_files = {p for p in tracked if source_language(p) == 'yaml'}
+    analysis, result = scan(server, token, root, sha, project, options, yaml_files)
     if report := os.environ.get('FACTORY_SONAR_REPORT'):
         write_report(server, project, sha, result, report)
     if not status_result(result, rules):
@@ -306,7 +322,8 @@ def execute(server, token, root, sha, project, rules, options, languages, tracke
                       f'{rules[metric][0]} {rules[metric][1]}', file=sys.stderr)
         return False
     server.verify_latest(project, sha, analysis)
-    analyzed_sources(server.components(project), languages, tracked, rules.get('coverage', ('LT', 0))[1], hits)
+    analyzed_sources(server.components(project), languages, set(tracked) - yaml_files,
+                     rules.get('coverage', ('LT', 0))[1], hits)
     server.verify_latest(project, sha, analysis)
     return True
 

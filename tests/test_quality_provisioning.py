@@ -397,6 +397,15 @@ class SonarGateTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'analysis changed'):
                     server.verify_latest('project', 'head', 'A')
 
+    def test_yaml_index_requires_each_exact_path_in_the_right_language(self):
+        paths = {'.github/workflows/quality.yml', 'config.yaml'}
+        lines = [f"01:02:03.456 DEBUG '{p}' indexed with language 'yaml'" for p in sorted(paths)]
+        sonar.verify_yaml_index('\n'.join(lines), paths)
+        for missing in ('', lines[0], lines[1].replace('config.yaml', 'other/config.yaml'),
+                        lines[1].replace("'yaml'", "'text'")):
+            with self.assertRaisesRegex(RuntimeError, 'every tracked YAML'):
+                sonar.verify_yaml_index(lines[0] + '\n' + missing, paths)
+
     def test_scanner_identity_must_match(self):
         server = sonar.Server('http://127.0.0.1:9000', '')
         with mock.patch.object(server, 'configure'), mock.patch.object(server, 'result'):
@@ -467,7 +476,8 @@ class SonarGateTest(unittest.TestCase):
     def test_analyze_only_submits_the_current_revision(self):
         seen = []
 
-        def scan(server, token, root, sha, project, options):
+        def scan(server, token, root, sha, project, options, yaml_files):
+            self.assertEqual(yaml_files, {'deploy.yaml'})
             seen.append(sha)
             return 'A1', {'status': 'OK', 'conditions': measured_conditions(sonar.conditions(CFG, True), coverage=90),
                           'ignoredConditions': False}
@@ -476,7 +486,8 @@ class SonarGateTest(unittest.TestCase):
             stub.return_value.components.return_value = {'app.py': component('py')}
             stub.return_value.configure.side_effect = lambda *args: seen.append('configure')
             with mock.patch.dict(os.environ, {'SONAR_TOKEN': 'tok'}, clear=False):
-                self.assertTrue(sonar.analyze(Path(self.tmp), 'a' * 40, CFG, ['python'], tracked=['app.py']))
+                self.assertTrue(sonar.analyze(Path(self.tmp), 'a' * 40, CFG, ['python', 'yaml'],
+                                              tracked=['app.py', 'deploy.yaml']))
         self.assertEqual(seen, ['configure', 'a' * 40])
 
     def test_ci_isolates_the_head_and_requires_both_coverage_inputs(self):
