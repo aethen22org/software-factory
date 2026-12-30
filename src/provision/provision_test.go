@@ -107,7 +107,7 @@ func TestGuards(t *testing.T) {
 	if err := Run(cfg, []string{"--check"}); err != nil {
 		t.Fatal(err)
 	}
-	if Run(cfg, nil) == nil || Run(cfg, []string{"unknown"}) == nil || !errors.Is(ForJob(cfg, "factory-scan.py"), errDenied) {
+	if Run(cfg, nil) == nil || Run(cfg, []string{"unknown"}) == nil || !errors.Is(ForJob(cfg, "factory-scan.sh"), errDenied) {
 		t.Fatal()
 	}
 	t.Setenv("FACTORY_STAGE_WORKER", "1")

@@ -28,7 +28,31 @@ func readReport(t *testing.T, cfg config.Config) daily {
 	return report
 }
 
-const auditText = "DRIFT none\nASSERT-DRIFT runtime/cron-tick.yaml enabled\nUSER-PATHS {\"scripts/owner\":[\"scripts/owner/a\",\"scripts/owner/b\"]}\nUSER-CONFIG scripts/owner files=2\nDRIFT-DETAIL skills/x drift\nunfiltered private diagnostic\n"
+const auditText = "DRIFT skills/x\nASSERT-DRIFT runtime/cron-tick.yaml enabled\nUSER-PATHS {\"scripts/owner\":[\"scripts/owner/a\",\"scripts/owner/b\"]}\nUSER-CONFIG scripts/owner files=2\nDRIFT-DETAIL skills/x +1/-0 unnamed\nunfiltered private diagnostic\n"
+
+func TestStageRequiresMatchingAttempt(t *testing.T) {
+	events := []event{
+		{Kind: "spawn", Item: "org/x#2", Stage: "coding", Attempt: json.RawMessage("0"), Status: "ok", Skills: []any{"factory-coding"}},
+		{Kind: "worker-summary", Item: "org/x#2", Stage: "coding", Attempt: json.RawMessage("0"), Duration: 42},
+	}
+	for _, tc := range []struct {
+		attempt json.RawMessage
+		avg     float64
+		source  string
+	}{
+		{nil, 0, "unknown"},
+		{json.RawMessage(`"0"`), 0, "unknown"},
+		{json.RawMessage("0"), 42, "observed"},
+	} {
+		stage := event{Kind: "stage", Item: "org/x#2", Stage: "coding", Attempt: tc.attempt, Status: "ok"}
+		report := daily{Health: map[string]*stageHealth{}}
+		report.summarize(config.Config{}, io.Discard, events, []event{stage})
+		h := report.Health["coding"]
+		if h.N != 1 || h.Avg != tc.avg || len(h.Skills) != 1 || h.Skills[0].Source != tc.source {
+			t.Errorf("attempt %q: %+v", tc.attempt, h)
+		}
+	}
+}
 
 func TestDailyHealth(t *testing.T) {
 	f := setup(t)
@@ -93,7 +117,7 @@ func TestDailyHealth(t *testing.T) {
 	if !slices.Equal(r.Stalled, []string{"org/x#2/coding"}) || r.Stalls[0].Count != 6 || r.Errors[0].Count != 6 {
 		t.Fatal(r)
 	}
-	for _, marker := range []string{"ticks actionable=1 tick_errors=1", "stage coding n=6 fail=6 escalated=0 avg_s=6894 workers={'codex': 6} CHOKEPOINT:failure-rate CHOKEPOINT:slow", "observed x1 skills/factory-coding/SKILL.md,skills/sql/SKILL.md", "CHOKEPOINT:stalled", "error x6", "proposals filed in window=1", "proposal org/example#1 check labels", "main_ci", "DRIFT none", "cleanup off"} {
+	for _, marker := range []string{"ticks actionable=1 tick_errors=1", "stage coding n=6 fail=6 escalated=0 avg_s=6894 workers={'codex': 6} CHOKEPOINT:failure-rate CHOKEPOINT:slow", "observed x1 skills/factory-coding/SKILL.md,skills/sql/SKILL.md", "CHOKEPOINT:stalled", "error x6", "proposals filed in window=1", "proposal org/example#1 check labels", "main_ci", "DRIFT skills/x", "DRIFT-DETAIL skills/x +1/-0 unnamed", "cleanup off"} {
 		if !strings.Contains(out.String(), marker) {
 			t.Errorf("missing %q in %s", marker, out.String())
 		}

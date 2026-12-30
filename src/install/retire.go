@@ -12,6 +12,15 @@ import (
 )
 
 const strataHelper = "skills/strata-first/scripts/strata.py"
+const adapterTip = "23dd62f2d7a7bac01a516c18da2ebdc1916c7216"
+
+// The adapters replaced two earlier commands at the same installed paths.
+var adapterSources = map[string]string{
+	"scripts/daily-review-job.py": "src/cron/daily-review-job.py",
+	"scripts/factory-scan.py":     "src/cron/factory-scan.py",
+	"scripts/factory_entry.py":    "src/cron/factory_entry.py",
+	"scripts/hermes_review.py":    "src/cron/hermes_review.py",
+}
 
 // A one-time upgrade can move unchanged copies of Python commands that
 // disappeared from main. Do not infer ownership of other runtime files.
@@ -20,19 +29,24 @@ func (p *plan) classifyLegacy(cfg config.Config) error {
 		return nil
 	}
 	repo := repository(cfg.Root)
-	previous, err := repo.tree(legacyTip, rootScripts, strataHelper)
-	if err != nil {
-		previous = nil
-	} // No history means no retirement authority.
+	// Missing history grants no retirement authority for that release.
+	previous, _ := repo.tree(legacyTip, rootScripts, strataHelper)
+	adapters, _ := repo.tree(adapterTip, "src/cron")
 	candidates := map[string]string{}
 	for name, path := range p.pending {
-		if (name == strataHelper || strings.HasPrefix(name, "scripts/")) && strings.HasSuffix(name, ".py") && previous[name] != "" &&
-			config.Canonical(path) == config.Canonical(filepath.Join(cfg.Home, filepath.FromSlash(name))) {
+		if !strings.HasSuffix(name, ".py") || config.Canonical(path) != config.Canonical(filepath.Join(cfg.Home, filepath.FromSlash(name))) {
+			continue
+		}
+		if previous[name] != "" {
 			candidates[name] = previous[name]
+		}
+		if src := adapterSources[name]; adapters[src] != "" {
+			candidates[src] = adapters[src]
 		}
 	}
 	old := map[string][]byte{}
 	if len(candidates) > 0 {
+		var err error
 		old, err = repo.blobs(candidates)
 		if err != nil {
 			return err
@@ -41,28 +55,46 @@ func (p *plan) classifyLegacy(cfg config.Config) error {
 	return p.matchLegacy(cfg, old)
 }
 
+func matchingTip(name, path string, old map[string][]byte) (string, error) {
+	if name != strataHelper && !strings.HasPrefix(name, rootScripts+"/") {
+		return "", nil
+	}
+	command, known := old[name]
+	adapter, mapped := old[adapterSources[name]]
+	if !known && !mapped {
+		return "", nil
+	}
+	have, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		return "", err
+	}
+	if known && bytes.Equal(have, command) {
+		return legacyTip, nil
+	}
+	if mapped && bytes.Equal(have, adapter) {
+		return adapterTip, nil
+	}
+	return "", nil
+}
+
 func (p *plan) matchLegacy(cfg config.Config, old map[string][]byte) error {
 	for _, name := range keys(p.pending) {
-		path := p.pending[name]
-		want, approved := old[name]
-		if approved {
-			have, err := os.ReadFile(filepath.Clean(path))
-			if err != nil {
-				return err
-			}
-			if bytes.Equal(have, want) {
-				target := filepath.Join(cfg.State, "retired-python", legacyTip, filepath.FromSlash(name))
-				if !safePath(cfg.State, target, true) || config.Within(cfg.Home, target) || !config.Within(cfg.Root, target) {
-					return fmt.Errorf("DESTINATION-PROTECTED %s", name)
-				}
-				if _, err := os.Lstat(target); !os.IsNotExist(err) {
-					return fmt.Errorf("retain existing retired copy %s", name)
-				}
-				p.retire[name] = target
-				continue
-			}
+		tip, err := matchingTip(name, p.pending[name], old)
+		if err != nil {
+			return err
 		}
-		p.blockers = append(p.blockers, "STRAY-RUNTIME "+name)
+		if tip == "" {
+			p.blockers = append(p.blockers, "STRAY-RUNTIME "+name)
+			continue
+		}
+		target := filepath.Join(cfg.State, "retired-python", tip, filepath.FromSlash(name))
+		if !safePath(cfg.State, target, true) || config.Within(cfg.Home, target) || !config.Within(cfg.Root, target) {
+			return fmt.Errorf("DESTINATION-PROTECTED %s", name)
+		}
+		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+			return fmt.Errorf("retain existing retired copy %s", name)
+		}
+		p.retire[name] = target
 	}
 	return nil
 }

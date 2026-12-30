@@ -134,12 +134,7 @@ func commands(cfg config.Config, tool, root string, files []string) ([]command, 
 		a, err := semgrepArgs(cfg, files)
 		return []command{{"osemgrep", "", "", a}}, err
 	case "bandit":
-		dir := "."
-		if slices.Contains(files, "src/cron/factory-scan.py") {
-			dir = "src/cron"
-		} else if st, err := os.Stat(filepath.Join(root, "scripts")); err == nil && st.IsDir() {
-			dir = "scripts"
-		}
+		dir := analysis.PythonScope(root, files)
 		return []command{{tool, "", "", []string{"-q", "--ignore-nosec", "-r", "-f", "json", dir}}}, nil
 	case "trivy":
 		return trivyCommands(cfg, files), nil

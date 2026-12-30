@@ -87,6 +87,14 @@ func (e event) key() (attempt, bool) {
 	return attempt{e.Item, e.Stage, n}, err == nil && e.Item != "" && e.Stage != ""
 }
 
+func (e event) measurement(index map[attempt]measurement) measurement {
+	key, ok := e.key()
+	if !ok {
+		return measurement{}
+	}
+	return index[key]
+}
+
 // A launch or first usable transcript span can precede the review window.
 func measurements(events []event) map[attempt]measurement {
 	index := map[attempt]measurement{}
@@ -292,8 +300,7 @@ func (report *daily) summarize(cfg config.Config, w io.Writer, events, recent []
 		case "stage":
 			report.Stages++
 			stage := cmp.Or(e.Stage, "unknown")
-			key, _ := e.key()
-			m := index[key]
+			m := e.measurement(index)
 			r := evidence(stage, m.skills, configured[stage])
 			if report.Health[stage] == nil {
 				report.Health[stage] = &stageHealth{workers: map[string]int{}, roles: counts{}}

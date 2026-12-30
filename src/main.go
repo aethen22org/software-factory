@@ -40,7 +40,7 @@ func cron(c config.Config, name string) error {
 	if err := version.Check(c.Root); err != nil {
 		return err
 	}
-	script := name + ".py"
+	script := name + ".sh"
 	if !runner.ActiveJob(c, script) {
 		return errors.New("factory job is not enabled in the installed profile")
 	}

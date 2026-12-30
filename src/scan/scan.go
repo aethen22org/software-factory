@@ -59,7 +59,7 @@ func Run(cfg config.Config, args []string) error {
 		wait = handoffWait(cfg.Raw["handoff_lock_wait_seconds"])
 	}
 	e := &engine{cfg: cfg, gh: ghCommand, git: gitCommand, probe: probePID, spawn: startWorker, members: map[string]bool{}}
-	return config.WithLock(filepath.Join(cfg.State, "scan.lock"), wait, func() error {
+	err := config.WithLock(filepath.Join(cfg.State, "scan.lock"), wait, func() error {
 		if err := e.load(); err != nil {
 			return err
 		}
@@ -68,6 +68,10 @@ func Run(cfg config.Config, args []string) error {
 		}
 		return e.tick()
 	})
+	if len(args) > 0 && errors.Is(err, config.ErrLocked) {
+		return fmt.Errorf("HANDOFF-FAILED %w", err)
+	}
+	return err
 }
 
 func handoffWait(v any) time.Duration {

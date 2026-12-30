@@ -56,7 +56,7 @@ starting the watcher or replacing the report.
    generated `.github/workflows/quality.yml` in Git.
 2. Run `go -C src test -timeout=0 -cover ./...` on Windows to exercise
    native process handling. Run `python -B -m unittest discover -s tests`
-   for the Hermes adapters.
+   for the advisory Hermes pilot bridge.
 3. Open a same-repository PR targeting `main`. CI checks out the exact PR
    head without saving credentials. Use the factory-managed watcher or,
    while it is off, run `.\bin\factory.exe runner-manager --once factory-ci`

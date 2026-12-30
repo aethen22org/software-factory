@@ -31,7 +31,7 @@ func enabled(path, script string) bool {
 		return false
 	}
 	name := "software-factory-tick"
-	if script == "daily-review-job.py" {
+	if script == "daily-review-job.sh" {
 		name = "software-factory-daily-review"
 	}
 	count := 0
@@ -84,7 +84,7 @@ func installedFiles(cfg config.Config, script string) bool {
 
 // ActiveJob verifies the installed profile, source job and pinned caller.
 func ActiveJob(cfg config.Config, script string) bool {
-	if script != "factory-scan.py" && script != "daily-review-job.py" {
+	if script != "factory-scan.sh" && script != "daily-review-job.sh" {
 		return false
 	}
 	if os.Getenv("GITHUB_ACTIONS") != "" || os.Getenv("FACTORY_STAGE_WORKER") != "" || !installedFiles(cfg, script) {

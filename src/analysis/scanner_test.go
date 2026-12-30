@@ -106,8 +106,8 @@ func TestPythonDiscovery(t *testing.T) {
 	if _, err := exec.LookPath("coverage"); err != nil {
 		t.Skip("requires runner Python toolchain")
 	}
-	for _, scope := range []string{"scripts", "src/cron"} {
-		module := scope + "/factory-scan.py"
+	for _, scope := range []string{"scripts", "src/pilot/bridge"} {
+		module := scope + "/hermes_review.py"
 		root, head := fixture(t, map[string]string{
 			module:                 "def value():\n    return 42\n",
 			"tests/test_sample.py": fmt.Sprintf("import runpy, unittest\nclass TestCase(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(runpy.run_path(%q)['value'](), 42)\n", module),

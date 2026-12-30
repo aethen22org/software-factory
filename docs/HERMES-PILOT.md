@@ -29,7 +29,7 @@ untrusted text.
 
 Each review runs as a non-root user in a disposable, read-only container
 with a temporary profile, no tools, no network and no host mounts.
-`src/cron/hermes_review.py` connects the Hermes API to standard I/O.
+`src/pilot/bridge/hermes_review.py` connects the Hermes API to standard I/O.
 Only the Go launcher contacts Strata at `127.0.0.1:47831`. It accepts a
 single complete text response. No GitHub token, host Hermes profile or
 cloud API key is required. Docker retains the image for reuse.

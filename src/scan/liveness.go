@@ -268,7 +268,7 @@ func (i *issue) blocker(stage string, blockers map[string]string) error {
 	}
 	i.entry["blocker_escalation"] = i.sig.id
 	i.action = "blocked"
-	return i.log(row{"kind": "escalated", "item": i.key, "stage": stage, "attempt": n, "status": "escalated", "blocker_ids": ids})
+	return i.log(row{"kind": "escalated", "item": i.key, "stage": stage, "attempt": n, "status": "escalated", "blocker_ids": ids, "worker": "none"})
 }
 
 func (e *engine) purge(repos []string, merges []row) []string {

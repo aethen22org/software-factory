@@ -28,8 +28,8 @@ below run from the target checkout.
 - `quality-build OUTPUT_DIRECTORY` needs a clean revision and a new output
   directory. It runs `go test -timeout=0 -coverprofile=coverage.out ./...`
   once in each tracked Go module. It runs Python unittest discovery under
-  coverage.py for Python projects. The factory measures the Hermes adapters
-  in `src/cron`. Other projects use `scripts` if present or the project root.
+  coverage.py for Python projects. The factory measures the Hermes pilot bridge
+  in `src/pilot/bridge`. Other projects use `scripts` if present or the project root.
   The artifact includes the revision, Python XML and module coverage profiles.
 - `quality-gate --repo-path . --head <sha> --only security --json-out <file>`
   runs applicable scanners on a detached copy. Inspect `security-report` for

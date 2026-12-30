@@ -59,17 +59,23 @@ func measureGo(root string, files []string) (float64, []string, error) {
 	return minimum, names, nil
 }
 
+// PythonScope keeps coverage and Bandit on the same production sources.
+func PythonScope(root string, files []string) string {
+	if slices.Contains(files, "src/pilot/bridge/hermes_review.py") {
+		return "src/pilot/bridge"
+	}
+	if info, err := os.Stat(filepath.Join(root, "scripts")); err == nil && info.IsDir() {
+		return "scripts"
+	}
+	return "."
+}
+
 func measurePython(root string, files []string) (float64, []string, error) {
 	target := filepath.Join(root, pythonXML)
 	if slices.Contains(files, pythonXML) || config.Redirected(target) {
 		return 0, nil, errCoverage
 	}
-	scope := "."
-	if slices.Contains(files, "src/cron/factory-scan.py") {
-		scope = "src/cron"
-	} else if info, err := os.Stat(filepath.Join(root, "scripts")); err == nil && info.IsDir() {
-		scope = "scripts"
-	}
+	scope := PythonScope(root, files)
 	args := []string{"--source=" + scope, "-m", "unittest", "discover", "-s", "tests"}
 	if slices.Contains(files, "tests/__init__.py") {
 		args = append(args, "-t", ".")
