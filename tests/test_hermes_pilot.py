@@ -42,10 +42,10 @@ class PilotTest(unittest.TestCase):
         connection.assert_called_once_with("127.0.0.1", 47831)
         method, path, body, headers = connection.return_value.request.call_args.args
         self.assertEqual((method, path), ("POST", "/v1/chat/completions"))
-        self.assertEqual(json.loads(body), dict(REQUEST, stream=False, max_tokens=2048, reasoning_effort="none"))
+        self.assertEqual(json.loads(body), dict(REQUEST, stream=False, max_tokens=512, reasoning_effort="none"))
         self.assertEqual(headers, {"Content-Type": "application/json"})
         response.status = 307
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, r"^Local Strata returned HTTP 307$"):
             pilot.strata()
 
     @patch.object(pilot, "strata")
@@ -82,6 +82,12 @@ class PilotTest(unittest.TestCase):
         self.assertNotIn("$(false)", " ".join(command))
         self.assertIn(diff.decode(), json.loads(proc.stdin.getvalue()))
         send.assert_called_once()
+
+        proc.stdout.seek(0)
+        proc.returncode = 1
+        proc.communicate.return_value = (b"private error details", None)
+        with self.assertRaisesRegex(RuntimeError, r"^Isolated Hermes exited with status 1$"):
+            pilot.review("sha256:example", diff)
 
     @patch.object(pilot.subprocess, "Popen")
     def test_bad_diff_prevents_start(self, popen):

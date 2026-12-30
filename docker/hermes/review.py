@@ -3,7 +3,7 @@ import json
 import os
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 if os.environ.get("HERMES_HOME") != "/tmp/profile":
@@ -33,7 +33,9 @@ class Relay(BaseHTTPRequestHandler):
 
 
 prompt = json.loads(sys.stdin.buffer.readline())
-with HTTPServer(("127.0.0.1", 47831), Relay) as server:
+# A model request can spend several minutes waiting for local inference.
+# Keep accepting Docker health checks while that request owns the relay.
+with ThreadingHTTPServer(("127.0.0.1", 47831), Relay) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     agent = AIAgent(base_url="http://127.0.0.1:47831/v1", api_key="local",
                     provider="custom", model="gyro-gyro-s", enabled_toolsets=[],

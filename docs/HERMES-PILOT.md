@@ -15,8 +15,9 @@ git diff --no-ext-diff --no-textconv origin/main...HEAD -- scripts/factory-log.p
 
 Choose a file with a small, nonempty change. The pilot accepts up to 16,000
 bytes of UTF-8 input without NUL characters. Review the diff for secrets first.
-Split larger changes by file. The result is a single JSON object with the
-input hash, model and advisory recommendations. The hash covers the received
+Split larger changes by file. Each review asks for one short finding and a
+test, or a statement that no issue was found. The result is a single JSON
+object with the input hash, model and recommendation. The hash covers the received
 bytes, including any shell newline conversions. Treat the response as
 untrusted prose. It cannot authorize a merge, satisfy a receipt, post to
 GitHub, or start another factory stage.
@@ -29,5 +30,6 @@ host. No GitHub token, host Hermes profile or cloud API key is required.
 Docker retains the image for subsequent runs.
 
 If preflight fails, check `docker info`, Docker Hub access and the local
-model list. If the review fails, try a smaller text diff and confirm local
-inference is available. The pilot has no cloud fallback.
+model list. If Strata returns HTTP 502, check local inference capacity and
+retry a smaller diff once the model is available. A failed or truncated
+answer supplies no review evidence. The pilot has no cloud fallback.
