@@ -1050,7 +1050,9 @@ def scan_issues(cfg, repos, led):
                         entry["rerun_attempt"] = next_attempt(entry, _rstage)
                         led[key] = entry
 
-            lines.append(f"{key} {phase} {action}")
+            # A waiting or blocked CI run is visible without dispatching a worker.
+            display = snapshot.get("observed_handoff", action) if action == "none" else action
+            lines.append(f"{key} {phase} {display}")
             if action != "none":
                 operator = None
                 if action == "start-triage":
@@ -2413,6 +2415,7 @@ def worker_prompt(template, cfg, item, entry, stage, attempt, worktree):
                ("project", "card", "branch", "pr", "head", "approved_scope", "artifacts", "repair")}
     guidance = ""
     if repo:
+        context["ci_quality"] = factory_config.ci_workflow_pin(cfg, repo) is not None
         comments = _UNREAD
         approval = (item.get("approval_meta") or {}).get("triage") or {}
         approved_at = _utc(approval.get("ts")) if item["action"] == "approve-triage->spec" else None
@@ -2793,6 +2796,8 @@ def _next_review(cfg, entry, snapshot, comments):
 def pr_for_issue(cfg, repo, num, entry, snapshot=None, *, with_reviews=False):
     """PR for this item, open OR merged -> (ok, pr, already_merged).
 
+    Only an empty, successful lookup proves absence. Unknown reads cannot authorize retries.
+
     No state filter (#13 review F1): spec S3 keeps the labels when the merge write succeeds
     but the state confirmation or the teardown fails, so the next tick must re-request the
     merge. An open-only read reports "no open PR" once the PR is MERGED, which made the
@@ -2816,7 +2821,9 @@ def pr_for_issue(cfg, repo, num, entry, snapshot=None, *, with_reviews=False):
                     snapshot.update(p)
                 merged = str(p.get("state") or "").upper() == "MERGED"
                 return True, p["number"], merged
-    return False, f"no PR found for branch {branch}", False
+    if ok and prs == []:
+        return False, f"no PR found for branch {branch}", False
+    return None, f"PR list unreadable for branch {branch}", False
 
 
 def merge_sha(cfg, repo, pr):
@@ -2829,19 +2836,24 @@ def merge_sha(cfg, repo, pr):
 
 
 def pr_checks(cfg, repo, pr, passed_jobs=None):
-    """-> (green, label). gh exits non-zero for failing checks AND for 'no checks reported';
-    the latter is green here (this repo runs no CI) and is reported as none-reported (#13 s6).
-    A real failing check blocks."""
+    """Keep #13's no-checks behavior only on repositories without required CI."""
+    try:
+        mandatory = factory_config.ci_workflow_pin(cfg, repo) is not None
+    except ValueError as exc:
+        return False, str(exc)
     ok, data = run(["gh", "pr", "checks", str(pr), "--repo", repo, "--json", "bucket,name,state"])
     text = str(data or "")
     if not ok and re.fullmatch(r"no checks reported(?: on the '.+' branch)?", text.strip(), re.I):
-        return True, "none-reported"
+        return not mandatory, "none-reported"
     if (not ok or not isinstance(data, list) or not data or
             not all(isinstance(row, dict) and row.get("bucket") in ("pass", "skipping") for row in data)):
         return False, f"checks failed: {text[:200]}"
+    passed = {row["name"] for row in data if row.get("bucket") == "pass"
+              and row.get("state") == "SUCCESS" and isinstance(row.get("name"), str)}
+    if mandatory and "factory-quality" not in passed:
+        return False, "missing successful factory-quality check"
     if passed_jobs is not None:
-        passed_jobs.update(row["name"] for row in data if row.get("bucket") == "pass"
-                           and row.get("state") == "SUCCESS" and isinstance(row.get("name"), str))
+        passed_jobs.update(passed)
     return True, "pass"
 
 
@@ -2850,19 +2862,27 @@ def _coding_delivery(cfg, repo, num, entry, comments):
     snapshot = {}
     ok, pr, merged = pr_for_issue(cfg, repo, num, entry, snapshot)
     if not ok:
-        return None
+        return ok
     if merged or not _open_identity(snapshot, repo, num):
         return False
     if comments is _UNREAD:
         comments = _api_rows(f"repos/{repo}/issues/{num}/comments")
     head = snapshot["headRefOid"]
+    # CI belongs to the published commit. Collect its coding worker independently,
+    # even if a runner is offline. The review handoff rechecks CI before launch.
+    try:
+        if factory_config.ci_workflow_pin(cfg, repo) is not None:
+            _quality_receipt(cfg, entry, pr, head, comments, ci=True)
+            return head
+    except ValueError as exc:
+        return None if "unreadable" in str(exc) else False
     error = _quality_check(cfg, repo, num, entry, pr, head, comments, "coding")
     if not isinstance(comments, list) or "unreadable" in error:
         return None
     return False if error else head
 
 
-def _quality_receipt(cfg, entry, pr, head, comments):
+def _quality_receipt(cfg, entry, pr, head, comments, *, ci=False):
     """Bind the quality post to the delivery, not the pre-push tip or another run's clock."""
     runs = entry.get("review_runs") or {}
     run_info = runs.get("coding") or {}
@@ -2890,9 +2910,12 @@ def _quality_receipt(cfg, entry, pr, head, comments):
         lines = body.rstrip().splitlines()
         if lines[0].startswith("Factory coding:"):
             if len(lines) >= 4 and lines[1] == f"Attempt {attempt}: PR #{pr}":
-                delivered = (lines[0] == f"Factory coding: N={head}" and selected is not None
-                             and selected[2] <= at and (not review_start or at <= review_start)
+                delivered = (lines[0] == f"Factory coding: N={head}"
+                             and (ci or (selected is not None and selected[2] <= at))
+                             and (not review_start or at <= review_start)
                              and any(s.strip() for s in lines[2:-1]))
+            continue
+        if ci:
             continue
         match = _QUALITY_LINE.fullmatch(lines[0])
         if not match or match[2] != head:
@@ -2903,6 +2926,10 @@ def _quality_receipt(cfg, entry, pr, head, comments):
             raise ValueError("ambiguous receipt")
         selected = match[1], lines, at
         delivered = False
+    if ci:
+        if not delivered:
+            raise ValueError("missing coding delivery for CI head")
+        return None
     if not selected:
         raise ValueError("missing current receipt")
     if selected[0] != "ok":
@@ -2980,36 +3007,85 @@ def _sonar_job(repo, head):
         raise ValueError("no completed sonar job on this head")
 
 
-def _quality_check(cfg, repo, num, entry, pr, head, comments, stage, checks=None):
+def _ci_result(repo, pr, head, pin):
+    """A check name alone is forgeable. Verify the newest run and its exact job attempt."""
+    if not _oid(head):
+        raise ValueError("unreadable CI head")
+    root = f"repos/{repo}"
+    # The workflow may be introduced by this PR and not yet resolvable by filename.
+    ok, data = run(["gh", "api", f"{root}/actions/runs?event=pull_request&head_sha={head}&per_page=100"])
+    rows = data.get("workflow_runs") if ok and isinstance(data, dict) else None
+    if (not isinstance(rows, list) or len(rows) != data.get("total_count")
+            or not all(isinstance(row, dict) and type(row.get("id")) is int for row in rows)):
+        raise ValueError("unreadable or truncated CI runs")
+    matches = [row for row in rows if row.get("path") == ".github/workflows/quality.yml"]
+    if not matches:
+        raise ValueError("missing CI run")
+    latest = max(matches, key=lambda row: row["id"])
+    run_id, attempt = latest.get("id"), latest.get("run_attempt")
+    pulls = latest.get("pull_requests")
+    if (latest.get("event") != "pull_request" or latest.get("head_sha") != head or run_id < 1
+            or type(attempt) is not int or attempt < 1
+            or not all(isinstance(latest.get(k), dict) and same_login(latest[k].get("full_name"), repo)
+                       for k in ("repository", "head_repository"))
+            or not isinstance(pulls, list) or not any(isinstance(p, dict) and p.get("number") == pr for p in pulls)):
+        raise ValueError("CI run does not match this PR and head")
+    if latest.get("status") in ("queued", "waiting", "pending", "requested", "in_progress"):
+        return None
+    if latest.get("status") != "completed" or latest.get("conclusion") != "success":
+        raise ValueError("CI run did not succeed")
+    ok, content = run(["gh", "api", f"{root}/contents/.github/workflows/quality.yml?ref={head}"])
+    factory_config.verify_ci_workflow(content if ok else None, pin)
+    ok, data = run(["gh", "api", f"{root}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"])
+    jobs = data.get("jobs") if ok and isinstance(data, dict) else None
+    if not isinstance(jobs, list) or len(jobs) != data.get("total_count"):
+        raise ValueError("unreadable or truncated CI jobs")
+    required = [j for j in jobs if isinstance(j, dict) and j.get("name") == "factory-quality"]
+    if (len(required) != 1 or required[0].get("run_id") != run_id or required[0].get("head_sha") != head
+            or required[0].get("run_attempt", attempt) != attempt or required[0].get("status") != "completed"
+            or required[0].get("conclusion") != "success"):
+        raise ValueError("missing successful factory-quality job for this run attempt")
+    return {"ci_run": run_id, "ci_attempt": attempt}
+
+
+def _quality_check(cfg, repo, num, entry, pr, head, comments, stage, checks=None, *, snapshot=None):
     """Evidence only: never launch analysis or publish a label here."""
     # Legacy gate_owner-only installations predate team policy and the quality contract.
-    if "quality" not in cfg and cfg.get("gate_owner") and not cfg.get("owners"):
+    if "quality" not in cfg and "ci_repositories" not in cfg and cfg.get("gate_owner") and not cfg.get("owners"):
         return ""
     event = {"kind": "quality", "item": f"{repo}#{num}", "stage": stage, "head": head,
              "status": "fail", "worker": "none", "languages": 0, "tools": 0, "exceptions": 0}
+    pin = None
     try:
         from quality_policy import policy, validate_evidence
 
-        q = policy(cfg)
-        lines = _quality_receipt(cfg, entry, pr, head, comments)
+        pin = factory_config.ci_workflow_pin(cfg, repo)
+        lines = _quality_receipt(cfg, entry, pr, head, comments, ci=pin is not None)
+        if pin is not None:
+            result = _ci_result(repo, pr, head, pin)
+            if result is None:
+                event["status"] = "waiting"
+                raise ValueError("waiting for CI")
+            event.update(result)
         if checks is None:
             jobs = set()
             checks = pr_checks(cfg, repo, pr, jobs)[0], jobs
         if not checks[0]:
             raise ValueError('quality checks unreadable or failing')
-        paths = _head_paths(repo, head)
-        languages = _quality_languages(repo, pr, head, paths)
-        if "sonar=ci" in lines[4]:
-            _sonar_job(repo, head)
-        event.update(validate_evidence(lines, languages, q, checks[1], local='sonar=local(0)' in lines[4]))
-        # EXCEPTIONSCOPE53: every other receipt field is cross-checked against the head; the
-        # waiver count has an authoritative source at the analyzed commit, so consult it.
-        # A genuine receipt reports waived findings, which can never exceed the entries.
-        waived = event["exceptions"]
-        if waived > _exception_entries(repo, head, paths, q):
-            raise ValueError(f"exceptions exceed the head registry ({waived})")
+        if pin is None:
+            q = policy(cfg)
+            paths = _head_paths(repo, head)
+            languages = _quality_languages(repo, pr, head, paths)
+            if "sonar=ci" in lines[4]:
+                _sonar_job(repo, head)
+            event.update(validate_evidence(lines, languages, q, checks[1], local='sonar=local(0)' in lines[4]))
+            # A local receipt's waiver count cannot exceed the registry at the analyzed commit.
+            if event["exceptions"] > _exception_entries(repo, head, paths, q):
+                raise ValueError(f"exceptions exceed the head registry ({event['exceptions']})")
         event["status"] = "ok"
     except (ImportError, KeyError, TypeError, ValueError, IndexError) as exc:
+        if snapshot is not None and pin is not None:
+            snapshot["observed_handoff"] = "waiting-for-ci" if event["status"] == "waiting" else "ci-blocked"
         event["error"] = f"pr={pr} quality {head}: {str(exc)[:120]}"
     log_progress(event)
     return event.get("error", "")
@@ -3153,7 +3229,8 @@ def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None, *, revi
         return fail(f"pr={pr} mergeability unreadable")
     if mergeable != "MERGEABLE" or merge_state != "CLEAN":
         return True, False, f"pr={pr} mergeable={mergeable} mergeStateStatus={merge_state}"
-    reason = _quality_check(cfg, repo, num, entry, pr, snapshot["headRefOid"], comments, "review")
+    reason = _quality_check(cfg, repo, num, entry, pr, snapshot["headRefOid"], comments, "review",
+                            snapshot=snapshot)
     if reason:
         return True, False, reason
     return True, True, f"pr={pr} MERGEABLE/CLEAN open threads=0"
@@ -3223,7 +3300,8 @@ def _review_gate(cfg, repo, num, labels, entry, phase, snapshot=None, comments=N
         _quality_check(cfg, repo, num, entry, pr, snapshot.get("headRefOid"), None, "review")
         return "none", None, None
     if (action == "coding-delivered->review" and "quality" in cfg
-            and _quality_check(cfg, repo, num, entry, pr, head, comments, "coding")):
+            and _quality_check(cfg, repo, num, entry, pr, head, comments, "coding", snapshot=snapshot)):
+        snapshot.setdefault("observed_handoff", action)  # legacy digest is independent of receipt status
         return "none", None, None
     if action or handoff:
         return action or "none", stage_from_action(action) or None, None

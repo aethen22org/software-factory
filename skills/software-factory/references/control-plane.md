@@ -194,9 +194,10 @@ Events and comments are read with `gh api --paginate` through
 one JSON document per page, `json.loads` on the whole body fails, `run()` falls back to the raw
 string, and the `isinstance(data, list)` guard would silently drop a page-2 approval.
 
-No-CI rule: this repo configures no CI, so `gh pr checks` exits non-zero with "no checks
-reported". That counts as green and must be logged as `checks=none-reported`; a real failing
-check blocks the merge.
+For repositories listed in `ci_repositories`, require the pinned quality workflow and
+the successful `factory-quality` job on the current PR head. Missing, skipped, pending
+and unreadable required checks block progression. Only unenrolled repositories can
+log `checks=none-reported` when GitHub reports no checks. A failed check blocks merge.
 
 Cron approval mode: `gh pr merge` is refused. The orchestrator performs the reads, posts one
 bot-marked (`<!-- factory-bot -->`) evidence comment naming the PR, the gate actor, the checks

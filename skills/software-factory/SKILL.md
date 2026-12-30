@@ -115,7 +115,13 @@ Only the **first non-empty line** of a comment can be a command, and **every com
 ## Stages
 
 With the five quality policy files installed, the previous ten-entry baseline becomes
-`declared_surface install=15 assert=3`. Only coding runs the toolchain. The scanner verifies
+`declared_surface install=15 assert=3`. For `ci_quality: true`, coding posts its delivery
+and exits. CI runs the toolchain. The scanner verifies the pinned workflow and successful
+`factory-quality` job on this exact PR head before review, readiness and landing. A
+`waiting-for-ci` or `ci-blocked` item must not spawn another worker to poll CI.
+An operator can rerun CI or request a scoped coding repair. Preserve human approvals.
+
+For other repositories coding runs the toolchain. The scanner verifies
 the exact head's quality receipt at readiness and again before landing; no receipt is approval.
 An adversary or repair push supersedes that receipt, so readiness stays refused and nothing
 downstream may carry the earlier head's evidence forward. The refusal is recorded in the job log

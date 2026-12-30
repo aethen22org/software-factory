@@ -19,11 +19,16 @@ wrong checkout or unexpected local changes: preserve work and report blocked.
 1. Implement only the approved spec, restricted further by the assigned scope.
    Follow repository instructions and existing tests. Additional coding skills
    supplement this contract; they do not expand scope or replace it.
-2. Add regression tests, run the target's required suites and inspect the diff.
+2. Add regression tests, run focused checks and inspect the diff.
    Commit only intended paths. Push the non-default `factory-<repo>-<issue>`
    branch normally. Verify the remote head, open or update one PR against the
    verified base with `Closes #<n>` and include commands, results and remaining risks.
-3. Before declaring success, run the trusted factory `python scripts/quality_gate.py
+3. If the assignment includes `ci_quality: true`, report the local checks and
+   pushed revision in step 4, then exit. Leave the full suite, coverage, scanners
+   and Sonar to CI. Do not wait, fabricate a quality receipt or claim CI passed.
+   The scanner checks the approved workflow before dispatching review.
+
+   For other assignments run the required suites and the trusted factory `python scripts/quality_gate.py
    --repo-path <target> --head <full pushed oid> --key <repo#issue> --attempt <attempt>`
    for every detected language, never `--only`. Use the approved factory config, not
    a product's config. For LCOV and JaCoCo/Kover use the trusted build's fresh

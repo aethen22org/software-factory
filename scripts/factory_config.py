@@ -18,9 +18,12 @@ acceptance, in every module: a config must declare owners or gate_owner.
 
 Stdlib only: yaml is not guaranteed in the interpreter that runs cron scripts.
 """
+import base64
+import hashlib
 import json
 import ntpath
 import os
+import re
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -61,6 +64,30 @@ def progress_time(event):
 def worker_login(cfg):
     """The account that posts factory artifacts, independent of operator membership."""
     return cfg.get("worker_login", cfg.get("gate_owner", "aethen22"))
+
+
+def ci_workflow_pin(cfg, repo):
+    """Only the control plane can enroll a repository or approve a new quality workflow."""
+    repos = cfg.get("ci_repositories", {})
+    if not isinstance(repos, dict):
+        raise ValueError("ci_repositories must map owner/repo to a workflow SHA256")
+    pins = [pin for name, pin in repos.items() if name.casefold() == repo.casefold()]
+    if not pins:
+        return None
+    if len(pins) != 1 or not isinstance(pins[0], str) or not re.fullmatch("[0-9a-f]{64}", pins[0]):
+        raise ValueError("invalid or ambiguous workflow SHA256 in ci_repositories")
+    return pins[0]
+
+
+def verify_ci_workflow(content, pin):
+    """Check GitHub's Contents response for the raw workflow bytes at the PR head."""
+    if (not isinstance(content, dict) or content.get("type") != "file"
+            or content.get("path") != ".github/workflows/quality.yml"
+            or content.get("encoding") != "base64" or not isinstance(content.get("content"), str)):
+        raise ValueError("unreadable CI workflow")
+    raw = base64.b64decode(content["content"].replace("\n", ""), validate=True)
+    if hashlib.sha256(raw).hexdigest() != pin:
+        raise ValueError("unapproved CI workflow")
 
 
 def valid_duration(value):

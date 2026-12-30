@@ -1,8 +1,10 @@
 """Read coverage from native tools. Invalid/empty denominators are not zero coverage."""
 import hashlib
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
+
+from quality_policy import EXTENSIONS, MANIFESTS
 
 IMPORT_DIR = 'coverage-import'
 
@@ -123,6 +125,20 @@ def _source(language, name, module, tracked):
     raise ValueError('coverage artifact describes ambiguous sources or sources outside this head')
 
 
+def _module_sources(language, tracked):
+    """Assign source files to their nearest tracked manifest, not a workspace parent."""
+    modules = {}
+    for path in tracked:
+        source = PurePosixPath(path)
+        if EXTENSIONS.get(source.suffix.lower()) != language or source.name.endswith('.gradle.kts'):
+            continue
+        for folder in source.parents:
+            if any((folder / name).as_posix() in tracked for name in MANIFESTS[language]):
+                modules[path] = folder
+                break
+    return modules
+
+
 def import_reports(repo, root, files, head):
     """Import distinct module outputs into a private destination and verify those exact bytes."""
     patterns = {'javascript': ('lcov.info', '**/coverage/lcov.info'),
@@ -131,6 +147,8 @@ def import_reports(repo, root, files, head):
     tracked = set(files)
     imported = {}
     for language, choices in patterns.items():
+        owners = _module_sources(language, tracked)
+        missing = set(owners.values())
         for path in sorted({p for pattern in choices for p in repo.glob(pattern)}):
             relative = path.relative_to(repo)
             if ',' in str(relative) or '\n' in str(relative):
@@ -147,12 +165,23 @@ def import_reports(repo, root, files, head):
                       else Path(*relative.parts[:relative.parts.index('build')]) if 'build' in relative.parts
                       else Path('.'))
             sources = {n: _source(language, n, module, tracked) for n in names}
+            # An aggregate percentage spanning multiple packages cannot prove
+            # the minimum for each. Only verified source records count, never
+            # the name of the directory containing the report.
+            measured = {owners.get(source) for source in sources.values()}
+            if None in measured or len(measured) != 1:
+                raise ValueError('coverage report must measure one tracked module')
+            missing.difference_update(measured)
             if language == 'javascript':
                 # LCOV source paths are relative to the build module, Sonar's are repo-relative.
                 lines = dest.read_text(encoding='utf-8').splitlines()
                 dest.write_text(''.join(('SF:' + sources[s[3:]] if s.startswith('SF:') else s) + '\n'
                                         for s in lines), encoding='utf-8')
             imported.setdefault(language, []).append(dest.relative_to(root).as_posix())
+        # With no reports at all measure() records the existing per-language
+        # blocker. Reject partial coverage before a subset can yield a minimum.
+        if missing and language in imported:
+            raise ValueError(f'missing {language} module coverage: {min(missing)}')
     return imported
 
 

@@ -1,0 +1,76 @@
+"""Hermes pilot protocol tests. No daemon or inference required."""
+import hashlib
+import importlib.util
+import io
+import json
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+script = Path(__file__).resolve().parents[1] / "scripts" / "hermes-pilot.py"
+spec = importlib.util.spec_from_file_location("pilot", script)
+pilot = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pilot)
+
+REQUEST = {"model": pilot.MODEL, "messages": [{"role": "user", "content": "Review diff"}]}
+ANSWER = {"model": pilot.MODEL, "choices": [{"finish_reason": "stop",
+                                           "message": {"content": "Check arithmetic."}}]}
+
+
+class PilotTest(unittest.TestCase):
+    @patch.object(pilot.http.client, "HTTPConnection")
+    def test_only_local_text_request(self, connection):
+        response = connection.return_value.getresponse.return_value
+        response.status = 200
+        response.read.return_value = json.dumps(ANSWER).encode()
+        self.assertEqual(pilot.complete(dict(REQUEST, url="https://invalid", max_tokens=9000)), ANSWER)
+        connection.assert_called_once_with("127.0.0.1", 47831)
+        method, path, body, headers = connection.return_value.request.call_args.args
+        self.assertEqual((method, path), ("POST", "/v1/chat/completions"))
+        self.assertEqual(json.loads(body), dict(REQUEST, stream=False, max_tokens=2048, reasoning_effort="none"))
+        self.assertEqual(headers, {"Content-Type": "application/json"})
+        response.status = 307
+        with self.assertRaises(RuntimeError):
+            pilot.strata()
+
+    @patch.object(pilot, "strata")
+    def test_no_tool_requests_or_fallback(self, send):
+        for extra in ({"tools": [{}]}, {"stream": True}, {"model": "other"},
+                      {"messages": [{"role": "tool", "content": "worker"}]}):
+            with self.assertRaises(ValueError):
+                pilot.complete(dict(REQUEST, **extra))
+        send.assert_not_called()
+        for resp in (dict(ANSWER, model="other"),
+                     dict(ANSWER, choices=[dict(ANSWER["choices"][0], finish_reason="length")]),
+                     dict(ANSWER, choices=[{"finish_reason": "stop", "message": {"tool_calls": [{}]}}])):
+            send.return_value = resp
+            with self.assertRaises(ValueError):
+                pilot.complete(REQUEST)
+
+    @patch.object(pilot.subprocess, "Popen")
+    @patch.object(pilot, "strata", return_value=ANSWER)
+    def test_review_is_ephemeral_and_advisory(self, send, popen):
+        proc = popen.return_value.__enter__.return_value
+        proc.stdout = io.BytesIO(json.dumps(REQUEST).encode() + b"\n")
+        proc.stdin = io.BytesIO()
+        proc.communicate.return_value = (b'"Check arithmetic."', None)
+        proc.returncode = 0
+        diff = b'+ $(false)\n+ ::warning::Untrusted code'
+        report = pilot.review("sha256:example", diff)
+        self.assertEqual(report, {"advisory": True, "diff_sha256": hashlib.sha256(diff).hexdigest(),
+                                  "model": pilot.MODEL, "recommendations": "Check arithmetic."})
+        command = popen.call_args.args[0]
+        for flag in ("--rm", "--network=none", "--read-only", "--cap-drop=ALL"):
+            self.assertIn(flag, command)
+        for flag in ("--env", "--mount", "-v", "-e", "--privileged"):
+            self.assertNotIn(flag, command)
+        self.assertNotIn("$(false)", " ".join(command))
+        self.assertIn(diff.decode(), json.loads(proc.stdin.getvalue()))
+        send.assert_called_once()
+
+    @patch.object(pilot.subprocess, "Popen")
+    def test_bad_diff_prevents_start(self, popen):
+        for value in (b"", b" ", b"x" * (pilot.MAX_DIFF + 1), b"\xff", b"\x00"):
+            with self.assertRaises(ValueError):
+                pilot.review("image", value)
+        popen.assert_not_called()

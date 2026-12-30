@@ -1,0 +1,8 @@
+**
+!requirements-tools.txt
+!scripts
+!scripts/quality.tflint.hcl
+!docker
+!docker/runner
+!docker/runner/tools.sh
+!docker/runner/Dockerfile

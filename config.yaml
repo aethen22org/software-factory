@@ -149,7 +149,11 @@ worker:
 retention_days: 1
 cleanup_mode: apply
 
-# Only coding runs tools. Readiness and landing verify head-bound evidence.
+# SHA256 of .github/workflows/quality.yml as stored in Git. Enroll one validated repo at a time.
+ci_repositories:
+  aethen22org/software-factory: "9ed4fef7ff5004482946c5ad2cb0c3eb80ccf99984675e06e502edd786369f8f"
+
+# Enrolled repos run tools in CI. The others still require the local quality receipt.
 quality:
   receipt_required: true
   coverage_min: 80

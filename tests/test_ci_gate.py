@@ -1,0 +1,140 @@
+"""Host policy, PR trust, CI waiting and release checks, all offline."""
+import base64
+import hashlib
+import json
+from unittest.mock import patch
+
+from tests.test_factory_scan_merge import OPEN
+from tests.test_quality_receipt_gate import CFG_Q, CHAIN, HEAD, KEY, REPO, Harness, issue_item, scan
+
+
+WORKFLOW = b'name: quality\n'
+PIN = hashlib.sha256(WORKFLOW).hexdigest()
+CFG = dict(CFG_Q, ci_repositories={REPO.upper(): PIN}, rerun_prefix='factory: rerun')
+CHECK = dict(name='factory-quality', bucket='pass', state='SUCCESS')
+
+
+class CIGateTest(Harness):
+    def setUp(self):
+        super().setUp()
+        self.coding = dict(self.entry, review_runs={'coding': self.entry['review_runs']['coding']})
+        self.comments = CHAIN[:1]
+        self.contents = {'path': '.github/workflows/quality.yml', 'type': 'file',
+                         'encoding': 'base64', 'content': base64.b64encode(WORKFLOW).decode()}
+        self.checks = [CHECK]
+        self.run_row = dict(id=14, run_attempt=3, repository={'full_name': REPO},
+                            head_repository={'full_name': REPO}, event='pull_request',
+                            path=self.contents['path'], head_sha=HEAD, pull_requests=[{'number': 7}],
+                            status='completed', conclusion='success')
+        self.aggregate = dict(name='factory-quality', status='completed', conclusion='success',
+                              run_id=14, run_attempt=3, head_sha=HEAD)
+        self.jobs = [self.aggregate]
+        self.other_runs = []
+        self.truncated = False
+
+    def gh(self, args, timeout=60):
+        if '/actions/' in args[-1]:
+            url = args[-1]
+            if '/actions/runs?' in url:
+                self.assertEqual(url, f'repos/{REPO}/actions/runs?event=pull_request&head_sha={HEAD}&per_page=100')
+                rows = self.other_runs + ([self.run_row] if self.run_row else [])
+                return True, {'workflow_runs': rows, 'total_count': len(rows) + self.truncated}
+            self.assertEqual(url, f'repos/{REPO}/actions/runs/14/attempts/3/jobs?per_page=100')
+            return True, {'total_count': len(self.jobs), 'jobs': self.jobs}
+        if 'list' in args:
+            return True, [dict(OPEN, reviews=[])]
+        if args[-1] == f'repos/{REPO}/issues/1':
+            return True, dict(issue_item(1, ['factory:review']), state='open')
+        return super().gh(args, timeout)
+
+    def test_only_enrolled_workers_receive_ci_guidance(self):
+        for repo, enrolled in ((REPO, True), ('org/other', False)):
+            item = dict(key=f'{repo}#1', repo=repo, number=1, action='approve-spec->coding')
+            with patch.object(scan, '_api_rows', return_value=[]):
+                body = scan.worker_prompt('{context}', CFG, item, {}, 'coding', 1, str(self.tmp))
+            self.assertEqual(json.loads(body).get('ci_quality', False), enrolled)
+
+    def test_newest_matching_workflow_only_and_require_complete_response(self):
+        self.other_runs = [dict(self.run_row, id=22, path='.github/workflows/test.yml'),
+                           dict(self.run_row, id=11, conclusion='failure')]
+        self.assertTrue(self.readiness(CFG, comments=CHAIN)[1])
+        self.truncated = True
+        self.assertFalse(self.readiness(CFG, comments=CHAIN)[1])
+        self.truncated = False
+        self.other_runs.append(dict(self.run_row, id=15, status='queued', conclusion=None))
+        self.assertFalse(self.readiness(CFG, comments=CHAIN)[1])
+
+    def test_wait_wake_pending_revalidation_and_exit_collection(self):
+        self.run_row.update(status='queued', conclusion=None)
+        for status in ('queued', 'in_progress'):
+            self.run_row['status'] = status
+            text, logs = self.scan_lines(CFG, self.comments, entry=self.coding)
+            self.assertEqual(text, f'{KEY} review waiting-for-ci')
+            self.assertEqual(self.work, [])
+            self.assertEqual(logs[-1]['status'], 'waiting')
+        with patch.object(scan, 'run', self.gh):
+            self.assertTrue(scan.stage_delivered(CFG, REPO, 1, 'coding', [], self.coding))
+        self.run_row.update(status='completed', conclusion='success')
+        text, logs = self.scan_lines(CFG, self.comments, entry=self.coding)
+        self.assertEqual(text, f'{KEY} review coding-delivered->review')
+        self.assertEqual((logs[-1]['ci_run'], logs[-1]['ci_attempt']), (14, 3))
+        item = dict(self.work[0], handoff=scan.next_attempt(self.coding, 'review'))
+        with patch.object(scan, 'run', self.gh), patch.object(scan, 'log_progress', self.logs.append):
+            self.assertTrue(scan._handoff_current(CFG, item, {KEY: self.coding}))
+            self.jobs = []
+            self.assertFalse(scan._handoff_current(CFG, item, {KEY: self.coding}))
+
+    def test_failed_ci_only_authorized_rerun_coding_consumes_once(self):
+        self.run_row['conclusion'] = 'failure'
+        cmd = dict(self.comments[0], id=42, body='factory: rerun coding: fix CI')
+        for user in ([], [dict(cmd, user={'login': 'outsider'})]):
+            text, _ = self.scan_lines(CFG, self.comments + user, entry=self.coding)
+            self.assertEqual(text, f'{KEY} review ci-blocked')
+            self.assertEqual(self.work, [])
+        self.scan_lines(CFG, self.comments + [cmd], entry=self.coding)
+        self.assertEqual([x['action'] for x in self.work], ['rerun-coding'])
+        self.coding.update(coding_attempt=2)
+        receipt = dict(self.comments[0], id=43, body=self.comments[0]['body'].replace('Attempt 1', 'Attempt 2'))
+        self.scan_lines(CFG, self.comments + [cmd, receipt], entry=self.coding)
+        self.assertEqual(self.work, [])
+
+    def test_local_receipts_cannot_substitute_for_current_run_and_job(self):
+        self.assertTrue(self.readiness(CFG, comments=CHAIN)[1])
+        self.assertTrue(self.merge(CFG, comments=[])[0])
+        for bad in (dict(run_attempt=2), dict(run_id=15), dict(head_sha='f'*40), dict(status='queued'),
+                    dict(conclusion='skipped'), dict(conclusion='failure'), dict(name='fake')):
+            self.jobs = [dict(self.aggregate, **bad)]
+            self.assertFalse(self.readiness(CFG, comments=CHAIN)[1], bad)
+            self.assertFalse(self.merge(CFG)[0], bad)
+        for jobs in ([], [self.aggregate, self.aggregate]):
+            self.jobs = jobs
+            self.assertFalse(self.readiness(CFG, comments=CHAIN)[1])
+
+    def test_no_fallback_to_spoofed_workflow_or_other_pr(self):
+        valid = self.run_row
+        for bad in (dict(path='another.yml'), dict(event='push'), dict(head_repository={'full_name': 'fork/x'}),
+                    dict(repository={}), dict(head_sha='c'*40), dict(pull_requests=[{'number': 6}]),
+                    dict(run_attempt=None), dict(status='pending'), dict(conclusion='cancelled')):
+            self.run_row = dict(valid, **bad)
+            self.assertFalse(self.readiness(CFG, comments=CHAIN)[1], bad)
+        self.run_row = None
+        self.assertFalse(self.readiness(CFG, comments=CHAIN)[1])
+        self.run_row = valid
+        self.contents['content'] = base64.b64encode(b'changed').decode()
+        self.assertFalse(self.merge(CFG)[0])
+
+    def test_check_result_and_coding_author_both_matter(self):
+        for checks in (None, [], [dict(CHECK, name='other')], [dict(CHECK, state='SKIPPED', bucket='skipping')]):
+            self.checks = checks
+            self.assertFalse(self.readiness(CFG, comments=CHAIN)[1])
+        self.checks = [CHECK]
+        for bad in (dict(user={'login': 'outsider'}), dict(updated_at='edited')):
+            comments = [dict(CHAIN[0], **bad)] + CHAIN[1:]
+            self.assertFalse(self.readiness(CFG, comments=comments)[1])
+        with patch.object(scan, 'run', return_value=(False, 'no checks reported')):
+            self.assertFalse(scan.pr_checks(CFG, REPO, 7)[0])
+            self.assertTrue(scan.pr_checks(CFG, 'another/repo', 7)[0])
+
+    def test_invalid_or_ambiguous_pin_blocks(self):
+        for pins in ({REPO: 'invalid'}, {REPO: PIN, REPO.upper(): PIN}, []):
+            self.assertFalse(self.readiness(dict(CFG, ci_repositories=pins), comments=CHAIN)[1])

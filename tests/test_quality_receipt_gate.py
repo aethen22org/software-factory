@@ -149,6 +149,8 @@ class Harness(unittest.TestCase):
                                'actor': {'login': 'Aethen22'}, 'created_at': '2026-01-01T08:45:00Z'}]
             if '/issues/1/comments' in joined:
                 return True, comments + chain
+            if '/actions/' in joined:
+                return self.gh(args, timeout)
             if args[:2] == ['gh', 'api'] and '/contents/' in joined:
                 return (True, self.contents) if self.contents_read else (False, 'network unavailable')
             if args[:2] == ['gh', 'api'] and '/git/trees/' in joined:
@@ -187,12 +189,16 @@ class Harness(unittest.TestCase):
     def scan_lines(self, cfg, comments=(), entry=UNSET, logs=None, comments_read=True):
         """End-to-end tick path: the digest must come from a real reviewable item (#53 review F18)."""
         collected = [] if logs is None else logs
+        pr = dict(number=7, state='OPEN', headRefName='factory-software-factory-1', headRefOid=HEAD,
+                  baseRefName='main', isCrossRepository=False, mergeable='MERGEABLE', mergeStateStatus='CLEAN')
 
         def gh(args, timeout=60):
             joined = ' '.join(args)
             self.calls.append(args)
             if '/issues/1/comments' in joined:
                 return (True, comments) if comments_read else (False, 'network unavailable')
+            if '/actions/' in joined:
+                return self.gh(args, timeout)
             if args[:2] == ['gh', 'api'] and '/contents/' in joined:
                 return (True, self.contents) if self.contents_read else (False, 'network unavailable')
             if args[:2] == ['gh', 'api'] and '/pulls/7/comments' in joined:
@@ -207,10 +213,10 @@ class Harness(unittest.TestCase):
                 return (False, 'checks failed') if self.checks is None else (True, self.checks)
             if args[:3] == ['gh', 'pr', 'view'] and 'files' in args[-1]:
                 return True, self.files
+            if args[:3] == ['gh', 'pr', 'list']:
+                return True, [dict(pr, reviews=[])]
             if args[:3] == ['gh', 'pr', 'view']:
-                return True, {'number': 7, 'state': 'OPEN', 'headRefName': 'factory-software-factory-1',
-                              'headRefOid': HEAD, 'baseRefName': 'main', 'isCrossRepository': False,
-                              'mergeable': 'MERGEABLE', 'mergeStateStatus': 'CLEAN', 'reviews': REVIEWS}
+                return True, dict(pr, reviews=REVIEWS)
             if args[:2] == ['gh', 'api'] and '/issues' in joined:
                 return True, [{'number': 1, 'pull_request': None, 'labels': [{'name': 'factory:review'}],
                                'user': {'login': 'Aethen22'}, 'title': 'x',
@@ -225,7 +231,7 @@ class Harness(unittest.TestCase):
                             push_proof=lambda *args, **kw: True, _remote_head=lambda *args, **kw: HEAD,
                             CONFIG=str(self.tmp / 'config.yaml'), save_ledger=lambda ledger: None,
                             **self.scan_state):
-            lines, _ = scan.scan_issues(cfg, [REPO], {KEY: entry})
+            lines, self.work = scan.scan_issues(cfg, [REPO], {KEY: entry})
         return '\n'.join(lines), collected
 
 
@@ -392,6 +398,33 @@ class ReceiptGateTest(Harness):
         reads = [' '.join(c) for c in self.calls]
         for token in ('/git/trees/', 'check-runs'):
             self.assertIn(token, ' '.join(reads))
+
+    def test_coding_handoff_digest_is_independent_of_dispatch_eligibility(self):
+        blocked = dict(QUALITY_ROW, body=BODY.replace('ok N=', 'blocked N='))
+        action = 'coding-delivered->review'
+        for cfg, rows, eligible, statuses in ((CFG, [], True, []), (CFG_Q, [], False, ['fail']),
+                                              (CFG_Q, [blocked], False, ['fail']),
+                                              (CFG_Q, [QUALITY_ROW], True, ['ok'])):
+            entry = dict(self.entry, review_runs={'coding': self.entry['review_runs']['coding']})
+            with self.subTest(statuses=statuses, rows=len(rows)):
+                text, logs = self.scan_lines(cfg, rows + CHAIN[:1], entry=entry)
+                self.assertEqual(text.encode(), f'{KEY} review {action}'.encode())
+                self.assertEqual([i['action'] for i in self.work], [action] if eligible else [])
+                self.assertEqual([e['status'] for e in logs if e['kind'] == 'quality'], statuses)
+
+        # A previously valid pending handoff must be re-qualified at launch, not from the digest.
+        item = dict(self.work[0], handoff=scan.next_attempt(entry, 'review'))
+        from tests.test_factory_scan_merge import OPEN
+
+        def gh(argv, **kwargs):
+            if argv[-1] == f'repos/{REPO}/issues/1':
+                return True, dict(issue_item(1, ['factory:review']), state='open')
+            return (True, [dict(OPEN, reviews=[])]) if 'list' in argv else self.gh(argv, **kwargs)
+
+        with patch.object(scan, 'run', gh), patch.object(scan, 'log_progress', self.logs.append):
+            for rows, expected in (([], False), ([blocked], False), ([QUALITY_ROW], True)):
+                self.comments = rows + CHAIN[:1]
+                self.assertEqual(scan._handoff_current(CFG_Q, item, {KEY: entry}), expected)
 
     def test_failed_comment_read_logs_quality_failure_through_the_tick(self):
         """READFAIL53: the withheld readiness must still record the failure (#53 review F17)."""

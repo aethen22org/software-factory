@@ -171,6 +171,7 @@ class CoverageTest(unittest.TestCase):
                 path.with_name(path.name + '.factory').write_text(f'{head} {digest}\n')
 
             for module, hit in [('one', 9), ('two', 8)]:
+                tracked.extend([f'{module}/package.json', f'{module}/build.gradle.kts'])
                 tracked.extend([f'{module}/src/app.ts', f'{module}/src/main/kotlin/org/example/Thing.kt'])
                 lcov = repo / module / 'coverage/lcov.info'
                 export(lcov, f'SF:src/app.ts\nLF:10\nLH:{hit}\nend_of_record\n')
@@ -187,6 +188,21 @@ class CoverageTest(unittest.TestCase):
                 self.assertEqual(len(set(paths)), 2)
                 self.assertTrue(all((snap / p).is_file() for p in paths))
             self.assertIn('SF:two/src/app.ts', (snap / imported['javascript'][1]).read_text())
+            for language, path in [('javascript', lcov), ('kotlin', jacoco)]:
+                with self.subTest(language=language):
+                    original = path.read_bytes()
+                    path.unlink()
+                    with self.assertRaisesRegex(ValueError, 'missing ' + language + ' module'):
+                        coverage.import_reports(repo, snap / language, tracked, head)
+                    path.write_bytes(original)
+            # A parent manifest without source of its own needs no separate report.
+            tracked.extend(['package.json', 'build.gradle.kts', 'settings.gradle.kts'])
+            self.assertEqual(coverage.import_reports(repo, snap / 'nested', tracked, head), imported)
+            tracked.append('one/sub/package.json')
+            tracked.append('one/sub/index.ts')
+            with self.assertRaisesRegex(ValueError, 'missing javascript module'):
+                coverage.import_reports(repo, snap / 'sub', tracked, head)
+            del tracked[-2:]
             lcov.touch()
             with self.assertRaisesRegex(ValueError, 'head and build'):
                 coverage.import_reports(repo, snap / 'stale', tracked, 'b' * 40)
