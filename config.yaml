@@ -155,6 +155,13 @@ cleanup_mode: apply
 # Only installed, enabled Hermes jobs may provision these missing host tools.
 # The Linux runner image provides the compilers and scanners separately.
 host_packages:
+  # Hermes itself is a prerequisite. It cannot bootstrap its own scheduler.
+  hermes: {}
+  go:
+    winget: GoLang.Go
+    scoop: go
+    choco: golang
+    apt-get: golang-go
   git:
     winget: Git.Git
     scoop: git
@@ -168,7 +175,12 @@ host_packages:
   docker:
     winget: Docker.DockerDesktop
     choco: docker-desktop
-    apt-get: docker.io
+    apt-get: docker-ce
+  # Desktop includes Compose. On Linux use the plugin from the configured Docker repo.
+  docker-compose:
+    winget: Docker.DockerDesktop
+    choco: docker-desktop
+    apt-get: docker-compose-plugin
 
 # SHA256 of .github/workflows/quality.yml as stored in Git. Enroll one validated repo at a time.
 ci_repositories:

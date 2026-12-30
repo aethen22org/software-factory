@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -73,6 +74,44 @@ func TestLocations(t *testing.T) {
 		t.Fatal("invalid override ignored")
 	}
 }
+
+func TestInstalledMarkerOwnsProfileAndCheckout(t *testing.T) {
+	home, repo, other := isolated(t), t.TempDir(), t.TempDir()
+	dir := "runtime"
+	if runtime.GOOS == "windows" {
+		dir = "Runtime"
+	}
+	exe := filepath.ToSlash(filepath.Join(home, dir, "software-factory", "bin", "factory"))
+	marker := filepath.Join(home, "scripts", "factory-config.yaml")
+	override := filepath.Join(other, "config.yaml")
+	if err := WriteFile(override, []byte("gate_owner: other\n")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HERMES_HOME", other)
+	t.Setenv("FACTORY_REPO", other)
+	t.Setenv("FACTORY_CONFIG", override)
+	if _, err := Load(exe); err == nil {
+		t.Fatal("foreign profile accepted")
+	}
+	t.Setenv("HERMES_HOME", filepath.ToSlash(home))
+	if _, err := Load(exe); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("missing installed marker must not fall back to checkout", err)
+	}
+	data := "gate_owner: deployed\nlocal_root: '" + filepath.ToSlash(repo) + "'\npaths:\n  repo_root: '{local_root}/factory'\n"
+	if err := WriteFile(marker, []byte(data)); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(exe)
+	if err != nil || !cfg.Installed || cfg.Home != home || cfg.File != marker || cfg.Root != filepath.Join(repo, "factory") || cfg.Raw["gate_owner"] != "deployed" {
+		t.Fatal("installed binary used a checkout override", cfg, err)
+	}
+	t.Setenv("HERMES_HOME", other)
+	local, err := Load(filepath.Join(repo, "bin", "factory"))
+	if err != nil || local.Installed || local.File != override || local.Home != other || local.Root != other || local.Raw["gate_owner"] != "other" {
+		t.Fatal("checkout lost explicit overrides", local, err)
+	}
+}
+
 func TestLocksAndWrites(t *testing.T) {
 	dir := t.TempDir()
 	name := filepath.Join(dir, "test.lock")

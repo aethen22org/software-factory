@@ -79,25 +79,23 @@ func read(path string) (map[string]any, error) {
 // Load locates the config from the binary, never a worker's current directory.
 func Load(exe string) (Config, error) {
 	var c Config
-	bin := filepath.Dir(exe)
-	base := filepath.Dir(bin)
-	home := first(os.Getenv("HERMES_HOME"), defaultHome())
-	installed := filepath.Join(home, "runtime", "software-factory", "bin")
-	c.Bin = bin
-	c.Installed = filepath.Clean(bin) == filepath.Clean(installed)
-	c.Scripts = filepath.Join(base, "src", "cron")
+	c.Bin = filepath.Dir(exe)
+	base := filepath.Dir(c.Bin)
+	profile := filepath.Dir(filepath.Dir(base))
+	c.Installed = Canonical(c.Bin) == Canonical(filepath.Join(profile, "runtime", "software-factory", "bin"))
 	if c.Installed {
-		c.Scripts = filepath.Join(home, "scripts")
-	}
-	c.File = os.Getenv("FACTORY_CONFIG")
-	if c.File == "" {
-		if root := os.Getenv("FACTORY_REPO"); root != "" {
-			c.File = filepath.Join(root, "config.yaml")
-		} else if c.Installed {
-			c.File = filepath.Join(c.Scripts, "factory-config.yaml")
-		} else {
-			c.File = filepath.Join(base, "config.yaml")
+		if Canonical(profile) != Canonical(first(os.Getenv("HERMES_HOME"), defaultHome())) {
+			return c, errors.New("installed factory does not belong to this Hermes profile")
 		}
+		// Hermes can export checkout overrides to every job. Only the marker
+		// beside this runtime may select packages, workflow pins and the repo.
+		c.Home = profile
+		c.Scripts = filepath.Join(profile, "scripts")
+		c.File = filepath.Join(c.Scripts, "factory-config.yaml")
+	} else {
+		c.Scripts = filepath.Join(base, "src", "cron")
+		repo := first(os.Getenv("FACTORY_REPO"), base)
+		c.File = filepath.Clean(first(os.Getenv("FACTORY_CONFIG"), filepath.Join(repo, "config.yaml")))
 	}
 	var err error
 	if c.Raw, err = read(c.File); err != nil {
@@ -112,13 +110,14 @@ func Load(exe string) (Config, error) {
 	}
 	local, _ := c.Raw["local_root"].(string)
 	root := strings.ReplaceAll(paths["repo_root"], "{local_root}", local)
-	// CI and local development copies own their state. The installed binary uses
-	// the repository declared in its marker, never the Hermes profile directory.
-	if !c.Installed && os.Getenv("FACTORY_CONFIG") == "" {
-		root = base
+	if !c.Installed {
+		if os.Getenv("FACTORY_CONFIG") == "" {
+			root = base
+		}
+		root = first(os.Getenv("FACTORY_REPO"), root)
+		c.Home = filepath.Clean(first(os.Getenv("HERMES_HOME"), paths["hermes_home"], defaultHome()))
 	}
-	c.Root = filepath.Clean(first(os.Getenv("FACTORY_REPO"), root, base))
-	c.Home = filepath.Clean(first(os.Getenv("HERMES_HOME"), paths["hermes_home"], home))
+	c.Root = filepath.Clean(first(root, base))
 	paths["local_root"] = first(local, filepath.Dir(c.Root))
 	paths["repo_root"] = c.Root
 	paths["hermes_home"] = c.Home

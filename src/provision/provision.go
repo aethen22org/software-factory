@@ -3,8 +3,10 @@
 package provision
 
 import (
+	"debug/buildinfo"
 	"errors"
 	"fmt"
+	"go/version"
 	"maps"
 	"os"
 	"os/exec"
@@ -12,13 +14,17 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"software-factory/config"
 	"software-factory/runner"
 )
 
-const apt = "apt-get"
+const (
+	apt            = "apt-get"
+	desktopCompose = "docker-compose"
+)
 
 var packageID = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._+-]{0,100}$")
 var errDenied = errors.New("provisioning requires an installed, enabled factory job or a trusted operator checkout")
@@ -35,7 +41,10 @@ func request(manager, id string) []string {
 	case "scoop":
 		return []string{"install", id}
 	case apt:
-		return []string{"-y", "--no-install-recommends", "install", id}
+		if strings.HasSuffix(id, "-") || strings.HasSuffix(id, "+") {
+			return nil
+		}
+		return []string{"-y", "--no-remove", "--no-install-recommends", "install", id}
 	}
 	return nil
 }
@@ -55,6 +64,68 @@ func executable(name string) string {
 		return ""
 	}
 	return binary
+}
+
+func host(c config.Config) system {
+	return system{runtime.GOOS, func(name string) string {
+		switch name {
+		case "go":
+			return goSDK(c.Root, executable(name))
+		case desktopCompose:
+			return compose(executable("docker"))
+		}
+		return executable(name)
+	}, func(manager string, args []string) error {
+		// Only the installed job reads the reviewed, synced package list.
+		if c.Installed && manager == "winget" {
+			args = append(args, "--accept-source-agreements", "--accept-package-agreements")
+		}
+		return install(manager, args)
+	}}
+}
+
+func goSDK(root, path string) string {
+	exe := "go"
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	// Read build metadata without executing a local SDK from the checkout.
+	local := filepath.Join(root, "state", "tools", "go", "bin", exe)
+	for _, file := range []string{path, local} {
+		if file == "" {
+			continue
+		}
+		info, err := buildinfo.ReadFile(filepath.Clean(file))
+		if err == nil && info.Path == "cmd/go" && version.Compare(info.GoVersion, "go1.26") >= 0 {
+			return file
+		}
+	}
+	return ""
+}
+
+// Compose is a Docker subcommand. A standalone docker-compose v1 binary
+// cannot run the factory's Compose jobs.
+func compose(docker string) string {
+	if docker == "" {
+		return ""
+	}
+	cmd := exec.Command("docker", "compose", "version", "--short")
+	if cmd.Path != docker {
+		return ""
+	}
+	cmd.Env = packageEnv()
+	out, err := cmd.Output()
+	if err != nil || !supportedCompose(string(out)) {
+		return ""
+	}
+	return docker
+}
+
+func supportedCompose(raw string) bool {
+	s := strings.TrimPrefix(strings.TrimSpace(raw), "v")
+	major, _, ok := strings.Cut(s, ".")
+	n, err := strconv.Atoi(major)
+	return ok && err == nil && n >= 2
 }
 func install(name string, args []string) error {
 	binary := executable(name)
@@ -78,9 +149,19 @@ func install(name string, args []string) error {
 		return errDenied
 	}
 	cmd.Args = append(cmd.Args, args...)
-	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
-	cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
+	cmd.Env = packageEnv()
 	return cmd.Run()
+}
+
+// Keep OS and package manager settings, without passing agent or GitHub credentials.
+func packageEnv() []string {
+	env := []string{"DEBIAN_FRONTEND=noninteractive", "GOTOOLCHAIN=local"}
+	for _, k := range strings.Fields("PATH HOME USER USERNAME LANG TMPDIR TMP TEMP SYSTEMROOT WINDIR SYSTEMDRIVE COMSPEC PATHEXT USERPROFILE ALLUSERSPROFILE APPDATA LOCALAPPDATA PROGRAMDATA ProgramFiles ProgramFiles(x86) ProgramW6432 PSModulePath ChocolateyInstall SCOOP SCOOP_GLOBAL") {
+		if v := os.Getenv(k); v != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
 }
 
 type system struct {
@@ -97,7 +178,10 @@ func (s system) ensure(name string, sources map[string]any, allow bool) error {
 		return nil
 	}
 	if !allow {
-		return fmt.Errorf("missing %s", name)
+		return fmt.Errorf("missing or incompatible %s", name)
+	}
+	if len(sources) == 0 {
+		return fmt.Errorf("%s must already be on PATH", name)
 	}
 	for _, manager := range managers(s.platform) {
 		id, _ := sources[manager].(string)
@@ -110,7 +194,7 @@ func (s system) ensure(name string, sources map[string]any, allow bool) error {
 			return nil
 		}
 		if err == nil {
-			return fmt.Errorf("%s installed %s, restart Hermes to refresh PATH", manager, name)
+			return fmt.Errorf("%s installed %s but the tool check still fails, verify its version and refresh the Hermes PATH", manager, name)
 		}
 	}
 	return fmt.Errorf("cannot provision %s with available package managers and current permissions", name)
@@ -122,6 +206,10 @@ func (s system) check(c config.Config, allow bool) error {
 	}
 	var problems []error
 	for _, name := range slices.Sorted(maps.Keys(packages)) {
+		if name == desktopCompose && s.find("docker") == "" {
+			problems = append(problems, errors.New("docker compose requires Docker on PATH"))
+			continue
+		}
 		ids, _ := packages[name].(map[string]any)
 		if err := s.ensure(name, ids, allow); err != nil {
 			problems = append(problems, err)
@@ -139,7 +227,7 @@ func trusted() bool {
 }
 func prepare(c config.Config) error {
 	return config.WithLock(filepath.Join(c.State, "provision.lock"), 0, func() error {
-		return (system{runtime.GOOS, executable, install}).check(c, true)
+		return host(c).check(c, true)
 	})
 }
 func ForJob(c config.Config, script string) error {
@@ -154,10 +242,10 @@ func Run(c config.Config, args []string) error {
 	}
 	switch args[0] {
 	case "--check":
-		return (system{runtime.GOOS, executable, install}).check(c, false)
+		return host(c).check(c, false)
 	case "--install":
 		root, err := os.Getwd()
-		if err != nil || !trusted() || c.Installed || os.Getenv("HERMES_SESSION_ID") != "" || root != c.Root || c.File != filepath.Join(root, "config.yaml") {
+		if err != nil || !trusted() || c.Installed || os.Getenv("HERMES_SESSION_ID") != "" || os.Getenv("HERMES_CRON_SESSION") != "" || root != c.Root || c.File != filepath.Join(root, "config.yaml") {
 			return errDenied
 		}
 		if stat, err := os.Stat(filepath.Join(root, ".git")); err != nil || !stat.IsDir() {

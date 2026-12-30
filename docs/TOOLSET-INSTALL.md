@@ -30,13 +30,44 @@ can install missing packages immediately. It requires the checkout's
 `config.yaml` and refuses linked worktrees, Hermes sessions, workers, audits
 and CI.
 
-Enabled, installed Hermes tick and daily jobs automatically try the same
-reviewed `host_packages` entries for missing Git, GitHub CLI and Docker.
-Windows tries configured IDs through winget, Scoop and Chocolatey in that
-order. Linux uses apt-get. The manager must already be available and the
-account must have permission. If PATH changes, restart Hermes. Sign in with
-`gh`, start Docker in Linux mode and verify `docker compose version` separately.
-The installer doesn't configure authentication, grant privileges or install Go.
+Each enabled Hermes tick or daily review checks the host before starting the
+watcher. It uses `host_packages` in the installed `scripts/factory-config.yaml`
+copied from verified main. Checkout overrides cannot select the job's packages.
+Hermes must already be available. The factory checks Git, GitHub CLI, Go 1.26+
+(including the local SDK), Docker and the Compose subcommand, version 2 or later.
+A missing tool triggers installation under the account's existing permissions.
+A Docker outage does not block the review.
+
+Windows tries WinGet, Scoop and Chocolatey in order when configured. Only
+the installed job uses WinGet's [agreement flags](https://learn.microsoft.com/en-us/windows/package-manager/winget/install)
+for exact IDs from the synced list. Review package terms before adding IDs.
+Linux uses apt-get with removals disabled. Configure the [Docker repository](https://docs.docker.com/compose/install/linux/)
+or select your distribution's Docker and Compose packages in the list.
+The factory never grants itself administrative privileges or changes sources.
+After a PATH change, restart Hermes if needed. Authenticate `gh` separately.
+
+### Add a host dependency
+
+Add a command under `host_packages` with its exact package IDs. For example,
+the following entry would provision ripgrep on the next enabled job after
+review, merge and runtime sync.
+
+```yaml
+  rg:
+    winget: BurntSushi.ripgrep.MSVC
+    scoop: ripgrep
+    choco: ripgrep
+    apt-get: ripgrep
+```
+
+Omit unsupported managers. Keep project dependencies and CI scanners in the
+runner image. Never derive package names or installation flags from an issue,
+a PR or a worker prompt.
+
+The installed Go entry points invoke package managers directly. No Hermes
+terminal exception is required. Keep `approvals.cron_mode` and
+`approvals.unattended_mode` at `deny`. A top-level `command_allowlist` applies
+to the whole profile. Broad package globs would also cover unrelated sessions.
 
 ## Linux runner
 

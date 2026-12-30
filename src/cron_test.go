@@ -12,11 +12,13 @@ import (
 // Exercise the installed configuration, version check, pause switch, package
 // check and watcher lease together, without starting a job or touching a profile.
 func TestInstalledDailyEntry(t *testing.T) {
-	for _, key := range []string{"FACTORY_CONFIG", "FACTORY_REPO", "FACTORY_STATE", "FACTORY_STAGE_WORKER", "FACTORY_DAILY", "CI", "GITHUB_ACTIONS", "FACTORY_AUDIT"} {
+	for _, key := range []string{"FACTORY_STATE", "FACTORY_STAGE_WORKER", "FACTORY_DAILY", "CI", "GITHUB_ACTIONS", "FACTORY_AUDIT"} {
 		t.Setenv(key, "")
 	}
 	home, root := t.TempDir(), t.TempDir()
-	t.Setenv("HERMES_HOME", home)
+	t.Setenv("HERMES_HOME", filepath.ToSlash(home))
+	t.Setenv("FACTORY_REPO", filepath.ToSlash(root))
+	t.Setenv("FACTORY_CONFIG", filepath.ToSlash(filepath.Join(root, "config.yaml")))
 	rt := filepath.Join(home, "runtime", "software-factory")
 	exe := filepath.Join(rt, "bin", version.Binary())
 	put := func(name, data string) {
@@ -26,7 +28,9 @@ func TestInstalledDailyEntry(t *testing.T) {
 		}
 	}
 	marker := "owners: {}\npaths:\n  repo_root: '" + filepath.ToSlash(root) + "'\nhost_packages:\n  git: {}\nci_repositories:\n  aethen22org/software-factory: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
-	put(filepath.Join(home, "scripts", "factory-config.yaml"), marker)
+	markerPath := filepath.Join(home, "scripts", "factory-config.yaml")
+	put(markerPath, marker)
+	put(filepath.Join(root, "config.yaml"), "gate_owner: local\n")
 	put(filepath.Join(home, "scripts", "daily-review-job.py"), "")
 	put(filepath.Join(rt, "runner-compose.yml"), "services: {}")
 	put(filepath.Join(root, "src", "version", "VERSION"), version.Number())
@@ -39,7 +43,7 @@ func TestInstalledDailyEntry(t *testing.T) {
 	version.Source = digest
 	calls := 0
 	commands[dailyJob] = func(c config.Config, _ []string) error {
-		if os.Getenv("FACTORY_DAILY") != "1" || !c.Installed || c.Root != root {
+		if os.Getenv("FACTORY_DAILY") != "1" || !c.Installed || c.Root != root || c.File != markerPath {
 			t.Fatal("wrong daily context")
 		}
 		calls++
