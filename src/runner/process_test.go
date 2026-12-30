@@ -1,11 +1,13 @@
 package runner
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"software-factory/config"
@@ -25,6 +27,17 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func waitForMarker(path string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return &os.PathError{Op: "wait for marker", Path: path, Err: os.ErrDeadlineExceeded}
+}
+
 func simulateManager(launch bool) error {
 	path := filepath.Join(os.Getenv("HERMES_HOME"), "runtime", "software-factory", "bin", "factory")
 	cfg, err := config.Load(path)
@@ -36,14 +49,42 @@ func simulateManager(launch bool) error {
 		return startManager(cfg)
 	}
 	return config.WithLock(lockPath(cfg), 2*time.Second, func() error {
+		if !leaseValid(cfg) {
+			return errors.New("manager started without a valid lease")
+		}
 		if err := config.WriteFile("started", []byte("ok")); err != nil {
 			return err
 		}
-		deadline := time.Now().Add(10 * time.Second)
-		for leaseValid(cfg) && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
+		// On Windows an open reader can prevent the test from replacing
+		// the heartbeat or jobs.json. Poll only the separate marker.
+		if err := waitForMarker("jobs-updated", 10*time.Second); err != nil {
+			return err
+		}
+		if leaseValid(cfg) {
+			return errors.New("manager lease still valid after pause")
 		}
 		return config.WriteFile("paused", []byte("ok"))
+	})
+}
+
+func TestManagerWaitsForJobsUpdate(t *testing.T) {
+	cfg, jobs := watcherFixture(t)
+	t.Chdir(cfg.Scripts)
+	synctest.Test(t, func(t *testing.T) {
+		if err := touch(cfg, tick, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- simulateManager(false) }()
+		synctest.Wait() // The manager is asleep, so the write cannot race a read.
+		put(t, jobs, `{"jobs":[]}`)
+		// Withhold the update signal and let virtual time reach the deadline.
+		if err := <-done; !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expected timeout without the update signal, got %v", err)
+		}
+		if _, err := os.Stat("paused"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected pause before the update signal: %v", err)
+		}
 	})
 }
 
@@ -61,26 +102,20 @@ func TestDetachedManager(t *testing.T) {
 		starts++
 		return spawn.NoConsole(&exec.Cmd{Path: exe, Args: []string{exe, "launch-manager"}}).Run()
 	}
-	await := func(marker string) {
-		t.Helper()
-		path := filepath.Join(cfg.Scripts, marker)
-		for range 500 {
-			if _, err := os.Stat(path); err == nil {
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		t.Fatalf("detached manager did not signal %s", marker)
-	}
 	if err = touch(cfg, tick, start); err != nil {
 		t.Fatal(err)
 	}
-	await("started")
+	if err = waitForMarker(filepath.Join(cfg.Scripts, "started"), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
 	if err = touch(cfg, tick, start); err != nil || starts != 1 {
 		t.Fatal("duplicate startup", starts, err)
 	}
 	put(t, jobs, `{"jobs":[]}`)
-	await("paused")
+	put(t, filepath.Join(cfg.Scripts, "jobs-updated"), "ok")
+	if err = waitForMarker(filepath.Join(cfg.Scripts, "paused"), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
 	if err = config.WithLock(lockPath(cfg), 2*time.Second, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
