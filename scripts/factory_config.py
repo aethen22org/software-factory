@@ -25,6 +25,7 @@ import ntpath
 import os
 import re
 import tempfile
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -34,18 +35,42 @@ MARKER_NAME = "factory-config.yaml"
 COMMENT_SUFFIXES = ("merge-evidence", "forge-ping", "review-turns-ping")
 
 
+def _acquire(lock, wait):
+    if os.name == "nt":
+        import msvcrt
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+        except PermissionError as exc:
+            if wait:
+                raise
+            # The Windows CRT reports a conflicting non-blocking byte lock as EACCES.
+            raise BlockingIOError("lock busy") from exc
+    else:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+
+
 @contextmanager
-def file_lock(path, *, wait=False):
-    """Lock a stable sidecar, not the file that an atomic replace retires."""
+def file_lock(path, *, wait=False, timeout=None):
+    """Lock a stable sidecar. A timeout overrides wait and bounds non-blocking retries."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "a+b") as lock:
         lock.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+        if timeout is None:
+            _acquire(lock, wait)
         else:
-            import fcntl
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    _acquire(lock, False)
+                    break
+                except OSError as exc:
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(min(0.2, remaining))
+                        if time.monotonic() < deadline:
+                            continue
+                    raise BlockingIOError(f"timed out waiting for {path}") from exc
         yield
 
 

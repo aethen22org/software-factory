@@ -152,7 +152,11 @@ Each revision needs fresh approval.
 
 The [worker launcher](WORKER-LIFECYCLE.md) selects the provider, checks the
 installed skills and records every attempt. Use `--launch-pending` only for the
-exact outstanding key and action. Never launch a second process by hand.
+exact outstanding key and action. It waits up to `handoff_lock_wait_seconds`
+for the scan lock (default 10 seconds, maximum 120; 0 tries once). On expiry it
+prints `HANDOFF-FAILED` to stderr and exits 1 without starting a worker or
+changing labels or pending work. Retry the pair only if it is still outstanding.
+Never launch a second process by hand.
 No deadline or retry count blocks a worker. For a stuck item inspect
 `state/pending.json`, `state/ledger.json` and the latest local transcript.
 

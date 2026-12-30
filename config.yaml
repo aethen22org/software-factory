@@ -143,6 +143,9 @@ keep_labels: ["enhancement", "bugfix", "factory:done", "factory:blocked", "facto
 worker:
   astra_model: gpt-6.3-astra
 
+# Bound only the one-shot --launch-pending wait for the scan lock.
+handoff_lock_wait_seconds: 10
+
 # Workers have no deadline or attempt limit. Counters identify runs and receipts.
 # Only the authorized daily review applies cleanup after publishing its report.
 # Use --cleanup dry for a read-only preview. The tick never deletes resources.

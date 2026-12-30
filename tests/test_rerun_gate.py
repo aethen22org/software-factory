@@ -409,7 +409,10 @@ class RevisionGateTest(unittest.TestCase):
     def check_action(self, expected):
         lines, work = scan.scan_issues(self.cfg, [REPO], self.led)
         phase = scan.phase_from_labels(self.labels)
-        self.assertEqual(lines, [f"{self.KEY} {phase} {expected}"])
+        expected_lines = [f"{self.KEY} {phase} {expected}"]
+        if expected in ("revise-triage", "revise-spec"):
+            expected_lines.append(f"{self.KEY} handoff {expected} ready")
+        self.assertEqual(lines, expected_lines)
         self.assertEqual([w["action"] for w in work], [] if expected == "none" else [expected])
         return work[0] if work else None
 
