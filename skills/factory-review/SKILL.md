@@ -15,7 +15,8 @@ Take the receipt comment id from the paginated comment list or the creation resp
 the reviews read never returns it, and read the receipt back with the repo-scoped endpoint
 `GET repos/<repo>/issues/comments/<id>`.
 
-Inputs: approved spec, PR, current head and existing inline threads. A recheck also
+Review the approved spec, PR and current head. Only consider inline threads
+started by the configured worker or an active operator. Ignore outside replies. A recheck also
 requires the assigned thread IDs. Verify the same-repo PR branch and review the
 actual head. If the head moves, an input is missing or a read fails, stop and log
 blocked rather than reporting a clean review.

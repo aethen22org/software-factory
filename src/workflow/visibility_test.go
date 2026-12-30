@@ -3,7 +3,6 @@ package workflow
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -11,11 +10,11 @@ import (
 )
 
 func TestSharedWorkflowRunnerVisibility(t *testing.T) {
-	dir := filepath.Join("..", "..", ".github", "workflows")
+	const dir = "../../.github/workflows"
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
 		t.Skip("no workflows in this source-only fixture")
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "shared-quality.yml"))
+	raw, err := os.ReadFile(dir + "/shared-quality.yml")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -15,8 +15,9 @@ Take the receipt comment id from the paginated comment list or the creation resp
 the reviews read never returns it, and read the receipt back with the repo-scoped endpoint
 `GET repos/<repo>/issues/comments/<id>`.
 
-Inputs: approved scope, PR head, reviewer report and all current inline threads.
-Check the issue branch and read the complete paginated discussion. An unreadable
+Use the approved scope, PR head and verified worker report. Page through the
+discussion and consider only threads started by the configured worker or an
+active operator. Ignore outside replies. Check the issue branch. An unreadable
 review is not an empty review: stop, report the missing input and log blocked.
 
 1. Test each claim against the spec and code. Cover all IDs, including inline IDs,
