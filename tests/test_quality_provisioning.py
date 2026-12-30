@@ -279,17 +279,17 @@ class SonarGateTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
                     execute()
                 state.status['projectStatus'] = {'status': 'OK', 'conditions': evaluated,
-                                              'ignoredConditions': ['new_coverage']}
+                                                 'ignoredConditions': ['new_coverage']}
                 with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
                     execute()
                 state.status['projectStatus'] = {'status': 'OK', 'conditions': evaluated,
-                                              'ignoredConditions': None}
+                                                 'ignoredConditions': None}
                 with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
                     # A green overall verdict must not hide conditions nobody evaluated (#53 F5).
                     execute()
                 complete = measured_conditions(rules, coverage=96, new_coverage=96)
                 state.status['projectStatus'] = {'status': 'OK', 'conditions': complete,
-                                              'ignoredConditions': False}
+                                                 'ignoredConditions': False}
                 with self.assertRaisesRegex(RuntimeError, 'incomplete Sonar evidence'):
                     execute()
                 state.status['projectStatus']['period'] = {'mode': 'PREVIOUS_VERSION', 'date': '2026-01-01T00:00:00Z'}
@@ -356,15 +356,61 @@ class SonarGateTest(unittest.TestCase):
         component = {'key': 'sample', 'measures': measures}
         with mock.patch.object(server, 'api', return_value={'component': component}):
             self.assertEqual(server.measured_lines('sample', False), {'new_lines': 4})
+            self.assertEqual(server.measured_lines('sample', True, 'iac'), {'new_lines': 4})
             with self.assertRaises(RuntimeError):
                 server.measured_lines('sample', True)
             measures.append({'metric': 'new_lines_to_cover', 'period': {'value': '2'}})
             self.assertEqual(server.measured_lines('sample', True)['new_lines_to_cover'], 2)
+            with self.assertRaisesRegex(RuntimeError, 'tracked changes'):
+                server.measured_lines('sample', True, 'iac')
             with self.assertRaises(RuntimeError):
                 server.measured_lines('other', True)
             measures[0]['period']['value'] = '0'
             with self.assertRaises(RuntimeError):
                 server.measured_lines('sample', True)
+
+    def test_iac_only_delta_cannot_hide_a_production_source(self):
+        with mock.patch.object(sonar, 'command') as diff:
+            diff.return_value.stdout = 'templates/app.yaml\0vpc.tf\0'
+            self.assertEqual(sonar.delta_kind('repo', 'base', 'head'), 'iac')
+            diff.return_value.stdout += 'app.py\0'
+            self.assertEqual(sonar.delta_kind('repo', 'base', 'head'), 'code')
+
+    def test_component_reads_are_bound_to_the_completed_analysis(self):
+        server = sonar.Server('http://127.0.0.1:9000', 'tok')
+        row = dict(key='A1', revision='head', projectVersion='head')
+        with mock.patch.object(server, 'api', return_value={'analyses': [row]}):
+            server.verify_latest('sample', 'head', 'A1')
+            for field in ('key', 'revision', 'projectVersion'):
+                with mock.patch.dict(row, {field: 'stale'}), self.assertRaises(RuntimeError):
+                    server.verify_latest('sample', 'head', 'A1')
+        pages = [{'baseComponent': {'key': 'sample'}, 'paging': {'pageIndex': index, 'pageSize': 100, 'total': 101},
+                  'components': [{'qualifier': 'FIL', 'path': f'{n}.py'} for n in files]}
+                 for index, files in ((1, range(100)), (2, [100]))]
+        with mock.patch.object(server, 'api', side_effect=pages) as api:
+            self.assertEqual(len(server.components('sample')), 101)
+            self.assertEqual([call.kwargs['p'] for call in api.call_args_list], [1, 2])
+        pages[-1]['components'].clear()
+        with mock.patch.object(server, 'api', side_effect=pages), self.assertRaises(RuntimeError):
+            server.components('sample')
+
+    def test_missing_source_or_unimported_language_coverage_blocks(self):
+        languages = ['python', 'go', 'terraform', 'yaml', 'dockerfile', 'shell']
+        measures = [{'metric': 'lines_to_cover', 'value': '10'}, {'metric': 'uncovered_lines', 'value': '1'}]
+        files = {'scripts/scan.py': 'py', 'tests/fixtures/go_module/clamp.go': 'go', 'main.tf': 'terraform',
+                 '.github/workflows/quality.yml': 'yaml', 'config.yaml': 'yaml', 'docker/runner/Dockerfile': 'docker'}
+        indexed = {path: {'language': lang, 'measures': measures} for path, lang in files.items()}
+        tracked = [*files, 'tests/test_ci.py', 'tests/fixtures/go_module/clamp_test.go', 'runner.sh']
+        sonar.analyzed_sources(indexed, languages, tracked, 80)
+        for path in files:
+            partial = dict(indexed)
+            del partial[path]
+            with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, 'did not analyze'):
+                sonar.analyzed_sources(partial, languages, tracked, 80)
+        for report in ([], [measures[0], dict(measures[1], value='4')]):
+            with mock.patch.dict(indexed['tests/fixtures/go_module/clamp.go'], measures=report), \
+                    self.assertRaisesRegex(RuntimeError, 'Sonar go coverage'):
+                sonar.analyzed_sources(indexed, languages, tracked, 80)
 
     def test_scanner_identity_must_match(self):
         server = sonar.Server('http://127.0.0.1:9000', '')

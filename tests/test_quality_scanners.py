@@ -47,6 +47,37 @@ class CanaryEvidenceTest(unittest.TestCase):
                  'Pos': {'Line': 7, 'Filename': 'negative.go'}}
         result, = tools.parse('golangci', {'Issues': [issue]}, '')
         self.assertEqual(result[:2], ('gosec/G302', 'negative.go'))
+        (argv, folder, _), = tools.commands('golangci', ROOT, ['pkg/go.mod'], None, {})
+        self.assertIn('--show-stats=false', argv)
+        self.assertEqual(folder, ROOT / 'pkg')
+        self.assertIn('relative-path-mode: wd', tools.lint_config('golangci').read_text())
+
+    def test_govulncheck_unreachable_database_probe_is_blocked(self):
+        error = 'creating client: unrecognized vulndb format; see https://go.dev/security/vuln/database'
+        failed = subprocess.CompletedProcess([], 1, '', error)
+        with self.assertRaisesRegex(RuntimeError, 'database or network unavailable'):
+            tools.scan('govulncheck', ROOT, ['go.mod'], mock.Mock(return_value=failed), {}, {})
+
+    def test_trivy_module_directory_and_plan_require_distinct_evidence(self):
+        plan = 'infra/plan.json'
+        files = ['infra/main.tf', plan, 'other/plan.json']
+        commands = list(tools.commands('trivy', ROOT, files, None, {}))
+        source = commands[0][0]
+        self.assertEqual([source[i + 1] for i, arg in enumerate(source) if arg == '--skip-files'], files[1:])
+        self.assertEqual([manifest for _, _, manifest in commands if manifest], files[1:])
+
+        row = dict(Type='terraform', Target='infra', Misconfigurations=[{'ID': 'AWS-0132', 'Status': 'PASS'}])
+        report = dict(ArtifactName='.', Results=[row])
+        self.assertEqual(tools.inspected('trivy', ROOT, files, report, ''), {'terraform'})
+        row.update(Target='other')
+        self.assertEqual(tools.inspected('trivy', ROOT, files, report, ''), set())
+        row.update(Type='terraformplan', Target='.')
+        for artifact in ('.', 'other/plan.json', 'plan.json'):
+            with self.subTest(artifact=artifact), self.assertRaisesRegex(RuntimeError, 'requested plan'):
+                tools.inspected('trivy', ROOT, files, dict(report, ArtifactName=artifact), plan)
+        report.update(ArtifactName=plan)
+        self.assertEqual(tools.inspected('trivy', ROOT, files, report, plan), set())
+        self.assertEqual(tools.inspected('trivy', ROOT, files, report, ''), set())
 
 
 class ScannerIntegrationTest(unittest.TestCase):
@@ -99,7 +130,9 @@ class ScannerIntegrationTest(unittest.TestCase):
             repo = Path(tmp).resolve()
             fixture = ROOT / 'tests/fixtures/go_module'
             shutil.copyfile(fixture / 'go.mod', repo / 'go.mod')
-            files = ['go.mod']
+            # OSV invokes govulncheck on vulnerable modules and requires a real package.
+            shutil.copyfile(fixture / 'clamp.go', repo / 'clamp.go')
+            files = ['go.mod', 'clamp.go']
             self.assertEqual(tools.scan('osv', repo, files, run, {}, {}), (0, [], {'go'}))
             (repo / 'web').mkdir()
             (repo / 'web/package.json').write_text('{"name":"test"}')

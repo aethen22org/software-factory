@@ -71,9 +71,11 @@ def go(root):
     bad = root / 'negative.go'
     shutil.copyfile(root / 'dirty.go.txt', bad)
     expect(verify(root, ['golangci'], 'fail'), 'golangci', 'gosec/G302', bad.name)
-    bad.unlink()
+    # govulncheck builds its module SBOM from the package graph. A require
+    # without an import is invisible even to -scan=module.
+    bad.write_text('package quality\nimport _ "golang.org/x/text/language"\n')
     shutil.copyfile(root / 'vulnerable.mod.txt', root / 'go.mod')
-    command(root, 'go', 'mod', 'download')
+    command(root, 'go', 'mod', 'tidy')
     rows = verify(root, ['govulncheck', 'osv'], 'fail')
     for tool in ('govulncheck', 'osv'):
         expect(rows, tool, 'GO-2022-1059', 'go.mod')
@@ -112,8 +114,8 @@ def terraform(root):
     rows = verify(root, ['checkov', 'trivy'], 'fail')
     negative.write_text(bucket + (root / 'encryption.tf.txt').read_text())
     corrected = verify(root, ['checkov', 'trivy'])
-    # Checkov 3.4.18 assumes default SSE-S3 for CKV_AWS_19, not KMS.
-    for tool, rule in [('checkov', 'CKV_AWS_145'), ('trivy', 'AWS-0088')]:
+    # Both rules specifically require a customer-managed encryption key.
+    for tool, rule in [('checkov', 'CKV_AWS_145'), ('trivy', 'AWS-0132')]:
         expect(rows, tool, rule, negative.name, 'aws_s3_bucket.unencrypted')
         expect(corrected, tool, rule, negative.name, present=False)
     negative.unlink()

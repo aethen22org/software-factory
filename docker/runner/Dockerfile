@@ -19,3 +19,5 @@ RUN bash /opt/tools.sh
 # pip-audit refuses a cache beneath a group-writable home.
 RUN chmod 0700 /home/runner
 USER runner
+HEALTHCHECK --interval=10s --timeout=5s --start-period=10s \
+    CMD test -x /home/runner/bin/Runner.Listener && test -w /home/runner && test -x /opt/tools/bin/coverage

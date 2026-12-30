@@ -168,11 +168,14 @@ class Server:
         to cover (NewCoverageMeasuresStep), so demanding it would block a legitimate
         Terraform/YAML change while overall checks still apply.
         """
-        keys = ['new_lines'] + (['new_lines_to_cover'] if coverage and delta == 'code' else [])
+        keys = ['new_lines'] + (['new_lines_to_cover'] if coverage else [])
         component = self.api('measures/component', component=project, metricKeys=','.join(keys))['component']
         values = {row['metric']: int(row['period']['value']) for row in component['measures']}
-        if component['key'] != project or any(values.get(k, 0) <= 0 for k in keys):
+        if component['key'] != project or values.get('new_lines', 0) <= 0:
             raise RuntimeError('missing measured new lines')
+        coverable = values.get('new_lines_to_cover', 0)
+        if coverage and (coverable != 0 if delta == 'iac' else coverable <= 0):
+            raise RuntimeError('new lines to cover do not match the tracked changes')
         return values
 
     def verify_latest(self, project, sha, analysis_id):
@@ -185,15 +188,18 @@ class Server:
     def components(self, project):
         """Read all production files and the line coverage Sonar actually imported."""
         found = {}
+        total = None
         for page in range(1, MAX_TREE_PAGES + 1):
             data = self.api('measures/component_tree', component=project, strategy='leaves',
                             qualifiers='FIL', metricKeys='ncloc,lines_to_cover,uncovered_lines', ps=100, p=page)
             rows = data.get('components')
             paging = data.get('paging') or {}
             base = data.get('baseComponent') or {}
+            if page == 1:
+                total = paging.get('total')
             if (base.get('key') != project or not isinstance(rows, list) or paging.get('pageIndex') != page
-                    or paging.get('pageSize') != 100 or type(paging.get('total')) is not int
-                    or len(rows) != min(100, paging['total'] - len(found))
+                    or paging.get('pageSize') != 100 or type(total) is not int or paging.get('total') != total
+                    or len(rows) != min(100, total - len(found))
                     or any(not isinstance(row, dict) or row.get('qualifier') != 'FIL'
                            or not isinstance(row.get('path'), str) for row in rows)):
                 raise RuntimeError('unreadable Sonar component tree')
@@ -201,7 +207,7 @@ class Server:
                 if row['path'] in found:
                     raise RuntimeError('duplicate Sonar source')
                 found[row['path']] = row
-            if len(found) == paging['total']:
+            if len(found) == total:
                 return found
         raise RuntimeError('Sonar component tree exceeds the read limit')
 
@@ -300,6 +306,11 @@ def execute(server, token, root, sha, project, rules, options, languages, tracke
     task_id = scan(server, token, root, sha, project, options)
     analysis_id, status = server.result(task_id, project)
     if not status_result(status, rules):
+        for row in status.get('conditions', []):
+            metric = row.get('metricKey')
+            if metric in rules and row.get('status') == 'ERROR':
+                print(f'Sonar rejected {metric}: {float(row["actualValue"]):g} '
+                      f'{rules[metric][0]} {rules[metric][1]}', file=sys.stderr)
         return False
     server.verify_latest(project, sha, analysis_id)
     analyzed_sources(server.components(project), languages, tracked, rules.get('coverage', ('LT', 0))[1])

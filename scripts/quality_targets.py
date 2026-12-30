@@ -130,10 +130,18 @@ def inspected(tool, root, files, data, manifest):
             path = _tracked(root, raw, files)
             if manifest:
                 # A single-file invocation may report a basename relative to its own root.
+                if tool == 'trivy' and raw == '.':
+                    # The target is the plan root module. Only the exact artifact
+                    # path proves that Trivy scanned this particular plan.
+                    path = _tracked(root, data['ArtifactName'], files)
                 if kind == plan_type and (path == manifest or raw.lstrip('/') == Path(manifest).name):
                     found = True
             elif path and kind in FRAMEWORKS and FRAMEWORKS[kind] == _language(path):
                 langs.add(FRAMEWORKS[kind])
+            elif (tool == 'trivy' and kind == 'terraform'
+                  and any(p.endswith('.tf') and Path(p).parent == Path(raw) for p in files)):
+                # Clean Terraform checks can be grouped under the module directory.
+                langs.add('terraform')
         if manifest and not found:
             raise RuntimeError(f'{tool} did not inspect the requested plan')
     elif tool in ('golangci', 'govulncheck') and Path(manifest).name == 'go.mod':

@@ -231,7 +231,7 @@ def commands(tool, root, files, run, pins):
             if Path(path).name == 'go.mod':
                 argv = (['govulncheck', '-json', '-scan=module'] if tool == 'govulncheck' else
                         ['golangci-lint', 'run', '--config', str(lint_config('golangci')),
-                         '--output.json.path=stdout', '--output.text.path=' + os.devnull, './...'])
+                         '--show-stats=false', '--output.json.path=stdout', '--output.text.path=' + os.devnull, './...'])
                 yield argv, (root / path).parent, path
     elif tool == 'tflint':
         config = str(lint_config('tflint'))
@@ -245,7 +245,10 @@ def commands(tool, root, files, run, pins):
         ignore = str(policy_file('trivy'))
         config = ['trivy', 'config', '--format', 'json', '--include-non-failures',
                   '--ignorefile', ignore]
-        yield [*config, '.'], root, ''
+        # Trivy merges module and plan reports targeting the same directory.
+        # Scan each plan separately below so it cannot hide source evidence.
+        skips = [arg for path in plans for arg in ('--skip-files', path)]
+        yield [*config, *skips, '.'], root, ''
         yield ['trivy', 'fs', '--scanners', 'vuln', '--format', 'json', '--no-progress', '--show-suppressed',
                '--ignorefile', ignore, '.'], root, ''
         for path in plans:
@@ -269,7 +272,10 @@ def scan(tool, root, files, run, pins, entries):
         proc = run(argv, cwd, check=False)
         code = proc.returncode
         codes.append(code)
-        if DB_ERROR.search(proc.stderr):
+        # govulncheck 1.1.4 reports this when its initial database probe
+        # cannot retrieve schema information, including a refused connection.
+        if DB_ERROR.search(proc.stderr) or (tool == 'govulncheck'
+                                            and 'creating client: unrecognized vulndb format' in proc.stderr):
             raise RuntimeError('scanner database or network unavailable')
         valid = {'tflint': (0, 2), 'govulncheck': (0, 3), 'trivy': (0, 1),
                  'checkov': (0, 1, 2)}.get(tool, (0, 1))
@@ -296,6 +302,8 @@ def scan(tool, root, files, run, pins, entries):
             base = root if tool == 'govulncheck' else cwd
             if tool == 'checkov' and not path.is_relative_to(root):
                 path = Path(path.as_posix().lstrip('/'))
+            if tool == 'trivy' and manifest and path == Path('.'):
+                path = Path(manifest)
             if tool in ('checkov', 'trivy') and manifest and path.as_posix() == Path(manifest).name:
                 path = Path(manifest)
             relative = (base / path).resolve().relative_to(root).as_posix()

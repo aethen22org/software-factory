@@ -408,7 +408,7 @@ class ReceiptGateTest(Harness):
             entry = dict(self.entry, review_runs={'coding': self.entry['review_runs']['coding']})
             with self.subTest(statuses=statuses, rows=len(rows)):
                 text, logs = self.scan_lines(cfg, rows + CHAIN[:1], entry=entry)
-                self.assertEqual(text.encode(), f'{KEY} review {action}'.encode())
+                self.assertEqual(text, f'{KEY} review {action}\n{KEY} handoff {action} ready')
                 self.assertEqual([i['action'] for i in self.work], [action] if eligible else [])
                 self.assertEqual([e['status'] for e in logs if e['kind'] == 'quality'], statuses)
 

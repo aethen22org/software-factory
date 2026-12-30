@@ -25,6 +25,14 @@ JIT = {"runner": {"id": 37}, "encoded_jit_config": "private"}
 
 
 class QueueTest(unittest.TestCase):
+    def test_only_the_reviewed_factory_workflow_is_enrolled(self):
+        cfg = runner.factory_config.parse_config(ROOT / "config.yaml")
+        # A checkout must be able to reproduce the approved Git blob on Windows as well.
+        workflow = (ROOT / runner.WORKFLOW).read_bytes()
+        self.assertEqual(runner.factory_config.ci_workflow_pin(cfg, runner.REPO),
+                         hashlib.sha256(workflow).hexdigest())
+        self.assertIsNone(runner.factory_config.ci_workflow_pin(cfg, "other/unapproved"))
+
     def setUp(self):
         repo = {"full_name": runner.REPO}
         self.run_record = {"id": 12, "run_attempt": 2, "path": runner.WORKFLOW,

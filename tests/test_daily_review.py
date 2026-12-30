@@ -244,7 +244,7 @@ class LiveDecisionTest(unittest.TestCase):
         audit = out.split("drift audit ", 1)[1].split("drift pending_owner_decisions=", 1)[0]
         self.assertIn(f"DRIFT {name}\nDRIFT-DETAIL {name} +1/-0 Read-back\n", audit)
         self.assertNotIn("private fixture text", out)
-        self.assertIn("declared_surface install=10 assert=3", out)
+        self.assertIn("declared_surface install=15 assert=3", out)
         self.assertIn("drift pending_owner_decisions=3 files=5 user_config_roots=1 user_config_paths=2", out)
         self.assertEqual(after, before)
 
