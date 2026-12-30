@@ -6,12 +6,12 @@ from urllib.parse import urlsplit
 LANGUAGES = {'python', 'javascript', 'kotlin', 'go', 'terraform', 'dockerfile', 'shell', 'yaml'}
 IAC = {'terraform', 'dockerfile', 'shell', 'yaml'}
 TOOLS = {'sonar', 'semgrep', 'bandit', 'osv', 'pip-audit', 'govulncheck', 'golangci',
-         'tflint', 'checkov', 'trivy'}
+         'tflint', 'trivy'}
 VERSIONS = {'go', 'sonar-scanner', 'golangci-lint', 'govulncheck', 'tflint', 'tflint-aws',
-            'trivy', 'osv-scanner', 'sonarqube', 'coverage', 'bandit', 'pip-audit', 'checkov',
+            'tflint-opa', 'trivy', 'osv-scanner', 'sonarqube', 'coverage', 'bandit', 'pip-audit', 'zizmor',
             'semgrep', 'semgrep-rules'}
-LIMITS = {'coverage_min': (80, 100), 'new_code_coverage_min': (80, 100),
-          'duplication_max': (0, 3), 'max_issues': (0, 0), 'new_code_max_issues': (0, 0)}
+LIMITS = {'coverage_min': (80, 100),
+          'duplication_max': (0, 3), 'max_issues': (0, 0)}
 KEYS = set(LIMITS) | {'ratings', 'receipt_required', 'languages', 'tools', 'iac_no_coverage',
                       'exceptions_path', 'sonar_url', 'sonar_token_env', 'tool_versions'}
 

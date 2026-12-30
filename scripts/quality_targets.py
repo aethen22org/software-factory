@@ -5,9 +5,8 @@ from pathlib import Path
 from quality_policy import EXTENSIONS
 
 FRAMEWORKS = {'terraform': 'terraform', 'dockerfile': 'dockerfile', 'kubernetes': 'yaml',
-              'openshift': 'yaml', 'github_actions': 'yaml', 'serverless': 'yaml',
-              'cloudformation': 'yaml', 'azurearm': 'yaml', 'azure-arm': 'yaml', 'azure_resource_manager': 'yaml',
-              'ansible': 'yaml', 'helm': 'yaml', 'kustomize': 'yaml', 'argo_workflows': 'yaml'}
+              'cloudformation': 'yaml', 'azure-arm': 'yaml', 'ansible': 'yaml', 'yaml': 'yaml',
+              'helm': 'yaml'}
 PLANS = ('plan.json', 'tfplan.json', 'terraform-plan.json')
 LOCKS = {'python': ('pipfile.lock', 'poetry.lock', 'pdm.lock', 'uv.lock', 'pylock.toml'),
          'javascript': ('package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock'),
@@ -82,7 +81,7 @@ def sca_languages(manifests, files):
 
 
 def _tracked(root, raw, files):
-    """Handle Checkov's leading slash and absolute Windows paths without suffix guesses."""
+    """Handle absolute Windows paths without suffix guesses."""
     name = raw.replace('\\', '/')
     path = Path(name)
     if path.is_absolute() and path.is_relative_to(root):
@@ -98,64 +97,48 @@ def _language(path):
     return None
 
 
-def _iac_targets(tool, data):
-    if tool == 'checkov':
-        for report in data if isinstance(data, list) else [data]:
-            kind = report['check_type'].lower()
-            for key in ('passed_checks', 'failed_checks'):
-                for row in report['results'][key]:
-                    if not row.get('check_id'):
-                        raise ValueError('missing Checkov check identity')
-                    yield kind, row['file_path']
-    else:
-        for row in data['Results']:
-            if row.get('Misconfigurations'):
-                yield row['Type'].lower(), row['Target']
-
-
 def inspected(tool, root, files, data, manifest):
     """Return languages backed by actual scan paths. Plans never qualify source scans."""
     langs = set()
+    seen = set()
     if tool == 'semgrep':
         for name in data['paths']['scanned']:
-            langs.add(_language(_tracked(root, name, files)))
+            path = _tracked(root, name, files)
+            seen.add(path)
+            langs.add(_language(path))
+        for language in ('shell', 'yaml'):
+            if any(_language(p) == language and p not in seen for p in files):
+                langs.discard(language)
     elif tool == 'bandit':
         for name in data['metrics']:
             if _language(_tracked(root, name, files)) == 'python':
                 langs.add('python')
-    elif tool in ('checkov', 'trivy'):
-        plan_type = 'terraform_plan' if tool == 'checkov' else 'terraformplan'
-        # A Kubernetes result cannot prove CI workflow coverage. The pinned
-        # Checkov runner reports github_actions paths for individual checks.
-        workflows = set()
-        if tool == 'checkov' and not manifest:
-            workflows = {p for p in files if Path(p).parent.as_posix() == '.github/workflows'
-                         and _language(p) == 'yaml'}
+    elif tool == 'trivy':
         found = False
-        for kind, raw in _iac_targets(tool, data):
+        for row in data['Results']:
+            checks = row.get('Misconfigurations')
+            if not checks:
+                continue
+            kind, raw = row['Type'].lower(), row['Target']
             path = _tracked(root, raw, files)
             if manifest:
-                # A single-file invocation may report a basename relative to its own root.
-                if tool == 'trivy' and raw == '.':
-                    # The target is the plan root module. Only the exact artifact
-                    # path proves that Trivy scanned this particular plan.
+                # The root module is reported as "." for single-file scans.
+                if raw == '.':
                     path = _tracked(root, data['ArtifactName'], files)
-                if kind == plan_type and (path == manifest or raw.lstrip('/') == Path(manifest).name):
+                if kind == 'terraformplan' and (path == manifest or raw.lstrip('/') == Path(manifest).name):
                     found = True
-            elif kind == 'github_actions':
-                if path in workflows:
-                    workflows.remove(path)
-                    langs.add('yaml')
+            elif kind == 'yaml' and not any(check['ID'] == 'FACTORY-YAML-001' for check in checks):
+                continue
             elif path and kind in FRAMEWORKS and FRAMEWORKS[kind] == _language(path):
+                seen.add(path)
                 langs.add(FRAMEWORKS[kind])
-            elif (tool == 'trivy' and kind == 'terraform'
-                  and any(p.endswith('.tf') and Path(p).parent == Path(raw) for p in files)):
-                # Clean Terraform checks can be grouped under the module directory.
+            elif kind == 'terraform' and any(p.endswith('.tf') and Path(p).parent == Path(raw) for p in files):
+                # Clean checks may be grouped under the module directory.
                 langs.add('terraform')
+        if any(_language(p) == 'yaml' and p not in seen for p in files):
+            langs.discard('yaml')
         if manifest and not found:
-            raise RuntimeError(f'{tool} did not inspect the requested plan')
-        if workflows:
-            raise RuntimeError('Checkov did not inspect every tracked GitHub Actions workflow')
+            raise RuntimeError('trivy did not inspect the requested plan')
     elif tool in ('golangci', 'govulncheck') and Path(manifest).name == 'go.mod':
         langs.add('go')
     elif tool == 'tflint':

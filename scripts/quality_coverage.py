@@ -78,6 +78,52 @@ def python_report(path, root):
     return xml_coverage(path, 'python')
 
 
+def python_hits(path, tracked):
+    """Resolve coverage.py's rebased class names and check the claimed lines against this tree."""
+    report = _xml(path)
+    roots = [PurePosixPath(s.text or '.') for s in report.findall('./sources/source')]
+    measured = {}
+    for cls in report.findall('./packages/package/classes/class'):
+        name = cls.attrib['filename'].replace('\\', '/')
+        matches = {(base / name).as_posix() for base in roots} & tracked
+        if len(matches) != 1 or not name.endswith('.py'):
+            raise RuntimeError('unmapped Python coverage source')
+        source = matches.pop()
+        length = len((path.parent / source).read_bytes().splitlines())
+        for line in cls.findall('./lines/line'):
+            number, count = int(line.attrib['number']), int(line.attrib['hits'])
+            if not 1 <= number <= length or count < 0 or (source, number) in measured:
+                raise RuntimeError('invalid Python coverage line')
+            measured[source, number] = count > 0
+    if (not measured or len(measured) != int(report.attrib['lines-valid'])
+            or sum(measured.values()) != int(report.attrib['lines-covered'])):
+        raise RuntimeError('missing or inconsistent Python coverage lines')
+    return {path for (path, _), covered in measured.items() if covered}
+
+
+def go_hits(tree, profile, tracked):
+    """Resolve Go's import paths relative to the fixture module, never by basename."""
+    folder = PurePosixPath(profile).parent
+    manifest = (tree / folder / 'go.mod').read_text(encoding='utf-8')
+    module, = re.findall(r'^module\s+(\S+)', manifest, re.M)
+    lines = (tree / profile).read_text(encoding='utf-8').splitlines()
+    if not lines or lines[0] not in ('mode: set', 'mode: count', 'mode: atomic'):
+        raise RuntimeError('invalid Go coverage header')
+    hits = set()
+    for line in lines[1:]:
+        block = re.fullmatch(r'(.+\.go):(\d+)\.\d+,(\d+)\.\d+ (\d+) (\d+)', line)
+        if not block or not block[1].startswith(module + '/') or block[1].endswith('_test.go'):
+            raise RuntimeError('invalid Go coverage block')
+        source = (folder / block[1].removeprefix(module + '/')).as_posix()
+        if source not in tracked or not 1 <= int(block[2]) <= int(block[3]) <= len((tree / source).read_bytes().splitlines()):
+            raise RuntimeError('unmapped Go coverage source')
+        if int(block[4]) and int(block[5]):
+            hits.add(source)
+    if not hits:
+        raise RuntimeError('missing Go coverage hits')
+    return hits
+
+
 def go_total(text):
     value, = re.findall(r'^total:\s+\(statements\)\s+(\d+(?:\.\d+)?)%\s*$', text, re.M)
     return percent(float(value), 100)

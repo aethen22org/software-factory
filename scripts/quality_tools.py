@@ -24,7 +24,22 @@ SKIP = re.compile(r'(?i)(?:#|//|/\*|<!--)\s*(?:trivy:ignore|tfsec:ignore|checkov
 # Trusted, suppression-free policy files shipped with the factory (scripts/ is installed).
 POLICY_FILES = {'osv': 'quality.osv.toml', 'trivy': 'quality.trivyignore'}
 LINT_CONFIGS = {'golangci': 'quality.golangci.yml', 'tflint': 'quality.tflint.hcl'}
+# Trusted OPA policies for defects the AWS plugin cannot prove (inline CIDR values and
+# explicit bucket encryption). An analyzed tree never supplies its own policy.
+OPA_POLICIES = HERE / 'policies'
 STATIC = ('semgrep', 'bandit')
+# Trivy 0.77.0's misconfig default excludes generic YAML (pkg/flag/misconf_flags.go),
+# so the languages we gate must be named explicitly rather than left to defaults.
+TRIVY_MISCONFIG_SCANNERS = ('azure-arm', 'cloudformation', 'dockerfile', 'helm', 'kubernetes',
+                            'terraform', 'terraformplan-json', 'terraformplan-snapshot', 'ansible', 'yaml')
+
+
+def policy_directory(path, names):
+    """Never load extensions from an unexpected file or linked policy directory."""
+    if (path.is_symlink() or {p.name for p in path.iterdir() if p.name != '__pycache__'} != names
+            or any(not (path / n).is_file() or (path / n).is_symlink() for n in names)):
+        raise RuntimeError(f'unexpected or missing policies in {path.name}')
+    return str(path)
 
 
 def lint_config(tool):
@@ -131,20 +146,6 @@ def _lint(tool, data):
             yield rule, row['Pos']['Filename'], (row['Pos']['Line'], row['Text'])
 
 
-def _checkov(data):
-    reports = data if isinstance(data, list) else [data]
-    if not reports:
-        raise ValueError('empty Checkov response')
-    for report in reports:
-        results = report['results']
-        failed = _rows(results, 'failed_checks')
-        if (results['parsing_errors'] or results['skipped_checks'] or report['summary']['failed'] != len(failed)
-                or report['summary']['passed'] != len(_rows(results, 'passed_checks'))):
-            raise ValueError('Checkov skipped or failed parsing resources')
-        for row in failed:
-            yield row['check_id'], row['file_path'], (row['resource'], row.get('file_line_range'))
-
-
 def _trivy(data, filesystem=False):
     if not data.get('SchemaVersion') or not data.get('ArtifactName') or (not filesystem and not data.get('Results')):
         raise ValueError('incomplete Trivy response')
@@ -173,7 +174,9 @@ def parse(tool, data, path, filesystem=False):
         return _audit(data, path)
     if tool == 'trivy':
         return _trivy(data, filesystem)
-    return {'osv': _osv, 'checkov': _checkov}[tool](data)
+    if tool == 'osv':
+        return _osv(data)
+    raise ValueError('unknown scanner')
 
 
 def semgrep_rules(run, pin):
@@ -199,15 +202,20 @@ def semgrep_rules(run, pin):
 
 def commands(tool, root, files, run, pins):
     """Yield argv, cwd, manifest for the entire tracked snapshot, including nested modules."""
-    if any(Path(p).name.casefold() in SUPPRESSION for p in files):
-        raise RuntimeError('untrusted suppression policy in the analyzed tree')
+    if any(Path(p).name.casefold() in SUPPRESSION or '.tflint.d' in Path(p.casefold()).parts for p in files):
+        raise RuntimeError('untrusted suppression or policy file in the analyzed tree')
     plans = [p for p in files if Path(p).name.lower() in PLANS]
+    yaml = any(Path(p).suffix.lower() in ('.yaml', '.yml') for p in files)
     if tool == 'semgrep':
-        # Semgrep skips test directories by default, even with --no-git-ignore.
-        # Name the Go sources explicitly so fixture-only modules are scanned.
-        test_go = [p for p in files if p.endswith('.go') and {'test', 'tests'}.intersection(Path(p).parts)]
-        yield ['semgrep', 'scan', *semgrep_rules(run, pins['semgrep-rules']), '--metrics=off', '--json',
-               '--disable-nosem', '--no-git-ignore', '--strict', '--', '.', *test_go], root, ''
+        # Semgrep's built-in ignores include test directories even with --no-git-ignore.
+        # The control plane's Go module lives there. Name such targets explicitly.
+        fixtures = [p for p in files if {'test', 'tests'}.intersection(Path(p).parts)
+                    and (p.endswith(('.go', '.sh', '.yml', '.yaml')) or Path(p).name == 'Dockerfile')]
+        # Native Semgrep falls back to the Python CLI unless --experimental is set.
+        yield ['osemgrep', 'scan', '--experimental', *semgrep_rules(run, pins['semgrep-rules']),
+               '--metrics=off', '--json',
+               '--config', str(HERE / 'quality.semgrep.yaml'), '--no-rewrite-rule-ids',
+               '--disable-nosem', '--no-git-ignore', '--strict', '--timeout=30', '--', '.', *fixtures], root, ''
     elif tool == 'bandit':
         yield ['bandit', '-q', '--ignore-nosec', '-r', '-f', 'json',
                'scripts' if (root / 'scripts').is_dir() else '.'], root, ''
@@ -238,24 +246,23 @@ def commands(tool, root, files, run, pins):
                 yield argv, (root / path).parent, path
     elif tool == 'tflint':
         config = str(lint_config('tflint'))
+        policy_directory(OPA_POLICIES, {'quality.rego'})
         for folder in sorted({(root / p).parent for p in files if p.endswith('.tf')}):
             yield ['tflint', '--format=json', '--config', config], folder, ''
-    elif tool == 'checkov':
-        yield ['checkov', '-d', '.', '--output', 'json', '--skip-download'], root, ''
-        for path in plans:
-            yield ['checkov', '-f', path, '--framework', 'terraform_plan', '-o', 'json'], root, path
     elif tool == 'trivy':
         ignore = str(policy_file('trivy'))
-        config = ['trivy', 'config', '--format', 'json', '--include-non-failures',
-                  '--ignorefile', ignore]
-        # Trivy merges module and plan reports targeting the same directory.
-        # Scan each plan separately below so it cannot hide source evidence.
-        skips = [arg for path in plans for arg in ('--skip-files', path)]
-        yield [*config, *skips, '.'], root, ''
-        # Fetch from Aqua directly. The default mirror can log a download error
-        # even when the subsequent upstream fetch succeeds.
-        yield ['trivy', 'fs', '--scanners', 'vuln', '--format', 'json', '--no-progress', '--show-suppressed',
-               '--db-repository', 'ghcr.io/aquasecurity/trivy-db:2', '--ignorefile', ignore, '.'], root, ''
+        config = ['trivy', 'config', '--format', 'json', '--include-non-failures', '--ignorefile', ignore]
+        # A plan at the same module path can mask Trivy's source evidence.
+        extra = [arg for path in plans for arg in ('--skip-files', path)]
+        if yaml:
+            extra.extend(['--misconfig-scanners', ','.join(TRIVY_MISCONFIG_SCANNERS),
+                          '--config-check', str(HERE / 'quality.trivy.rego'), '--check-namespaces', 'factory'])
+        yield [*config, *extra, '.'], root, ''
+        # Fetch directly from the publisher. A stale mirror can emit a download
+        # error even if Trivy later succeeds; never ignore real database errors.
+        yield ['trivy', 'fs', '--scanners', 'vuln', '--db-repository', 'ghcr.io/aquasecurity/trivy-db:2',
+               '--format', 'json', '--no-progress', '--show-suppressed',
+               '--ignorefile', ignore, '.'], root, ''
         for path in plans:
             yield [*config, path], root, path
 
@@ -267,7 +274,7 @@ def scan(tool, root, files, run, pins, entries):
     langs = set()
     manifests = []
     tracked = set(files)
-    if tool in ('checkov', 'trivy', 'tflint', 'golangci'):
+    if tool in ('trivy', 'tflint', 'golangci'):
         for name in files:
             path = root / name
             if (path.suffix.lower() in ('.tf', '.go', '.yaml', '.yml', '.sh') or path.name == 'Dockerfile'):
@@ -277,13 +284,10 @@ def scan(tool, root, files, run, pins, entries):
         proc = run(argv, cwd, check=False)
         code = proc.returncode
         codes.append(code)
-        # govulncheck 1.1.4 reports this when its initial database probe
-        # cannot retrieve schema information, including a refused connection.
         if DB_ERROR.search(proc.stderr) or (tool == 'govulncheck'
                                             and 'creating client: unrecognized vulndb format' in proc.stderr):
             raise RuntimeError('scanner database or network unavailable')
-        valid = {'tflint': (0, 2), 'govulncheck': (0, 3), 'trivy': (0, 1),
-                 'checkov': (0, 1, 2)}.get(tool, (0, 1))
+        valid = {'tflint': (0, 2), 'govulncheck': (0, 3)}.get(tool, (0, 1))
         if code not in valid:
             raise RuntimeError(f'scanner exited {code}')
         filesystem = tool == 'trivy' and argv[1] == 'fs'
@@ -305,11 +309,7 @@ def scan(tool, root, files, run, pins, entries):
         for rule, name, detail in rows:
             path = Path(name.replace('\\', '/'))
             base = root if tool == 'govulncheck' else cwd
-            if tool == 'checkov' and not path.is_relative_to(root):
-                path = Path(path.as_posix().lstrip('/'))
-            if tool == 'trivy' and manifest and path == Path('.'):
-                path = Path(manifest)
-            if tool in ('checkov', 'trivy') and manifest and path.as_posix() == Path(manifest).name:
+            if tool == 'trivy' and manifest and path in (Path('.'), Path(Path(manifest).name)):
                 path = Path(manifest)
             relative = (base / path).resolve().relative_to(root).as_posix()
             if tool in STATIC:
@@ -320,8 +320,8 @@ def scan(tool, root, files, run, pins, entries):
                 item['line'] = detail[0]
             else:
                 item = finding(tool, rule, relative, detail, entries)
-            if tool == 'checkov':
-                item['resource'] = detail[0]
+            if tool == 'tflint' and rule in ('opa_deny_public_ingress', 'opa_deny_unencrypted_bucket'):
+                item['resource'] = detail[1].partition(':')[0]
             elif tool == 'trivy' and isinstance(detail[0], dict):
                 item['resource'] = detail[0].get('Resource')
             elif tool == 'pip-audit':

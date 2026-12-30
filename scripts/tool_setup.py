@@ -49,13 +49,15 @@ def probe(name, pin, base):
         return bool(call(['docker', 'image', 'inspect', '--format', '{{.Id}}', pin]).stdout.strip())
     cmd = {'go': ['go', 'version'], 'govulncheck': ['govulncheck', '-version'],
            'tflint-aws': ['tflint', '--version', '--config', str(HERE / 'quality.tflint.hcl')],
+           'tflint-opa': ['tflint', '--version', '--config', str(HERE / 'quality.tflint.hcl')],
            'golangci-lint': ['golangci-lint', 'version']}.get(name, [name, '--version'])
     if name == 'sonar-scanner':
         cmd = quality_env.sonar_command(['--version'], Path.cwd())
     result = call(cmd, env=quality_env.build())
     text = result.stdout + '\n' + result.stderr
-    if name == 'tflint-aws':
-        text = '\n'.join(line for line in text.splitlines() if 'aws' in line.lower())
+    if name.startswith('tflint-'):
+        plugin = name.split('-', 1)[1]
+        text = '\n'.join(line for line in text.splitlines() if plugin in line.lower())
     return bool(re.search(r'(?<![\d.])' + re.escape(pin) + r'(?![\d.])', text))
 
 

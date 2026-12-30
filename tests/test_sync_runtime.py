@@ -575,8 +575,7 @@ class WorkerWorktreeTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertTrue(os.path.isdir(wt))
         self.assertFalse(hasattr(scan, "remove_worker_worktree"))
-        self.assertFalse("import shutil" in Path(os.path.join(ROOT, "scripts",
-                                                          "factory-scan.py")).read_text(encoding="utf-8"))
+        self.assertNotIn("import shutil", Path(ROOT, "scripts", "factory-scan.py").read_text(encoding="utf-8"))
         no_footer = os.path.join(self.tmp, "runs", "coding-1.out")
         with open(no_footer, "w", encoding="utf-8") as fh:
             fh.write("killed mid tool call\n")
@@ -1054,7 +1053,8 @@ class HermesSurfaceTest(unittest.TestCase):
                        "scripts/quality_env.py", "scripts/quality_tools.py", "scripts/quality_sonar.py",
                        "scripts/quality_policy.py", "scripts/quality_exceptions.py", "scripts/quality_coverage.py",
                        "scripts/quality.golangci.yml", "scripts/quality.tflint.hcl", "scripts/quality.osv.toml",
-                       "scripts/quality.trivyignore")
+                       "scripts/quality.trivyignore", "scripts/quality.trivy.rego", "scripts/quality.semgrep.yaml",
+                       "scripts/policies/quality.rego")
 
     def fixture(self, omit=()):
         role_files = [f"skills/factory-{role}/SKILL.md" for role in self.roles]
@@ -1144,7 +1144,8 @@ class HermesSurfaceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "software-factory: missing"):
                 scan.resolve_worker_skills(cfg, "coding")
         self.assertEqual(extra.read_bytes(), b"not ours")
-        self.assertEqual((self.live.read_bytes(), self.jobs.read_bytes()), before)
+        after = self.live.read_bytes(), self.jobs.read_bytes()
+        self.assertEqual(after, before)
 
     def test_strata_skill_and_helper_install_separately(self):
         self.fixture()
@@ -1186,7 +1187,8 @@ class HermesSurfaceTest(unittest.TestCase):
                 self.cli()
                 self.assertEqual(path.read_bytes(), self.blob(name))
                 self.assertEqual(self.cli("--check"), "DRIFT none")
-        self.assertEqual((self.live.read_bytes(), self.jobs.read_bytes()), before)
+        after = self.live.read_bytes(), self.jobs.read_bytes()
+        self.assertEqual(after, before)
 
     def test_config_scalar_values_are_not_drift_identifiers(self):
         self.fixture()

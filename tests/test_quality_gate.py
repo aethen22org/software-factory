@@ -357,21 +357,15 @@ class AdapterTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'no scanner target'):
                 tools.scan('pip-audit', root, ['pyproject.toml'], None, CFG['tool_versions'], {})
 
-    def test_trivy_and_checkov_plan(self):
+    def test_trivy_plan(self):
         trivy = {'SchemaVersion': 2, 'ArtifactName': 'plan.json',
                  'Results': [{'Target': 'plan.json', 'Type': 'terraformplan', 'Misconfigurations': [
                      {'ID': 'Trivy-IaC', 'Status': 'FAIL', 'CauseMetadata': {}, 'Message': 'wide ingress'}]}]}
-        checkov = {'check_type': 'terraform_plan', 'results': {'passed_checks': [],
-                   'failed_checks': [{'check_id': 'CKV_AWS_20', 'file_path': '/plan.json',
-                                                  'resource': 'bucket', 'file_line_range': [1, 2]}],
-                               'parsing_errors': [], 'skipped_checks': []}, 'summary': {'failed': 1, 'passed': 0}}
         def run(argv, cwd, **kw):
-            return process(1 if argv[1] == 'fs' else 0, json.dumps(checkov if argv[0] == 'checkov' else trivy))
+            return process(1 if argv[1] == 'fs' else 0, json.dumps(trivy))
         found = tools.scan('trivy', ROOT, ['plan.json'], run, CFG['tool_versions'], {})
         self.assertEqual(len(found[1]), 3)
         self.assertEqual({row['path'] for row in found[1]}, {'plan.json'})
-        self.assertEqual(tools.scan('checkov', ROOT, ['plan.json'], lambda argv, cwd, **kw:
-                           process(1, json.dumps(checkov)), CFG['tool_versions'], {})[1][0]['path'], 'plan.json')
 
     def test_trivy_config_accepts_no_database_flags(self):
         """Pinned Trivy v0.77.0 keeps --no-progress on fs only; config must not inherit it."""
@@ -380,6 +374,8 @@ class AdapterTest(unittest.TestCase):
                                 lambda *a: process(0), CFG['tool_versions'])]
         configs = [c for c in built if c[1] == 'config']
         self.assertEqual(len(configs), 2)
+        self.assertIn('--skip-files', configs[0])
+        self.assertNotIn('--skip-files', configs[1])
         for argv in configs:
             self.assertNotIn('--no-progress', argv)
             self.assertNotIn('--show-suppressed', argv)
@@ -390,27 +386,51 @@ class AdapterTest(unittest.TestCase):
         self.assertIn('--no-progress', fs[0])
         self.assertEqual(fs[0][fs[0].index('--db-repository') + 1], 'ghcr.io/aquasecurity/trivy-db:2')
 
+    def test_module_evidence_is_separate_from_a_plan_artifact(self):
+        files = {'infra/main.tf', 'infra/plan.json', 'other/plan.json'}
+        row = {'Type': 'terraformplan', 'Target': '.', 'Misconfigurations': [{'ID': 'check', 'Status': 'PASS'}]}
+        data = {'ArtifactName': 'infra/plan.json', 'Results': [row]}
+        self.assertEqual(tools.inspected('trivy', ROOT, files, data, 'infra/plan.json'), set())
+        with self.assertRaisesRegex(RuntimeError, 'requested plan'):
+            tools.inspected('trivy', ROOT, files, data, 'other/plan.json')
+        row.update(Type='terraform', Target='other')
+        self.assertEqual(tools.inspected('trivy', ROOT, files, data, ''), set())
+        row.update(Target='infra')
+        self.assertEqual(tools.inspected('trivy', ROOT, files, data, ''), {'terraform'})
+
+    def test_plain_yaml_and_shell_need_real_inspection(self):
+        files = {'a.yml', 'b.sh'}
+        self.assertEqual(tools.inspected('semgrep', ROOT, files, {'paths': {'scanned': ['outside.sh']}}, ''), set())
+        self.assertEqual(tools.inspected('semgrep', ROOT, files, {'paths': {'scanned': ['b.sh']}}, ''), {'shell'})
+        trivy = {'Results': [{'Type': 'yaml', 'Target': 'a.yml', 'Misconfigurations': [{'ID': 'FACTORY-YAML-001'}]}]}
+        self.assertEqual(tools.inspected('trivy', ROOT, files, trivy, ''), {'yaml'})
+        self.assertEqual(tools.inspected('trivy', ROOT, files | {'missing.yaml'}, trivy, ''), set())
+        with mock.patch.dict(os.environ, {'TFLINT_OPA_POLICY_DIR': 'untrusted'}), \
+                mock.patch.object(gate.subprocess, 'run') as invoke:
+            gate.run(['tflint', '--format=json'], ROOT)
+            self.assertEqual(invoke.call_args.kwargs['env']['TFLINT_OPA_POLICY_DIR'], str(tools.OPA_POLICIES))
+
     def test_adapters_use_trusted_factory_configs(self):
+        fixture = 'tests/fixtures/go_module/clamp.go'
+        with mock.patch.object(tools, 'semgrep_rules', return_value=[]):
+            (argv, _, _), = tools.commands('semgrep', ROOT, ['app.go', fixture], None, CFG['tool_versions'])
+        self.assertEqual(argv[argv.index('--') + 1:], ['.', fixture])
         built = {}
         for tool in ('golangci', 'tflint', 'bandit', 'osv'):
             built[tool] = [argv for argv, _cwd, _manifest in
                            tools.commands(tool, ROOT, ['go/go.mod', 'infra/main.tf', 'a.py'],
                                           lambda *a: process(0), CFG['tool_versions'])]
         self.assertIn(str(ROOT / 'scripts' / 'quality.golangci.yml'), built['golangci'][0])
+        self.assertIn('--show-stats=false', built['golangci'][0])
+        self.assertIn('relative-path-mode: wd', tools.lint_config('golangci').read_text())
         self.assertIn(str(ROOT / 'scripts' / 'quality.tflint.hcl'), built['tflint'][0])
         self.assertIn('--ignore-nosec', built['bandit'][0])
         self.assertIn('--config=' + str(ROOT / 'scripts' / 'quality.osv.toml'), built['osv'][0])
 
-    def test_checkov_cannot_import_home_directory_policy(self):
-        with mock.patch.object(gate.subprocess, 'run') as invoke:
-            gate.run(['checkov', '-d', '.'], ROOT)
-            env = invoke.call_args.kwargs['env']
-            self.assertEqual(env['HOME'], str(ROOT))
-            self.assertEqual(env['USERPROFILE'], str(ROOT))
-
     def test_repository_suppression_policies_are_rejected(self):
         for name in ('.semgrepignore', 'osv-scanner.toml', '.trivyignore', '.bandit', 'pkg/.checkov.yml',
-                     '.checkov.yaml', 'trivy.yaml', 'trivy.yml', 'pkg/.BANDIT'):
+                     '.checkov.yaml', 'trivy.yaml', 'trivy.yml', 'pkg/.BANDIT',
+                     '.tflint.d/policies/untrusted.rego', 'infra/.TFLINT.D/plugins/other'):
             with self.subTest(name=name):
                 with mock.patch.object(tools, 'semgrep_rules', return_value=['--config', 'rules']):
                     with self.assertRaisesRegex(RuntimeError, 'suppression'):
@@ -474,9 +494,6 @@ class AdapterTest(unittest.TestCase):
     def test_scanner_reports_not_input_suffixes_prove_targets(self):
         files = ['main.tf', 'app.yaml', 'Dockerfile', 'main.py', 'main.go']
         semgrep = {'errors': [], 'results': [], 'paths': {'scanned': ['main.py', 'untracked.go']}}
-        checkov = {'check_type': 'terraform', 'summary': {'passed': 1, 'failed': 0},
-                   'results': {'passed_checks': [{'file_path': '/main.tf', 'check_id': 'CKV_AWS_24'}], 'failed_checks': [],
-                               'skipped_checks': [], 'parsing_errors': []}}
         trivy = {'SchemaVersion': 2, 'ArtifactName': 'src', 'Results': [
             {'Target': 'main.tf', 'Type': 'terraform', 'Misconfigurations': [{'ID': 'AWS-1', 'Status': 'PASS'}]}]}
         def scan(tool, data):
@@ -484,20 +501,16 @@ class AdapterTest(unittest.TestCase):
                 return tools.scan(tool, ROOT, files, lambda *a, **kw: process(0, json.dumps(data)),
                                   CFG['tool_versions'], {})
         self.assertEqual(scan('semgrep', semgrep)[2], {'python'})
-        for name, payload in [('checkov', checkov), ('trivy', trivy)]:
-            self.assertEqual(scan(name, payload), (0, [], {'terraform'}))
-            files.append('plan.json')
-            with self.assertRaisesRegex(RuntimeError, 'requested plan'):
-                scan(name, payload)
-            files.pop()
+        self.assertEqual(scan('trivy', trivy), (0, [], {'terraform'}))
+        files.append('plan.json')
+        with self.assertRaisesRegex(RuntimeError, 'requested plan'):
+            scan('trivy', trivy)
+        files.pop()
         with self.assertRaisesRegex(ValueError, 'incomplete Trivy'):
             scan('trivy', {'SchemaVersion': 2, 'ArtifactName': 'src'})
         trivy['Results'][0]['Misconfigurations'][0]['Status'] = 'EXCEPTION'
         with self.assertRaisesRegex(ValueError, 'skipped'):
             scan('trivy', trivy)
-        checkov['results']['skipped_checks'].append({})
-        with self.assertRaisesRegex(ValueError, 'skipped'):
-            scan('checkov', checkov)
 
     def test_inline_waivers_are_not_registry_entries(self):
         with tempfile.TemporaryDirectory() as tmp:

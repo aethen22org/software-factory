@@ -23,9 +23,9 @@ FAILURES = (OSError, RuntimeError, subprocess.SubprocessError, ValueError, TypeE
 def run(argv, cwd, check=True):
     # Do not expose the worker's credentials to a project's tests or scanners. Tools
     # receive the OS/toolchain environment, not the factory's tokens or live locations.
-    # Checkov searches the user's home after the target and current directory.
-    # Point all three at the disposable root checked for suppression policies.
-    extra = {'HOME': str(cwd), 'USERPROFILE': str(cwd)} if argv[0] == 'checkov' else {}
+    extra = {}
+    if argv[0] == 'tflint':
+        extra['TFLINT_OPA_POLICY_DIR'] = str(quality_tools.OPA_POLICIES)
     return subprocess.run(argv, cwd=cwd, env=quality_env.build(extra), stdin=subprocess.DEVNULL,
                           capture_output=True, encoding='utf-8', timeout=1800, check=check)
 
@@ -75,7 +75,7 @@ def reason(exc):
     return type(exc).__name__
 
 
-def check_tool(name, root, files, q, entries, report, *, comparison_repo=None):
+def check_tool(name, root, files, q, entries, report):
     ci = name == 'sonar' and not q['sonar_url']
     row = {'tool': name, 'mode': 'ci' if ci else 'local', 'exit_code': None,
            'findings': 0, 'status': 'blocked', 'covers': []}
@@ -86,7 +86,7 @@ def check_tool(name, root, files, q, entries, report, *, comparison_repo=None):
         elif name == 'sonar':
             from quality_sonar import analyze
             if not analyze(root, report['head'], q, report['languages'],
-                           coverage_paths=report['coverage_paths'], comparison_repo=comparison_repo):
+                           coverage_paths=report['coverage_paths']):
                 raise Rejected('SonarQube gate failed')
             row.update(covers=sorted(report['languages']))
         else:
@@ -171,7 +171,7 @@ def evaluate(repo, root, files, q, only, report):
                 or git(root, 'status', '--porcelain', '--untracked-files=no')):
             report['blockers'].append('scan tree changed during analysis')
         else:
-            rows['sonar'] = check_tool('sonar', clean, files, q, entries, report, comparison_repo=repo)
+            rows['sonar'] = check_tool('sonar', clean, files, q, entries, report)
     for lang in report['languages']:
         for name in q['tools'][lang]:
             if name not in rows:

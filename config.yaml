@@ -163,8 +163,6 @@ quality:
   max_issues: 0
   duplication_max: 3
   ratings: A
-  new_code_max_issues: 0
-  new_code_coverage_min: 80
   languages: [python, javascript, kotlin, go, terraform, dockerfile, shell, yaml]
   iac_no_coverage: [terraform, dockerfile, shell, yaml]
   exceptions_path: docs/QUALITY-GATES.md
@@ -175,10 +173,10 @@ quality:
     javascript: [sonar, semgrep, osv]
     kotlin: [sonar, semgrep, osv]
     go: [sonar, semgrep, golangci, govulncheck, osv]
-    terraform: [sonar, tflint, checkov, trivy]
-    dockerfile: [sonar, semgrep, checkov, trivy]
+    terraform: [sonar, tflint, trivy]
+    dockerfile: [sonar, semgrep, trivy]
     shell: [semgrep]
-    yaml: [sonar, semgrep, checkov]
+    yaml: [sonar, semgrep, trivy]
   tool_versions:
     go: 1.27.5
     sonar-scanner: 8.5.0.16571
@@ -186,12 +184,13 @@ quality:
     govulncheck: 1.1.4
     tflint: 0.66.0
     tflint-aws: 0.50.0
+    tflint-opa: 0.12.0
     trivy: 0.77.0
     osv-scanner: 2.8.1
     sonarqube: library/sonarqube:community
     coverage: 7.18.1
     bandit: 1.9.4
     pip-audit: 2.10.1
-    checkov: 3.4.18
+    zizmor: 1.34.0
     semgrep: 1.190.0
     semgrep-rules: bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3
