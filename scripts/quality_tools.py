@@ -252,8 +252,10 @@ def commands(tool, root, files, run, pins):
         # Scan each plan separately below so it cannot hide source evidence.
         skips = [arg for path in plans for arg in ('--skip-files', path)]
         yield [*config, *skips, '.'], root, ''
+        # Fetch from Aqua directly. The default mirror can log a download error
+        # even when the subsequent upstream fetch succeeds.
         yield ['trivy', 'fs', '--scanners', 'vuln', '--format', 'json', '--no-progress', '--show-suppressed',
-               '--ignorefile', ignore, '.'], root, ''
+               '--db-repository', 'ghcr.io/aquasecurity/trivy-db:2', '--ignorefile', ignore, '.'], root, ''
         for path in plans:
             yield [*config, path], root, path
 

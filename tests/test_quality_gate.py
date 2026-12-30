@@ -388,6 +388,7 @@ class AdapterTest(unittest.TestCase):
         fs = [c for c in built if c[1] == 'fs']
         self.assertEqual(len(fs), 1)
         self.assertIn('--no-progress', fs[0])
+        self.assertEqual(fs[0][fs[0].index('--db-repository') + 1], 'ghcr.io/aquasecurity/trivy-db:2')
 
     def test_adapters_use_trusted_factory_configs(self):
         built = {}
