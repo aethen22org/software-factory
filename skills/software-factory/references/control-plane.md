@@ -389,6 +389,14 @@ The scheduled entry point `factory daily-review-job` sets `FACTORY_DAILY=1` for 
 requires that grant or `FACTORY_ORCHESTRATOR=1`. `FACTORY_STAGE_WORKER`,
 a worker cwd or a worker binary location overrides both grants and refuses before any writes.
 
+The daily report records `issue_work` before cleanup. Match prompts to outputs
+by issue, stage and attempt. Compare prompt sizes, assignment modes, elapsed time,
+tool counts, repeated and blocked commands, and incomplete or missing files.
+The checkout summary records the local spec size, recognized build outputs,
+separate clone and branch-only file count when available. These measurements
+supplement stage results. Avoid counting them as extra attempts. Check the PR
+before recommending a change. Raw files stay out of the report.
+
 Cleanup gates (`src/cleanup`, daily/orchestrator path only):
 - terminal: fresh CLOSED issue with `factory:done` or terminal ledger plus `merge_sha`, or a
   fresh matching project card with Status Done. Never clean a locked, blocked, escalated,
@@ -398,7 +406,10 @@ Cleanup gates (`src/cleanup`, daily/orchestrator path only):
   skip changes since planning. Progress append and rotation share a separate sidecar lock.
 - files: exact item slug, stage and recognized scratch suffix only. Remove only a registered
   `runs/wt-<safe>` via Git, never an arbitrary directory. Check its spec against the index
-  and HEAD; never guess a same-number control-plane path.
+  and HEAD. The factory's own issue worktree may also contain its ignored Go
+  binary and `src/coverage.out`. Check the Go module identity and coverage
+  format, then recheck file identities before removal. Other unexpected files
+  keep the checkout intact.
 - clone: exact fetch and push origin, clean status, no unmerged work, other worktrees, active
   ledger peers or paginated open factory items. Never remove the control plane. Recheck after
   remote reads and in an exclusively reserved quarantine. A journaled interrupted move can

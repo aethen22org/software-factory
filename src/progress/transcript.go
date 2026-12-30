@@ -134,6 +134,7 @@ func actions(command, result string) []string {
 
 type observations struct {
 	commands, tools, actions []string
+	blocked                  int
 }
 
 func (o *observations) block(text string) string {
@@ -149,7 +150,10 @@ func (o *observations) block(text string) string {
 			command = elapsed.ReplaceAllString(strings.TrimSpace(strings.TrimPrefix(line, marker)), "")
 			o.commands = append(o.commands, command)
 			o.tools = append(o.tools, "terminal")
-			if strings.Contains(line, "[BLOCKED:") || strings.Contains(line, "✗") {
+			if strings.Contains(line, "[BLOCKED:") {
+				o.blocked++
+				command = ""
+			} else if strings.Contains(line, "✗") {
 				command = ""
 			}
 			continue
@@ -171,13 +175,8 @@ func (o *observations) block(text string) string {
 	return strings.TrimSpace(strings.TrimPrefix(text, "☤ Hermes\n"))
 }
 
-func extract(path string) map[string]any {
-	text := transcript(path, false)
-	cut, calls, seconds, ok := footer(text)
-	if !ok {
-		return nil
-	}
-	public := ansi.ReplaceAllString(strings.ReplaceAll(text[:cut], "\r\n", "\n"), "")
+func observe(text string) (observations, []string) {
+	public := ansi.ReplaceAllString(strings.ReplaceAll(text, "\r\n", "\n"), "")
 	public = stripCredentials(thinking.ReplaceAllString(public, ""))
 	var o observations
 	var replies, blocks []string
@@ -195,6 +194,47 @@ func extract(path string) map[string]any {
 	if len(replies) > 0 {
 		blocks = replies
 	}
+	return o, blocks
+}
+
+// TranscriptStats contains only counts and timing, never worker text.
+type TranscriptStats struct {
+	Duration         float64 `json:"duration_s,omitempty"`
+	ToolCalls        int     `json:"tool_calls,omitempty"`
+	RepeatedCommands int     `json:"repeated_commands,omitempty"`
+	BlockedCommands  int     `json:"blocked_commands,omitempty"`
+	Incomplete       bool    `json:"incomplete,omitempty"`
+}
+
+// InspectTranscript uses the same final footer and public blocks as collection.
+func InspectTranscript(raw []byte) TranscriptStats {
+	text := strings.ToValidUTF8(string(raw), "�")
+	cut, calls, seconds, ok := footer(text)
+	if !ok {
+		cut = len(text)
+	}
+	o, _ := observe(text[:cut])
+	stats := TranscriptStats{Duration: seconds, ToolCalls: calls, BlockedCommands: o.blocked, Incomplete: !ok}
+	seen := map[string]bool{}
+	for _, cmd := range o.commands {
+		if cmd == "" || strings.Contains(cmd, redacted) {
+			continue
+		}
+		if seen[cmd] {
+			stats.RepeatedCommands++
+		}
+		seen[cmd] = true
+	}
+	return stats
+}
+
+func extract(path string) map[string]any {
+	text := transcript(path, false)
+	cut, calls, seconds, ok := footer(text)
+	if !ok {
+		return nil
+	}
+	o, blocks := observe(text[:cut])
 	summary, answer := "", ""
 	if len(blocks) > 1 {
 		summary = blocks[0]

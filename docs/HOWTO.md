@@ -178,6 +178,10 @@ The [local CI guide](LOCAL-CI.md) describes the runner lifecycle and how to
 interpret a missing or delayed run. Both Hermes jobs stay under operator control.
 
 Run `bin/factory daily-review --cleanup dry` for a read-only preview.
+The `issue_work` section pairs prompts and outputs for each issue attempt.
+It records assignment type, timing, command counts and checkout details
+without exposing raw prompts, transcripts or source. Unfinished issues keep
+their files. Review the same evidence in the preview before manual cleanup.
 The authorized scheduled job writes `logs/daily-report.json` before retaining
 one day of events and cleaning verified finished work. Inspect blocked items in
 the report output. See the [migration and cleanup rules](../skills/software-factory/references/control-plane.md#file-hygiene-45).

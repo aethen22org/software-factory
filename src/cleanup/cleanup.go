@@ -37,6 +37,7 @@ type plan struct {
 	pendingPath     string
 	peers           []peer
 	items           map[string]item
+	restoreKeys     []string
 }
 
 const (
@@ -90,6 +91,8 @@ func (p *plan) checkState() error {
 }
 
 func (p *plan) load() error {
+	clear(p.items)
+	p.restoreKeys = nil
 	var err error
 	if p.ledger, err = readState(p.cfg.Ledger); err != nil {
 		return err
@@ -107,10 +110,8 @@ func (p *plan) load() error {
 			continue
 		}
 		if errors.Is(err, errQuarantined) && p.apply {
-			if err = p.lock(func() error { return p.recover(key) }); err == nil {
-				p.lines = append(p.lines, "cleanup restored "+key+" interrupted quarantine, retry next run")
-				err = errQuarantined
-			}
+			p.restoreKeys = append(p.restoreKeys, key)
+			continue
 		}
 		p.failed(key, err)
 	}
@@ -134,6 +135,14 @@ func (p *plan) lock(fn func() error) error {
 }
 
 func (p *plan) dispose() error {
+	for _, key := range p.restoreKeys {
+		err := p.recover(key)
+		if err == nil {
+			p.lines = append(p.lines, "cleanup restored "+key+" interrupted quarantine, retry next run")
+			err = errQuarantined
+		}
+		p.failed(key, err)
+	}
 	finished := map[string]bool{}
 	repos := map[string]bool{}
 	for _, key := range keys(p.items) {
@@ -177,13 +186,17 @@ func (p *plan) group(repo string, finished map[string]bool) []string {
 }
 
 func (p *plan) clean() error {
-	if err := p.retain(); err != nil {
-		return err
-	}
 	if err := p.load(); err != nil {
 		return err
 	}
-	if len(p.items) == 0 {
+	return p.finish()
+}
+
+func (p *plan) finish() error {
+	if err := p.retain(); err != nil {
+		return err
+	}
+	if len(p.items) == 0 && len(p.restoreKeys) == 0 {
 		return nil
 	}
 	return p.lock(p.dispose)
@@ -222,7 +235,7 @@ func Authorized(cfg config.Config) bool {
 	return !config.WorkerContext(cfg) && (os.Getenv("FACTORY_DAILY") == "1" || os.Getenv("FACTORY_ORCHESTRATOR") == "1")
 }
 
-// Execute is called in-process only after the daily report was published.
+// Execute is the standalone maintenance path. Daily review uses Review.
 func Execute(cfg config.Config, mode string, w io.Writer) error {
 	return execute(cfg, mode, w, false)
 }

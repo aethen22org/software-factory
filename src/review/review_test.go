@@ -56,6 +56,8 @@ func TestStageRequiresMatchingAttempt(t *testing.T) {
 
 func TestDailyHealth(t *testing.T) {
 	f := setup(t)
+	f.cfg.State = filepath.Join(f.cfg.Root, "state")
+	f.cfg.Ledger = filepath.Join(f.cfg.State, "ledger.json")
 	f.cfg.Raw["stage_skills"] = obj{"coding": []any{"factory-coding"}, "review": []any{"../invalid"}}
 	f.cfg.Raw["assert_surface"] = obj{"runtime/cron-tick.yaml": "live_jobs"}
 	f.cfg.Raw["cleanup_mode"] = "apply"
@@ -224,37 +226,41 @@ func TestPublishBeforeCleanup(t *testing.T) {
 	f.cfg.Raw["cleanup_mode"] = "apply"
 	t.Setenv("FACTORY_DAILY", "1")
 	t.Setenv("FACTORY_STAGE_WORKER", "")
-	mode := ""
+	f.cfg.State = filepath.Join(f.cfg.Root, "state")
+	f.cfg.Ledger = filepath.Join(f.cfg.State, "ledger.json")
+	const past = "{\"kind\":\"tick\",\"ts\":\"2020-12-31T12:00:00Z\"}\n"
+	if err := os.WriteFile(f.cfg.Progress, []byte(past), 0600); err != nil {
+		t.Fatal(err)
+	}
 	self := func(args ...string) ([]byte, error) {
-		if args[0] == "sync-runtime" {
-			return nil, errors.New("audit unavailable")
-		}
-		mode = args[2]
-		if mode == "apply" && readReport(t, f.cfg).Drift.Failed == "" {
-			t.Fatal("expected drift failure")
-		}
-		return []byte("cleanup mode=" + mode), nil
+		return nil, errors.New("audit unavailable")
 	}
 	preview := []string{"--cleanup", "dry"}
-	if err := run(f.cfg, preview, io.Discard, f.gh, self, now); err != nil || mode != "dry" {
-		t.Fatal(err, mode)
+	var out bytes.Buffer
+	if err := run(f.cfg, preview, &out, f.gh, self, now); err != nil || !strings.Contains(out.String(), "cleanup mode=dry") {
+		t.Fatal(err, out.String())
 	}
 	file := filepath.Join(f.cfg.Root, "daily-report.json")
 	if _, err := os.Stat(file); !os.IsNotExist(err) {
 		t.Fatal("preview published report")
 	}
-	if err := run(f.cfg, nil, io.Discard, f.gh, self, now); err != nil || mode != "apply" {
-		t.Fatal(err, mode)
+	if err := run(f.cfg, nil, &out, f.gh, self, now); err != nil || !strings.Contains(out.String(), "cleanup mode=apply") || readReport(t, f.cfg).Drift.Failed == "" {
+		t.Fatal(err, out.String())
 	}
-	mode = ""
+	if err := os.WriteFile(f.cfg.Progress, []byte(past), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Remove(file); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Mkdir(file, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(f.cfg, nil, io.Discard, f.gh, self, now); err == nil || mode != "" {
+	if err := run(f.cfg, nil, io.Discard, f.gh, self, now); err == nil {
 		t.Fatal("cleanup after failed publish")
+	}
+	if data, err := os.ReadFile(f.cfg.Progress); err != nil || string(data) != past {
+		t.Fatal("log retention ran before publication")
 	}
 	t.Setenv("FACTORY_STAGE_WORKER", "1")
 	for _, args := range [][]string{{"--cleanup", "apply"}, {"--cleanup", "bogus"}, {"--hours", "-2"}, {"--foo"}} {
