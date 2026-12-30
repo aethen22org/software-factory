@@ -22,9 +22,9 @@ from pathlib import Path
 from unittest import mock
 
 try:
-    from test_sync_runtime import ROOT, _load, dec, git, make_repo, merge_fixture, sync_env
+    from test_sync_runtime import ROOT, _load, dec, git, make_repo, merge_fixture, run_sync, sync_env
 except ImportError:                                  # imported as tests.test_daily_review
-    from tests.test_sync_runtime import ROOT, _load, dec, git, make_repo, merge_fixture, sync_env
+    from tests.test_sync_runtime import ROOT, _load, dec, git, make_repo, merge_fixture, run_sync, sync_env
 
 REVIEW_SCRIPT = os.path.join(ROOT, "scripts", "daily-review.py")
 REPO = "aethen22org/software-factory"
@@ -225,6 +225,28 @@ class LiveDecisionTest(unittest.TestCase):
         append(self.progress, {"kind": "drift", "ts": _utc(), "file": "scripts/foo", "decision": "keep-runtime"})
         _, answered = self.run_report()
         self.assertEqual(answered, {**drift, "user_config_roots": 1, "user_config_paths": 1})
+
+    def test_skill_drift_detail_does_not_change_owner_decisions(self):
+        name = "skills/factory-review/SKILL.md"
+        (self.repo / name).parent.mkdir(parents=True)
+        (self.repo / name).write_bytes(b"# Review\n")
+        merge_fixture(self.repo)
+        p, _ = run_sync(str(self.repo), str(self.repo.parent))
+        self.assertEqual(p.returncode, 0, dec(p.stderr))
+        hooks = self.home / "scripts/hooks"
+        hooks.mkdir()
+        for file in ("one.py", "two.py"):
+            (hooks / file).write_bytes(b"owner file")
+        clean, before = self.run_report()
+        self.assertNotIn("DRIFT-DETAIL", clean)
+        (self.home / name).write_bytes(b"# Review\nRead-back fields: private fixture text\n")
+        out, after = self.run_report()
+        audit = out.split("drift audit ", 1)[1].split("drift pending_owner_decisions=", 1)[0]
+        self.assertIn(f"DRIFT {name}\nDRIFT-DETAIL {name} +1/-0 Read-back\n", audit)
+        self.assertNotIn("private fixture text", out)
+        self.assertIn("declared_surface install=10 assert=3", out)
+        self.assertIn("drift pending_owner_decisions=3 files=5 user_config_roots=1 user_config_paths=2", out)
+        self.assertEqual(after, before)
 
     def test_counts_declarations_and_separates_install_diagnostics(self):
         out, _ = self.run_report()
