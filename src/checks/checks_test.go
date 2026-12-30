@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -80,10 +81,15 @@ func TestReceipts(t *testing.T) {
 }
 
 func TestCI(t *testing.T) {
-	run := record{"id": 7, "event": "pull_request", "run_attempt": 2, "head_sha": head, "path": file, "repository": record{"full_name": repo}, "head_repository": record{"full_name": repo}, "pull_requests": []record{{"number": 4}}, "status": "completed", "conclusion": "success"}
+	t.Run("success", func(t *testing.T) { checkCI(t, "success", "failure", nil) })
+	t.Run("failure", func(t *testing.T) { checkCI(t, "failure", "success", ErrFailed) })
+}
+
+func checkCI(t *testing.T, conclusion, opposite string, want error) {
+	run := record{"id": 7, "event": "pull_request", "run_attempt": 2, "head_sha": head, "path": file, "repository": record{"full_name": repo}, "head_repository": record{"full_name": repo}, "pull_requests": []record{{"number": 4}}, "status": "completed", "conclusion": conclusion}
 	runs := record{"total_count": 1, "workflow_runs": []record{run}}
 	content := record{"type": "file", "encoding": "base64", "path": file, "content": base64.StdEncoding.EncodeToString([]byte("workflow"))}
-	job := record{"name": "quality / factory-quality", "run_id": 7, "head_sha": head, "run_attempt": 2, "status": "completed", "conclusion": "success"}
+	job := record{"name": "quality / factory-quality", "run_id": 7, "head_sha": head, "run_attempt": 2, "status": "completed", "conclusion": conclusion}
 	jobs := record{"total_count": 1, "jobs": []record{job}}
 	gh := func(args ...string) ([]byte, error) {
 		switch args[1] {
@@ -100,8 +106,8 @@ func TestCI(t *testing.T) {
 	verify := func(gh github) error {
 		return Verify(conf(), Request{repo, 1, 4, head, "merge", entry(), []record{delivery()}}, gh)
 	}
-	if err := verify(gh); err != nil {
-		t.Fatal(err)
+	if err := verify(gh); !errors.Is(err, want) {
+		t.Fatalf("got %v, want %v", err, want)
 	}
 	if !errors.Is(verify(func(...string) ([]byte, error) { return nil, errors.New("offline") }), ErrUnreadable) {
 		t.Fatal()
@@ -111,14 +117,29 @@ func TestCI(t *testing.T) {
 		k   string
 		v   any
 	}{
-		{runs, "total_count", 2}, {run, "event", "schedule"}, {run, "path", "other"}, {run, "id", 0}, {run, "head_sha", "old"}, {run, "head_repository", record{}}, {run, "pull_requests", nil}, {run, "status", "queued"}, {run, "conclusion", "failure"}, {content, "content", "bad"}, {jobs, "total_count", 4}, {job, "run_attempt", 1}, {job, "status", "queued"}, {job, "head_sha", "old"}, {job, "name", "sonar"}, {job, "run_id", 8},
+		{runs, "total_count", 2}, {run, "event", "schedule"}, {run, "path", "other"}, {run, "id", 0},
+		{run, "head_sha", "old"}, {run, "head_repository", record{}}, {run, "pull_requests", nil},
+		{run, "status", "queued"}, {run, "conclusion", "cancelled"}, {run, "conclusion", opposite},
+		{content, "content", "bad"}, {jobs, "total_count", 4}, {job, "run_attempt", 1},
+		{job, "status", "queued"}, {job, "head_sha", "old"}, {job, "name", "sonar"}, {job, "run_id", 8},
+		{job, "conclusion", "cancelled"}, {job, "conclusion", opposite},
 	} {
 		old := change.row[change.k]
 		change.row[change.k] = change.v
-		if err := verify(gh); err == nil || change.v == "queued" && change.row["event"] != nil && !errors.Is(err, ErrWaiting) {
-			t.Fatal(change.k, err)
+		if err := verify(gh); err == nil || errors.Is(err, ErrFailed) {
+			t.Fatalf("untrusted %s=%v returned %v", change.k, change.v, err)
 		}
 		change.row[change.k] = old
+	}
+	jobs["total_count"], jobs["jobs"] = 2, []record{job, job}
+	if err := verify(gh); err == nil || errors.Is(err, ErrFailed) {
+		t.Fatalf("ambiguous aggregate returned %v", err)
+	}
+	newer := maps.Clone(run)
+	newer["id"], newer["status"], newer["conclusion"] = 8, "queued", nil
+	runs["total_count"], runs["workflow_runs"] = 2, []record{run, newer}
+	if err := verify(gh); !errors.Is(err, ErrWaiting) {
+		t.Fatalf("newer pending run returned %v", err)
 	}
 }
 

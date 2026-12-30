@@ -27,6 +27,7 @@ const (
 	mergeAction    = "approve-merge->merge"
 	toSpec         = "approve-triage->spec"
 	toCoding       = "approve-spec->coding"
+	fixCI          = "ci-failed->coding"
 	refreshCoding  = "changed-head->verify-coding"
 	toReview       = "coding-delivered->review"
 	toAdversary    = "review-delivered->adversary"
@@ -64,7 +65,7 @@ func stageFor(action string) string {
 		return "triage"
 	case toSpec, "revise-spec":
 		return "spec"
-	case toCoding, refreshCoding:
+	case toCoding, refreshCoding, fixCI:
 		return "coding"
 	case toReview:
 		return "review"

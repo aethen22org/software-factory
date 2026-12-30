@@ -110,9 +110,14 @@ registration. Runner labels provide routing without workflow isolation.
 Never start the manager from a PR checkout or supply deployment credentials.
 
 The factory checks delivery and CI again at readiness and landing. A
-pending result displays `waiting-for-ci`. Failed, missing or unreadable CI
-displays `ci-blocked`. Restore prerequisites and rerun the workflow, or
-authorize `factory: rerun coding: <scope>` for a code change. Green checks
+pending result displays `waiting-for-ci`. Before the first review of a
+delivered revision, a failed pinned workflow and matching failed aggregate
+on that exact PR head trigger `ci-failed->coding`. The worker repairs the
+existing branch. Each new commit needs fresh delivery, CI and review.
+An unchanged failed revision cannot trigger another repair by reusing its
+receipt. Cancelled, missing or unverified CI displays `ci-blocked`.
+Restore prerequisites and rerun the workflow, or authorize
+`factory: rerun coding: <scope>` for a code change. Green checks
 alone cannot authorize a merge. [Hermes pilot](HERMES-PILOT.md) advice
 never qualifies a PR.
 

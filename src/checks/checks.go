@@ -19,6 +19,7 @@ import (
 
 var (
 	ErrWaiting    = errors.New("waiting for CI")
+	ErrFailed     = errors.New("verified CI failure")
 	ErrUnreadable = errors.New("unreadable evidence")
 	oid           = regexp.MustCompile("^[0-9a-f]{40}$")
 	errReceipt    = errors.New("missing or ambiguous receipt for current coding delivery")
@@ -229,7 +230,7 @@ func verifyCI(gh github, repo string, pr int, head, pin string) error {
 	if slices.Contains([]string{"waiting", "queued", "pending", "requested", "in_progress"}, latest.Status) {
 		return ErrWaiting
 	}
-	if latest.Status != "completed" || latest.Conclusion != "success" {
+	if latest.Status != "completed" || (latest.Conclusion != "success" && latest.Conclusion != "failure") {
 		return errors.New("CI did not succeed")
 	}
 	var caller workflow.Content
@@ -256,12 +257,16 @@ func verifyJob(gh github, root string, r run) error {
 			continue
 		}
 		count++
-		if j.RunID != r.ID || j.Head != r.Head || j.Attempt != nil && *j.Attempt != r.Attempt || j.Status != "completed" || j.Conclusion != "success" {
+		if j.RunID != r.ID || j.Head != r.Head || j.Attempt != nil && *j.Attempt != r.Attempt || j.Status != "completed" || j.Conclusion != r.Conclusion {
 			return errors.New("invalid aggregate job")
 		}
 	}
 	if count != 1 {
 		return errors.New("missing or ambiguous aggregate job")
+	}
+	// Only a verified failure of the pinned workflow and its aggregate can authorize rework.
+	if r.Conclusion == "failure" {
+		return ErrFailed
 	}
 	return nil
 }
