@@ -26,6 +26,34 @@ The second test also waits for Sonar to report healthy on loopback. Neither
 smoke test qualifies a PR. Rebuild the image when the tool versions, rules,
 configuration or Dockerfile change.
 
+## Daily checks on main
+
+The factory caller schedules the same checks at 08:00 Europe/Madrid, one
+hour before the 09:00 Hermes review. GitHub selects the default branch and
+may delay a scheduled run. The job checks out its exact event SHA. Its
+concurrency group is independent of every PR. Only the factory caller uses
+`scripts/quality_workflow.py --daily`. Keep that flag on pin updates and
+when checking the generated caller. Other repositories keep their PR trigger.
+
+The first enabled factory job starts the installed runner manager. Later
+ticks keep it alive and retry startup if Docker or GitHub was unavailable.
+Pausing the factory stops new registrations. If ticks stop arriving, the
+watcher exits after a short grace period. A running job can finish and clean
+up. No Windows sign-in task or permanent runner registration is needed.
+Leave the host awake with Docker Desktop running and the tick enabled
+before 08:00 for unattended checks. Pausing Hermes does not disable GitHub's
+schedule. A queued job still needs a runner.
+
+The daily review reads the latest scheduled run on today's local date for
+the current `main` SHA and approved caller. Only a successful run with all
+six checks on its latest attempt counts as `passed`. The `main_ci` section
+of `logs/daily-report.json` distinguishes failed, pending, missing, stale
+and unavailable results. Open its run link to investigate the affected jobs.
+On the first attempt the review also lists up to eight unexcepted findings
+per failed security or Sonar job when a matching report is available. It
+does not pass raw job logs to the reviewer. Preview with
+`python scripts/daily-review.py --cleanup dry` without starting a watcher.
+
 ## Validate a PR
 
 1. Review the workflow and runner sources. Verify the SHA256 in
@@ -33,10 +61,10 @@ configuration or Dockerfile change.
    The caller imports `.github/workflows/shared-quality.yml` at a full
    software-factory commit. Check that release independently before adopting
    a new caller hash on the host.
-2. Open a same-repository PR targeting `main`. The workflow runs on PR events
-   only. It checks out the exact PR head without storing Git credentials.
-3. Run `python scripts/runner-manager.py --watch` on the host. Stop with Ctrl+C
-   between jobs. For one queued job use `--once factory-ci` or
+2. Open a same-repository PR targeting `main`. The workflow checks out the
+   exact PR head without storing Git credentials.
+3. Use the factory-managed watcher when the factory is on. For a manual
+   test while it is off, serve one approved job with `--once factory-ci` or
    `--once factory-sonar`. If Docker or GitHub becomes unavailable, restore
    access and restart the launcher. Inspect the Actions queue after a failure.
 4. Verify workflow lint, Python tests and coverage, Go and Terraform controls,

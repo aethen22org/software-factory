@@ -4609,6 +4609,9 @@ def cli(args):
 
 if __name__ == "__main__":
     try:
+        if len(sys.argv) == 1 and Path(__file__).with_name("factory_watch.py").is_file():
+            import factory_watch
+            factory_watch.touch()
         sys.exit(cli(sys.argv[1:]))
     except Exception as e:                                # noqa: BLE001
         if sys.argv[1:2] == ["--verify-spec"]:

@@ -388,6 +388,16 @@ def _report_labels(cfg):
     return lb
 
 
+def _report_ci(cfg):
+    try:
+        import daily_ci
+        result = daily_ci.report(run, cfg, datetime.now().astimezone())
+    except ImportError:
+        result = {"status": "unavailable", "failed_jobs": [], "findings": []}
+    print("main_ci", json.dumps(result, sort_keys=True))
+    return result
+
+
 def _cleanup(mode, cfg, progress):
     if mode == "off":
         print("cleanup off")
@@ -455,6 +465,7 @@ def main():
     for e in proposals[:10]:
         print(f"  proposal {e.get('item')} {e.get('note','')[:100]}")
 
+    ci = _report_ci(cfg)
     summary = _report_drift(recent, cfg)
     lb = _report_labels(cfg)
 
@@ -472,7 +483,7 @@ def main():
                        for k, v in sorted(health.items())},
             "stalled": [f"{i}/{s}" for (i, s), n in stuck],
             "stall_evidence": stalls, "top_errors": errors,
-            "drift": summary, "label_bootstrap": lb,
+            "main_ci": ci, "drift": summary, "label_bootstrap": lb,
         })
 
     _cleanup(mode, cfg, progress)

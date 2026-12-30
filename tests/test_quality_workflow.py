@@ -41,6 +41,34 @@ class QualityWorkflowTest(unittest.TestCase):
         self.assertIn(b"if: github.event.pull_request.head.repo.full_name == github.repository\n", raw)
         self.assertIn(b"uses: aethen22org/software-factory/.github/workflows/shared-quality.yml@" + PIN.encode(), raw)
         self.assertNotIn(b"secrets", raw)
+        self.assertNotIn(b"schedule:", raw)
+
+    def test_daily_migrates_an_exact_caller_and_keeps_the_schedule_on_upgrade(self):
+        original = self.run_cli()
+        daily = self.run_cli("--daily", "--previous-pin", PIN, pin=NEXT)
+        self.assertNotEqual(daily, original)
+        self.assertEqual(self.run_cli("--daily", "--check", pin=NEXT), daily)
+        raw = self.target.read_bytes()
+        self.assertIn(b"  schedule:\n    - cron: '0 8 * * *'\n      timezone: Europe/Madrid\n", raw)
+        self.assertIn(b"shared-quality.yml@" + NEXT.encode(), raw)
+        self.assertNotIn(b"secrets", raw)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.run_cli("--check", pin=NEXT)
+        self.run_cli("--daily", "--previous-pin", NEXT)
+        self.assertEqual(self.target.read_bytes(), workflow.render(PIN, daily=True))
+        with self.assertRaises(ValueError):
+            workflow.render(PIN, "release", daily=True)
+
+    def test_only_factory_main_may_run_daily_and_pr_jobs_stay_same_repository(self):
+        caller = workflow.render(PIN, daily=True).decode()
+        shared = (Path(workflow.__file__).resolve().parents[1] / ".github/workflows/shared-quality.yml").read_text()
+        for guard in ("github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository",
+                      "github.event_name == 'schedule' && github.repository == 'aethen22org/software-factory'",
+                      "github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main'"):
+            self.assertIn(guard, caller)
+            self.assertEqual(shared.count(guard), 2)
+        self.assertIn("github.event_name == 'schedule' && github.sha || github.event.pull_request.head.sha", shared)
+        self.assertIn("github.event.pull_request.number || 'daily'", shared)
 
     def test_create_check_and_upgrade_emit_the_exact_approved_hash(self):
         digest = self.run_cli()

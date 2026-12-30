@@ -1,4 +1,4 @@
-# One unique Compose project per job. The host starts the listener over stdin
+# Installed with the runtime. One Compose project per job. The host starts the listener over stdin
 # after readiness checks. No checkout, Docker socket or credentials are mounted.
 x-runner: &runner
   image: software-factory-ci:local

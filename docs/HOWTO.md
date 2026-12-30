@@ -169,6 +169,11 @@ current head, readiness, CI and review evidence.
 
 ## 6. Daily review
 
+At 08:00 Europe/Madrid, GitHub schedules the full quality workflow on
+`main`. At 09:00 the daily review checks `main_ci` before proposing changes.
+The [local CI guide](LOCAL-CI.md) describes the runner lifecycle and how to
+interpret a missing or delayed run. Both Hermes jobs stay under operator control.
+
 Run `python scripts/daily-review.py --cleanup dry` for a read-only preview.
 The authorized scheduled job writes `logs/daily-report.json` before retaining
 one day of events and cleaning verified finished work. Inspect blocked items in

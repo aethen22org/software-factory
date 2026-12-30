@@ -169,6 +169,7 @@ class LiveDecisionTest(unittest.TestCase):
         self.env = sync_env(str(self.repo), tmp.name)
         self.review = _load("daily35", REVIEW_SCRIPT)
         self.review.watched_repos = lambda cfg: ([], [])
+        self.review.run = lambda argv: (True, {"total_count": 0, "workflow_runs": []})
         self.home = Path(self.env["HERMES_HOME"])
         self.home.mkdir()
         self.progress = self.env["FACTORY_PROGRESS"]
@@ -381,6 +382,16 @@ class LiveDecisionTest(unittest.TestCase):
         out, _ = self.run_report()
         self.assertIn("stage review n=5 fail=0 escalated=0 avg_s=0", out)
         self.assertEqual(report(None, self.env)["health"]["review"]["avg_s"], 0)
+
+    def test_daily_output_and_report_show_missing_ci_even_with_no_stage_events(self):
+        output, _ = self.run_report()
+        ci = report(None, self.env)["main_ci"]
+        self.assertEqual(ci["status"], "missing")
+        self.assertIn("main_ci " + json.dumps(ci, sort_keys=True), output)
+        self.review.run = lambda argv: (False, "sensitive network error")
+        output, _ = self.run_report()
+        self.assertEqual(report(None, self.env)["main_ci"]["status"], "unavailable")
+        self.assertNotIn("sensitive network error", output)
 
     def test_only_the_scheduled_job_applies_retention_automatically(self):
         append(self.progress, {"kind": "tick", "ts": "2020-01-01T00:00:00+00:00"})

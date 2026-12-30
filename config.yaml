@@ -154,7 +154,7 @@ cleanup_mode: apply
 
 # SHA256 of .github/workflows/quality.yml as stored in Git. Enroll one validated repo at a time.
 ci_repositories:
-  aethen22org/software-factory: "55341fde09824fd1055e6cd4a626c21b29ae0cc93e9bf31fc71fb52f914bde99"
+  aethen22org/software-factory: "584f7921d499969b048258a93937971ba69ae063f8b7a8e841bf8c49d10241a5"
 
 # Enrolled repos run tools in CI. The others still require the local quality receipt.
 quality:
