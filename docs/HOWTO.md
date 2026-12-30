@@ -12,7 +12,7 @@ and Projects board before dispatching work.
 ### 1.1 Working-label bootstrap (six locks, before the first tick)
 
 Every stage takes a lock label while it runs, and `gh issue edit --add-label` **silently fails** for
-a label the repo does not have — `add_label()` (`scripts/factory-scan.py:306`) reports that failure
+a label the repo does not have — the Go scanner reports that failure
 rather than pretending success, so the item never gets its lock or its phase label. Bootstrap is an
 **orchestrator/setup step, never a worker's porcelain**: a detached worker cannot create labels
 (`gh label create` is not approved worker porcelain; raw `gh api` POST/PUT/DELETE is refused in cron
@@ -31,7 +31,7 @@ The six locks are the values of `config.yaml working_labels` (`config.yaml:66-72
 
 For every watched repo (`<repo>` = a `nameWithOwner` from `owners:` in `config.yaml:2-4`, resolved
 by `gh repo list aethen22 --json nameWithOwner` and `gh api orgs/aethen22org/repos` — the same two
-reads `repo_list()` uses, `scripts/factory-scan.py:346-363`):
+reads the scanner uses):
 
 ```bash
 for repo in $(gh repo list aethen22 --json nameWithOwner --jq '[.[].nameWithOwner]') \
@@ -44,7 +44,7 @@ for repo in $(gh repo list aethen22 --json nameWithOwner --jq '[.[].nameWithOwne
 done
 ```
 
-The daily job reports what is missing without touching GitHub: `scripts/daily-review.py` reads
+The daily job reports what is missing without touching GitHub: `bin/factory daily-review` reads
 `gh api --paginate --slurp repos/<repo>/labels` for each watched repo and prints
 `label_bootstrap repos=<n> gaps=<total> unknown=<k>`, plus one sorted `label-bootstrap missing
 <repo> <label>` line per gap and `label-bootstrap unknown <repo> <short error>` for a repo whose
@@ -60,17 +60,18 @@ The control plane is a repository: **`aethen22org/software-factory`**, cloned to
 software-factory/
   config.yaml                       scope, tag names, operators, routing, retention, board, sync_surface
   .env.example                      env template (committed); the real .env is gitignored
-  scripts/factory-scan.py           the tick (no LLM) -> synced to $HERMES_HOME/scripts
-  scripts/factory-log.py            appends one JSON line per job event
-  scripts/daily-review.py           local report and dry cleanup preview
-  scripts/daily-review-job.py       scheduled report and authorized cleanup
-  scripts/sync-runtime.py           repo -> Hermes runtime (--check reports drift)
-  scripts/runtime_surface.py        read-only live comparisons
+  src/config/                       resolve paths, policy and other configuration
+  src/scan/, src/checks/            polling, operator gates and PR evidence
+  src/progress/, src/review/        progress log and daily report
+  src/install/, src/cleanup/        verified installation and local retention
+  src/runner/, src/provision/       Docker watcher and host prerequisites
+  src/cron/                         Hermes entry files and scanner policies
+  bin/factory                       local executable, ignored by Git
   runtime/*.yaml                    two job definitions and the factory config fragment
   skills/strata-first/              local routing skill and helper
   skills/software-factory/SKILL.md  the pipeline both cron jobs load
   skills/factory-*/SKILL.md         five worker roles; review and recheck share one
-  scripts/repair-pr.py              authorized PR-branch repair against refreshed origin/main
+  src/repair/                       authorized PR-branch repair against refreshed origin/main
   logs/progress.jsonl               local job events with one-day retention
   docs/specs/                       local drafts, gitignored
   docs/HOWTO.md, SETUP-MANUAL.md    this file and the human setup list
@@ -79,11 +80,11 @@ software-factory/
 
 Scope is derived each tick (`gh repo list aethen22` + `gh api orgs/aethen22org/repos`), so a new repo is watched automatically — no hand-maintained allowlist. Nothing outside those owners is touched, and every clone/new repo lands in `C:\github` only.
 
-Every stage run must log itself (`python scripts/factory-log.py --item … --stage … --status … --duration … --worker …`). When enabled, the 9am daily job uses that log to file up to three improvement issues in this repo with the evidence quoted.
+Every stage run must log itself (`bin/factory factory-log --item … --stage … --status … --duration … --worker …`). When enabled, the 9am daily job uses that log to file up to three improvement issues in this repo with the evidence quoted.
 
-Config discovery accepts only a factory config — one that declares `owners` or `gate_owner` — so a runtime copy can never read Hermes' own `config.yaml`. `sync-runtime.py` **generates** `$HERMES_HOME/scripts/factory-config.yaml` from the merged `config.yaml`; never hand-edit that marker, edit the repo's `config.yaml` instead. To point the factory at another host use the override env vars (`FACTORY_REPO`, `FACTORY_CONFIG`, `FACTORY_LEDGER`, `FACTORY_PROGRESS`, `HERMES_HOME`), which still beat the `paths:` block; `sync-runtime.py --check` reports `MARKER-DRIFT` / `MARKER-MISSING` for the marker without refusing. The marker is generated, never committed, so the repo tracks `config.yaml` and nothing else under that name. Guidance is the same rule: anything the runtime `SKILL.md` carries that `main` does not is reverted by the next sync, so orchestrator rules belong in the tracked blob (#27 attempt 2).
+Config discovery accepts only a factory config — one that declares `owners` or `gate_owner` — so a runtime copy can never read Hermes' own `config.yaml`. `bin/factory sync-runtime` **generates** `$HERMES_HOME/scripts/factory-config.yaml` from the merged `config.yaml`; never hand-edit that marker, edit the repo's `config.yaml` instead. To point the factory at another host use the override env vars (`FACTORY_REPO`, `FACTORY_CONFIG`, `FACTORY_LEDGER`, `FACTORY_PROGRESS`, `HERMES_HOME`), which still beat the `paths:` block; `bin/factory sync-runtime --check` reports `MARKER-DRIFT` / `MARKER-MISSING` for the marker without refusing. The marker is generated, never committed, so the repo tracks `config.yaml` and nothing else under that name. Guidance is the same rule: anything the runtime `SKILL.md` carries that `main` does not is reverted by the next sync, so orchestrator rules belong in the tracked blob (#27 attempt 2).
 
-**#35 routines and runtimes exception.** A software-factory issue or an owner-approved daily-review proposal can change factory files in Hermes through the same approval gates. Only the post-merge orchestrator refreshes first — `git fetch origin`, switch to the default branch, `git merge --ff-only origin/<default>`, stop on divergence, confirm HEAD is the refreshed remote default and the merged commit — then runs `FACTORY_ORCHESTRATOR=1 python scripts/sync-runtime.py`, confirms `kind=sync` and runs `--check`. The remote default commit is asked of origin itself (`git ls-remote --symref origin HEAD`) and supplies both `sync_surface` mappings and file contents; a config `default_branch` that disagrees, or a remote commit that is absent locally, refuses. Neither workers nor the daily audit install anything: workers get no orchestrator context and read neither live store (`AUDIT-SKIPPED`), the daily audit reads both through `FACTORY_AUDIT=1`.
+**#35 routines and runtimes exception.** A software-factory issue or an owner-approved daily-review proposal can change factory files in Hermes through the same approval gates. Only the post-merge orchestrator refreshes first — `git fetch origin`, switch to the default branch, `git merge --ff-only origin/<default>`, stop on divergence, confirm HEAD is the refreshed remote default and the merged commit — then builds with `go -C src run ./cmd/build`, verifies `bin/factory version --check`, runs `FACTORY_ORCHESTRATOR=1 bin/factory sync-runtime`, confirms `kind=sync` and runs `--check`. The remote default commit is asked of origin itself (`git ls-remote --symref origin HEAD`) and supplies both `sync_surface` mappings and file contents; a config `default_branch` that disagrees, or a remote commit that is absent locally, refuses. Neither workers nor the daily audit install anything: workers get no orchestrator context and read neither live store (`AUDIT-SKIPPED`), the daily audit reads both through `FACTORY_AUDIT=1`.
 
 `runtime_scripts`, `skill_dir` and `strata_skill_dir` install the scripts and separate factory and Strata skills. `factory_runtime` installs the definitions in `$HERMES_HOME/runtime/software-factory/`, and `factory_env_example` installs just `.env.example` there. The profile root, `.env`, `config.yaml`, `cron/` and all other `runtime/` paths stay protected. `assert_surface` compares the same merged YAML against `live_config` and `live_jobs`; it never applies settings or registers jobs.
 
@@ -91,7 +92,7 @@ Config discovery accepts only a factory config — one that declares `owners` or
 
 `MISSING-IN-DEFAULT`, `STRAY-RUNTIME` and `DESTINATION-PROTECTED` block writes. `SURFACE-EMPTY` means a prefix matched nothing. For `USER-CONFIG`, choose `keep-runtime` or `adopt-repo`; sync never overwrites it. For `ASSERT-DRIFT`, `ASSERT-MISSING` or `ASSERT-TARGET-MISSING`, choose `adopt-live` (review a sanitized repo change) or `change-runtime` (owner changes the setting or job). Neither type of decision blocks an install.
 
-Each of the five [worker skills](WORKER-LIFECYCLE.md) has its own installation destination. Only the orchestrator runs `--ping <repo#issue>`. It posts one bot-marked comment and logs one row per assertion or user-owned directory. A clean audit posts nothing. Workers never run live assertions or `--ping`, even with `--dry-run` (preview only). The daily audit prints `declared_surface install=10 assert=3`. Only unanswered assertions count toward `drift pending_owner_decisions`. User-owned directories and files have separate counts, and the JSON report retains every path.
+Each of the five [worker skills](WORKER-LIFECYCLE.md) has its own installation destination. Only the orchestrator runs `--ping <repo#issue>`. It posts one bot-marked comment and logs one row per assertion or user-owned directory. A clean audit posts nothing. Workers never run live assertions or `--ping`, even with `--dry-run` (preview only). The daily audit prints `declared_surface install=15 assert=3`. Only unanswered assertions count toward `drift pending_owner_decisions`. User-owned directories and files have separate counts, and the JSON report retains every path.
 
 ## 3. Tag taxonomy
 
@@ -148,7 +149,7 @@ ignores duplicate requests for an already delivered attempt.
 
 Triage and specification run on Strata. The spec worker posts the entire local
 draft to the issue and verifies it before requesting approval. To ask Astra
-for suggestions before coding, run `python scripts/factory-scan.py --critique-spec <number>`
+for suggestions before coding, run `bin/factory factory-scan --critique-spec <number>`
 inside the draft's worktree. Request any edits through the spec revision command.
 Each revision needs fresh approval.
 
@@ -174,7 +175,7 @@ At 08:00 Europe/Madrid, GitHub schedules the full quality workflow on
 The [local CI guide](LOCAL-CI.md) describes the runner lifecycle and how to
 interpret a missing or delayed run. Both Hermes jobs stay under operator control.
 
-Run `python scripts/daily-review.py --cleanup dry` for a read-only preview.
+Run `bin/factory daily-review --cleanup dry` for a read-only preview.
 The authorized scheduled job writes `logs/daily-report.json` before retaining
 one day of events and cleaning verified finished work. Inspect blocked items in
 the report output. See the [migration and cleanup rules](../skills/software-factory/references/control-plane.md#file-hygiene-45).

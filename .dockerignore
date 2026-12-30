@@ -1,9 +1,9 @@
 **
 !requirements-tools.txt
-!scripts
-!scripts/quality*
-!scripts/factory_config.py
-!scripts/policies/
+!src
+!src/**
+src/**/__pycache__
+src/**/coverage.out
 !config.yaml
 !.github
 !.github/actionlint.yaml

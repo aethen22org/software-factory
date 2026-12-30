@@ -1,6 +1,6 @@
 # Worker lifecycle
 
-`scripts/factory-scan.py` creates a prompt under `state/`, starts a detached
+`bin/factory factory-scan` creates a prompt under `state/`, starts a detached
 `hermes chat --oneshot` with an explicit provider and model, and records the PID,
 attempt number, start time, output file and checkout in `state/ledger.json`.
 Each stage owns a `factory:working-<stage>` lock. No elapsed time, idle period,
@@ -35,7 +35,7 @@ no PID was recorded. The last process exiting changes `hold` to `ready`, waking 
 orchestrator even when GitHub is unchanged. Repeated scans keep the same line.
 
 For a handoff in `state/pending.json` not already in `spawned`, the orchestrator calls
-`python scripts/factory-scan.py --launch-pending '<key>' '<action>'` with the exact pair.
+`bin/factory factory-scan --launch-pending '<key>' '<action>'` with the exact pair.
 Only this one-shot command waits for the scan lock (`handoff_lock_wait_seconds`, default 10,
 maximum 120 seconds). Under that lock it rechecks the request, attempt and process tree before
 launching. A cached `ready` never authorizes a launch. Periodic scans do not wait.
@@ -89,7 +89,7 @@ summary at the end of the output. Quoted strings such as `Session:` do not count
 - Adversary and reviewer rechecks account for the full set of findings and
   provide evidence of any pushes.
 
-An operator can run `python scripts/factory-scan.py --critique-spec <number>`
+An operator can run `bin/factory factory-scan --critique-spec <number>`
 inside the draft's worktree. Astra receives the local draft, identified by its
 SHA-256 digest, and returns suggestions. Use the normal revision and approval
 process for changes. A critique never advances the item.

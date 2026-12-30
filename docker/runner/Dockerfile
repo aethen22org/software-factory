@@ -15,13 +15,21 @@ USER root
 COPY requirements-tools.txt /opt/
 RUN python3 -m venv /opt/tools \
     && /opt/tools/bin/pip install --no-cache-dir -r /opt/requirements-tools.txt
-COPY scripts/quality.tflint.hcl docker/runner/tools.sh /opt/
+COPY src/cron/quality.tflint.hcl docker/runner/tools.sh /opt/
 RUN bash /opt/tools.sh && chmod 0700 /home/runner
-# Product jobs use the same reviewed policy without a cross-repository token.
 COPY config.yaml /opt/factory/
+RUN apt-get update && apt-get install -y --no-install-recommends gh \
+    && rm -rf /var/lib/apt/lists/* \
+    && for tool in go git gh osemgrep govulncheck golangci-lint actionlint trivy tflint \
+       terraform osv-scanner coverage bandit pip-audit zizmor sonar-scanner; \
+       do command -v "$tool" || exit 1; done
+# Product jobs use the same release without a cross-repository token.
 COPY .github/actionlint.yaml /opt/factory/.github/
-COPY scripts/factory_config.py scripts/quality* /opt/factory/scripts/
-COPY scripts/policies /opt/factory/scripts/policies/
+COPY src /opt/factory/src
+RUN install -d -m 0755 /opt/factory/bin \
+    && go -C /opt/factory/src run ./cmd/build \
+    && go clean -cache -modcache
 USER runner
+RUN /opt/factory/bin/factory version --check && test ! -w /opt/factory/bin
 HEALTHCHECK --interval=10s --timeout=5s --start-period=10s \
     CMD test -x /home/runner/bin/Runner.Listener && test -w /home/runner && test -x /opt/tools/bin/coverage
