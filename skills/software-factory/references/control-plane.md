@@ -144,8 +144,8 @@ verbatim so a multi-word stage never collapses to `review` (#23 C5).
 | Phase (from labels) | Action emitted |
 |---|---|
 | `untracked`, author = active operator | label `factory:queued`, then `start-triage` |
-| `untracked`, author != active operator | label `factory:waiting-acceptance`, action `none` |
-| `await-owner-acceptance` + exact accept comment | `kickoff->triage` |
+| Public submission without operator acceptance | Leave the issue open and untouched. Omit it from jobs, ledger and tick output. |
+| Public submission or `await-owner-acceptance` + operator's exact accept comment | `kickoff->triage` |
 | `queued` (author = active operator) | `start-triage` |
 | `await-triage-approval` + your `factory:approve-triage` | `approve-triage->spec` |
 | `await-triage-approval` + operator comment `factory: revise triage: <notes>` | `revise-triage` |
@@ -241,9 +241,12 @@ bot-marked comment and keeps the labels. Open findings trigger `factory:escalate
 
 ## Quality workflow enrollment and maintenance
 
-Only an operator can promote a validated software-factory release or enroll a
-private organization repository. Validate the shared workflow on software-factory
+Only an operator can promote a validated software-factory release or enroll an
+organization repository. Validate the shared workflow on software-factory
 first. Repository creation alone never enables CI or registers a runner.
+Use standard GitHub-hosted Linux runners for public repositories. Only a
+verified private repository may register a local Docker runner. Keep public
+issue intake open and restrict pull request creation to collaborators.
 
 1. In a trusted factory checkout, use the full lowercase commit of the approved
    release containing `.github/workflows/shared-quality.yml`. On the target's
@@ -277,8 +280,8 @@ first. Repository creation alone never enables CI or registers a runner.
 - `$HERMES_HOME/runtime/software-factory/bin/factory` runs the Go commands.
 - `$HERMES_HOME/scripts/factory-scan.sh` and `daily-review-job.sh` use Bash to
   execute the installed Go binary directly. The first enabled job
-  checks `host_packages` in the installed marker and starts the Docker runner
-  watcher if necessary. See the [host setup guide](../../../docs/TOOLSET-INSTALL.md)
+  checks `host_packages` in the installed marker. The Docker runner watcher
+  serves private repositories only. See the [host setup guide](../../../docs/TOOLSET-INSTALL.md)
   for package selection and installation permissions.
 - `$HERMES_HOME/skills/software-factory/SKILL.md` — loaded by both jobs
 - repo `state/ledger.json`, `state/pending.json`, `logs/daily-report.json`, `runs/` — gitignored

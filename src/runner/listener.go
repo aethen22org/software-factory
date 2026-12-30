@@ -40,6 +40,10 @@ func (m manager) launch(ctx context.Context, lane string) (err error) {
 		label = project
 	}
 	body := map[string]any{"name": project, "runner_group_id": 1, "labels": []string{"self-hosted", "linux", "x64", label}, "work_folder": "_work"}
+	// Visibility may have changed while Docker was starting.
+	if err = m.requirePrivate(); err != nil {
+		return err
+	}
 	if err = m.request("POST", "/actions/runners/generate-jitconfig", body, &jit); err != nil {
 		return err
 	}

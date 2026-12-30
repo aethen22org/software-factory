@@ -34,9 +34,11 @@ func TestMergedProofRequiresOneFreshVerdict(t *testing.T) {
 	f.reviews = []row{}
 	f.inline = []row{}
 	check(true)
-	f.inline = []row{{"id": 1, "in_reply_to_id": 7, "created_at": at(1), "body": "reply"}}
+	f.inline = []row{post(author, 1, "reply")}
+	f.inline[0]["in_reply_to_id"] = 7
 	check(false)
-	f.inline = []row{{"id": 2, "body": "missing time"}}
+	f.inline = []row{post(author, 2, "missing time")}
+	delete(f.inline[0], "created_at")
 	check(false)
 	f.inline = []row{{"body": 1}}
 	check(false)

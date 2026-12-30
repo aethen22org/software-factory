@@ -79,7 +79,7 @@ func TestChangedReceiptGuards(t *testing.T) {
 		func(f *fixture) {
 			f.comments[2]["body"] = strings.Replace(str(f.comments[2]["body"]), "Attempt 1", "Attempt 2", 1)
 		},
-		func(f *fixture) { f.inline = []row{{"id": 102}} },
+		func(f *fixture) { f.inline = []row{post(author, 102, "inline")} },
 		func(f *fixture) { obj(obj(f.ledger[key]["review_runs"])["adversary"])["pr"] = 8 },
 	} {
 		f := changedPR(t)

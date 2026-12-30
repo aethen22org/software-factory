@@ -133,7 +133,8 @@ func TestVerdictProof(t *testing.T) {
 }
 func TestFindingsNeverCombined(t *testing.T) {
 	f := reviewed(t)
-	f.inline = []row{{"id": 322}, {"id": 323, "in_reply_to_id": 322}}
+	f.inline = []row{post(author, 322, "root"), post(author, 323, "reply")}
+	f.inline[1]["in_reply_to_id"] = 322
 	i := f.plan(toRecheck)
 	if !slices.Equal(i.threads, []string{"322"}) {
 		t.Fatal(i.threads)
@@ -143,7 +144,7 @@ func TestFindingsNeverCombined(t *testing.T) {
 	if !slices.Equal(i.threads, []string{"F1"}) {
 		t.Fatal(i.threads)
 	}
-	f.inline = []row{{"body": "missing id"}}
+	f.inline = []row{post(author, 0, "missing id")}
 	if f.makeIssue().plan(false) == nil {
 		t.Fatal("bad inline ID")
 	}
@@ -232,7 +233,7 @@ func TestMergeFailureHolds(t *testing.T) {
 		func(f *fixture) { f.pr["mergeStateStatus"] = "DIRTY" },
 		func(f *fixture) { f.pr["mergeable"] = "BLOCKED" },
 		func(f *fixture) { f.ledger[key]["ready_head"] = old },
-		func(f *fixture) { f.inline = []row{{"id": 42}} },
+		func(f *fixture) { f.inline = []row{post(author, 42, "inline")} },
 		func(f *fixture) { f.fail = "pr checks" },
 		func(f *fixture) { f.fail = "pr view" },
 		func(f *fixture) { f.fail = "repo view" },

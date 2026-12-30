@@ -229,8 +229,29 @@ func TestEndToEndOnce(t *testing.T) {
 		t.Fatal("idle one-shot accepted")
 	}
 	page[""] = strings.Replace(privateRepo, "true", "false", 1)
-	if err := m.preflight(t.Context()); err == nil {
+	if err := m.ready(t.Context()); err == nil {
 		t.Fatal("accepted public repo")
+	}
+}
+
+func TestPublicRepositoryNeverRegistersLocalRunner(t *testing.T) {
+	m, page := runnerFixture(t)
+	page[""] = strings.Replace(privateRepo, "true", "false", 1)
+	m.mode = "check"
+	if err := m.start(t.Context()); err != nil || page["commands"] != "" {
+		t.Fatal("public readiness must not use Docker", err)
+	}
+	m.mode = "watch"
+	if m.start(t.Context()) == nil || m.serve(t.Context()) == nil || page["commands"] != "" {
+		t.Fatal("public watcher was allowed to start or keep serving")
+	}
+	if m.launch(t.Context(), ciLane) == nil || page["registered"] != "" {
+		t.Fatal("registration allowed after a visibility change")
+	}
+	m.mode = "check"
+	page[""] = `{"full_name":"aethen22org/software-factory","permissions":{"admin":true}}`
+	if m.start(t.Context()) == nil {
+		t.Fatal("unverified visibility accepted")
 	}
 }
 

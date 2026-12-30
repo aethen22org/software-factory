@@ -264,6 +264,11 @@ func (i *issue) approvals() error {
 	if err != nil {
 		return errors.New("unreadable issue comments")
 	}
+	// Only the configured worker can set a bot timestamp or contribute
+	// evidence. Operator guidance and commands remain subject to membership.
+	i.comments = slices.DeleteFunc(i.comments, func(c row) bool {
+		return !authored(c, workerLogin(i.cfg)) && !i.human(c)
+	})
 	gates := i.gates()
 	last := latestBot(i.comments)
 	if i.needsEvents(gates) {

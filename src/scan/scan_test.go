@@ -78,6 +78,9 @@ func (f *fixture) invoke(args ...string) ([]byte, error) {
 	}
 	switch {
 	case strings.HasPrefix(call, "api orgs/org/teams/team/"):
+		if strings.HasSuffix(call, "/outside") {
+			return json.Marshal(row{"state": "pending"})
+		}
 		return json.Marshal(row{"state": f.member})
 	case call == "api repos/"+repo+"/issues/1":
 		return json.Marshal(f.item)
@@ -204,6 +207,7 @@ func TestApprovals(t *testing.T) {
 	f.fail = ""
 	f.labels(awaiting)
 	f.comments = append(f.comments, post("other", 11, "approve"), post(author, 12, "approve\n"+ping))
+	f.ledger[key] = row{"stage": "triage"}
 	f.member = "pending"
 	clear(f.members)
 	f.plan(none)
@@ -227,14 +231,6 @@ func TestTransitionAndCommands(t *testing.T) {
 	if !f.called("--add-label " + queued) {
 		t.Fatal(f.calls)
 	}
-	f.item["user"] = row{"login": "outsider"}
-	f.member = "pending"
-	f.plan(none)
-	if !f.called("--add-label " + waiting) {
-		t.Fatal(f.calls)
-	}
-	f.comments = []row{post(author, 2, "start")}
-	f.plan("kickoff->triage")
 	f.labels(specApproval)
 	f.comments = []row{post(author, 2, "go")}
 	f.plan(toCoding)

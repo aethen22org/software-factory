@@ -38,7 +38,7 @@ func (i *issue) lookup() error {
 	}
 	expected := number(obj(i.entry["landing"])["pr"])
 	for _, r := range prs {
-		if expected != 0 && number(r["number"]) != expected || r["headRefName"] != i.branch() {
+		if expected != 0 && number(r["number"]) != expected || r["headRefName"] != i.branch() || r["isCrossRepository"] == true {
 			continue
 		}
 		if !i.validPR(r) {
@@ -317,13 +317,10 @@ func (i *issue) evidence() error {
 	if p.reviews != nil && p.inline != nil {
 		return nil
 	}
-	root := fmt.Sprintf("repos/%s/pulls/%d", i.repo, p.num)
 	var err error
-	if p.inline, err = i.pages(root + "/comments"); err != nil {
-		return errors.New("unreadable PR threads")
-	}
-	if p.reviews, err = i.pages(root + "/reviews"); err != nil {
-		return errors.New("unreadable PR reports")
+	p.inline, p.reviews, err = i.reviewEvidence(i.repo, p.num)
+	if err != nil {
+		return err
 	}
 	required := map[string]bool{}
 	if err := inlineRoots(p.inline, required); err != nil {
@@ -348,9 +345,6 @@ func (i *issue) reviewFindings(required map[string]bool) error {
 	for _, raw := range i.pr.reviews {
 		if _, ok := raw["body"].(string); !ok {
 			return errors.New("unreadable PR body")
-		}
-		if !authored(raw, workerLogin(i.cfg)) {
-			continue
 		}
 		// Preserve declarations across revisions, but only one complete,
 		// current, authenticated report may retire them.

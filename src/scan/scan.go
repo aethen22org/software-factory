@@ -205,7 +205,9 @@ func (e *engine) scanRepo(repo string) {
 		if item.entry["landing"] != nil {
 			continue
 		}
-		if err = item.plan(false); err != nil {
+		if err = item.plan(false); errors.Is(err, errUnaccepted) {
+			continue
+		} else if err != nil {
 			e.problem(item.key + " " + err.Error())
 			continue
 		}

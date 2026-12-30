@@ -21,126 +21,128 @@ jobs:
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'schedule' && github.repository == 'aethen22org/software-factory' &&
        github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main')
-    runs-on: [self-hosted, linux, x64, factory-ci]
+    # Only an explicitly private caller can select the local Docker runner.
+    runs-on: &ci ${{ fromJSON(github.event.repository.private == true && '["self-hosted","linux","x64","factory-ci"]' || '["ubuntu-24.04"]') }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - &source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.FACTORY_EXPECTED_HEAD }}
+          path: source
           persist-credentials: false
-      - run: |
+      - &tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: aethen22org/software-factory
+          # job.workflow_sha pins the helper to this reusable workflow. Keep
+          # the JSON lookup until actionlint knows the new job properties.
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha || '0000000000000000000000000000000000000000' }}
+          path: factory
+          persist-credentials: false
+      - name: Validate workflow files
+        shell: &quality bash factory/docker/runner/quality.sh {0}
+        run: |
           actionlint -config-file "$FACTORY_ROOT/.github/actionlint.yaml"
           git ls-files -z -- '.github/workflows/*.yml' '.github/workflows/*.yaml' |
             xargs -0 zizmor --offline --no-config --no-ignores --strict-collection
 
   coverage:
     needs: lint-workflow
-    runs-on: [self-hosted, linux, x64, factory-ci]
+    runs-on: *ci
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.FACTORY_EXPECTED_HEAD }}
-          persist-credentials: false
-      - name: Build and verify the factory CLI for this revision
-        if: github.repository == 'aethen22org/software-factory'
-        run: |
-          go -C src run ./cmd/build
-          bin/factory version --check
+      - *source
+      - *tools
       - name: Run Python and Go tests for detected projects
-        env:
-          GIT_ALLOW_PROTOCOL: ${{ github.repository == 'aethen22org/software-factory' && 'file' || '' }}
-        run: '"$FACTORY_ROOT/bin/factory" quality-build "$RUNNER_TEMP/coverage"'
+        shell: *quality
+        run: |
+          if [[ "$FACTORY_ROOT" == . ]]; then
+            go -C src run ./cmd/build
+            bin/factory version --check
+            export GIT_ALLOW_PROTOCOL=file
+          fi
+          "$FACTORY_ROOT/bin/factory" quality-build "$FACTORY_REPORTS/coverage"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: factory-coverage
-          path: ${{ runner.temp }}/coverage
+          path: ${{ runner.temp }}/reports/coverage
           if-no-files-found: error
           retention-days: 1
 
   security:
     needs: lint-workflow
-    runs-on: [self-hosted, linux, x64, factory-ci]
+    runs-on: *ci
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.FACTORY_EXPECTED_HEAD }}
-          persist-credentials: false
-      - name: Build and verify the factory CLI for this revision
-        if: github.repository == 'aethen22org/software-factory'
-        run: |
-          go -C src run ./cmd/build
-          bin/factory version --check
+      - *source
+      - *tools
       - name: Scan tracked source, dependencies and infrastructure
+        shell: *quality
         run: |
+          if [[ "$FACTORY_ROOT" == . ]]; then
+            go -C src run ./cmd/build
+            bin/factory version --check
+          fi
           "$FACTORY_ROOT/bin/factory" quality-gate --repo-path . --head "$FACTORY_EXPECTED_HEAD" \
-            --only security --json-out "$RUNNER_TEMP/quality.json"
+            --only security --json-out "$FACTORY_REPORTS/quality.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: security-report
-          path: ${{ runner.temp }}/quality.json
+          path: ${{ runner.temp }}/reports/quality.json
           if-no-files-found: error
           retention-days: 1
 
   controls:
     needs: lint-workflow
-    runs-on: [self-hosted, linux, x64, factory-ci]
+    runs-on: *ci
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.FACTORY_EXPECTED_HEAD }}
-          persist-credentials: false
-      - name: Validate Terraform roots without a backend
+      - *source
+      - *tools
+      - name: Validate Terraform roots and the factory's positive and negative controls
+        shell: *quality
         run: |
           git ls-files -z -- '*terraform.lock.hcl' | while IFS= read -r -d '' lock; do
             folder=$(dirname "$lock")
             terraform -chdir="$folder" init -backend=false -input=false -lockfile=readonly
             terraform -chdir="$folder" validate
           done
-        shell: bash
-      - name: Build and verify the factory CLI for this revision
-        if: github.repository == 'aethen22org/software-factory'
-        run: |
+          [[ "$FACTORY_ROOT" == . ]] || exit 0
           go -C src run ./cmd/build
           bin/factory version --check
-      - name: Verify the factory's positive and negative controls
-        if: github.repository == 'aethen22org/software-factory'
-        run: |
           for suite in python go terraform iac; do
             python tests/quality_fixtures.py "$suite"
           done
 
   sonar:
     needs: coverage
-    runs-on: [self-hosted, linux, x64, factory-sonar]
+    runs-on: ${{ fromJSON(github.event.repository.private == true && '["self-hosted","linux","x64","factory-sonar"]' || '["ubuntu-24.04"]') }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.FACTORY_EXPECTED_HEAD }}
-          persist-credentials: false
+      - *source
+      - *tools
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: factory-coverage
-          path: ${{ runner.temp }}/coverage
+          path: ${{ runner.temp }}/reports/coverage
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         if: inputs.native-coverage != ''
         with:
           name: ${{ inputs.native-coverage }}
-          path: ${{ runner.temp }}/native
-      - name: Build and verify the factory CLI for this revision
-        if: github.repository == 'aethen22org/software-factory'
+          path: ${{ runner.temp }}/reports/native
+      - name: Verify overall Sonar measurements
+        shell: bash factory/docker/runner/quality.sh {0} sonar
         run: |
-          go -C src run ./cmd/build
-          bin/factory version --check
-      - run: '"$FACTORY_ROOT/bin/factory" quality-sonar'
-        env:
-          FACTORY_COVERAGE_DIR: ${{ runner.temp }}/coverage
-          FACTORY_NATIVE_REPORTS: ${{ runner.temp }}/native
-          FACTORY_SONAR_REPORT: ${{ runner.temp }}/sonar.json
+          if [[ "$FACTORY_ROOT" == . ]]; then
+            go -C src run ./cmd/build
+            bin/factory version --check
+          fi
+          export FACTORY_COVERAGE_DIR="$FACTORY_REPORTS/coverage"
+          export FACTORY_NATIVE_REPORTS="$FACTORY_REPORTS/native"
+          export FACTORY_SONAR_REPORT="$FACTORY_REPORTS/sonar.json"
+          "$FACTORY_ROOT/bin/factory" quality-sonar
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: sonar-report
-          path: ${{ runner.temp }}/sonar.json
+          path: ${{ runner.temp }}/reports/sonar.json
           if-no-files-found: error
           retention-days: 1
 
@@ -152,7 +154,7 @@ jobs:
          github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main')
       )
     needs: [lint-workflow, coverage, security, controls, sonar]
-    runs-on: [self-hosted, linux, x64, factory-ci]
+    runs-on: *ci
     steps:
       - name: Require all five checks on this revision
         env:

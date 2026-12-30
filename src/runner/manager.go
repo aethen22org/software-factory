@@ -98,7 +98,7 @@ func Run(cfg config.Config, args []string) error {
 
 func (m manager) start(ctx context.Context) error {
 	if m.mode == "check" {
-		return m.preflight(ctx)
+		return m.ready(ctx)
 	}
 	var wait time.Duration
 	if m.mode == "factory" {
@@ -108,7 +108,10 @@ func (m manager) start(ctx context.Context) error {
 		if !m.active() {
 			return nil
 		}
-		if err := m.preflight(ctx); err != nil {
+		if err := m.ready(ctx); err != nil {
+			if m.mode == "factory" && errors.Is(err, errHosted) {
+				return nil
+			}
 			return err
 		}
 		if m.mode == "smoke" {
@@ -178,21 +181,41 @@ func (m manager) compose() []string {
 	return []string{"compose", "-f", composeFile(m.cfg, m.mode == "factory")}
 }
 
-func (m manager) preflight(ctx context.Context) error {
+var errHosted = errors.New("public repository uses GitHub-hosted CI")
+
+func (m manager) requirePrivate() error {
 	var info struct {
 		Name        string `json:"full_name"`
-		Private     bool
+		Private     *bool
 		Permissions struct{ Admin bool }
 	}
 	if err := m.get("", &info); err != nil {
+		return err
+	}
+	if !strings.EqualFold(info.Name, m.repo) || info.Private == nil || !info.Permissions.Admin {
+		return errors.New("cannot verify repository visibility and admin access")
+	}
+	if !*info.Private {
+		return errHosted
+	}
+	return nil
+}
+
+func (m manager) ready(ctx context.Context) error {
+	err := m.requirePrivate()
+	if err != nil && (m.mode != "check" || !errors.Is(err, errHosted)) {
 		return err
 	}
 	var permissions struct{ Enabled bool }
 	if err := m.get("/actions/permissions", &permissions); err != nil {
 		return err
 	}
-	if !strings.EqualFold(info.Name, m.repo) || !info.Private || !info.Permissions.Admin || !permissions.Enabled {
-		return errors.New("expected private repository with Actions enabled and admin access")
+	if !permissions.Enabled {
+		return errors.New("expected Actions enabled")
+	}
+	if errors.Is(err, errHosted) {
+		fmt.Println("GitHub-hosted CI:", m.repo, "local runner disabled")
+		return nil
 	}
 	if err := m.get("/actions/runners?per_page=1", &struct{}{}); err != nil {
 		return err
@@ -215,6 +238,9 @@ func (m manager) preflight(ctx context.Context) error {
 
 func (m manager) serve(ctx context.Context) error {
 	for m.active() {
+		if err := m.requirePrivate(); err != nil {
+			return err
+		}
 		lane, err := m.queuedLane(m.lane)
 		if err != nil || !m.active() {
 			return err

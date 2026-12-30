@@ -11,19 +11,45 @@ import (
 	"software-factory/config"
 )
 
+// The live review gate and post-merge cleanup use the same trust boundary.
+// Only worker reports can supply verdicts. Operators may also raise inline findings.
+func (e *engine) reviewEvidence(repo string, pr int) ([]row, []row, error) {
+	base := fmt.Sprintf("repos/%s/pulls/%d", repo, pr)
+	inline, err := e.pages(base + "/comments")
+	if err != nil {
+		return nil, nil, errors.New("unreadable PR threads")
+	}
+	reviews, err := e.pages(base + "/reviews")
+	if err != nil {
+		return nil, nil, errors.New("unreadable PR reports")
+	}
+	worker := workerLogin(e.cfg)
+	ignored := map[int]bool{}
+	for _, c := range inline {
+		login := field(c["user"], "login")
+		if login == "" || number(c["id"]) < 1 {
+			return nil, nil, errors.New("unattributed inline finding")
+		}
+		if !authored(c, worker) && !e.operator(login) {
+			ignored[number(c["id"])] = true
+		}
+	}
+	// A maintainer can reply to public feedback without adopting that thread.
+	inline = slices.DeleteFunc(inline, func(c row) bool {
+		return ignored[number(c["id"])] || ignored[number(c["in_reply_to_id"])]
+	})
+	reviews = slices.DeleteFunc(reviews, func(r row) bool { return !authored(r, worker) })
+	return inline, reviews, nil
+}
+
 // Reviewed verifies evidence for a merged tip without touching labels or the
 // ledger. A missing branch does not invalidate a report on the merged PR.
 func Reviewed(cfg config.Config, repo string, pr int, tip string, gh func(...string) ([]byte, error)) error {
 	if !issueKey.MatchString(repo+"#1") || pr < 1 || !validOID(tip) {
 		return errors.New("invalid PR identity")
 	}
-	e := engine{gh: gh}
-	base := fmt.Sprintf("repos/%s/pulls/%d", repo, pr)
-	inline, err := e.pages(base + "/comments")
-	if err != nil {
-		return err
-	}
-	reviews, err := e.pages(base + "/reviews")
+	e := engine{cfg: cfg, gh: gh, members: map[string]bool{}}
+	inline, reviews, err := e.reviewEvidence(repo, pr)
 	if err != nil {
 		return err
 	}
@@ -44,11 +70,7 @@ func Reviewed(cfg config.Config, repo string, pr int, tip string, gh func(...str
 func inlineRoots(inline []row, ids map[string]bool) error {
 	for _, r := range inline {
 		if r["in_reply_to_id"] == nil {
-			id := number(r["id"])
-			if id < 1 {
-				return errors.New("unattributed inline finding")
-			}
-			ids[strconv.Itoa(id)] = true
+			ids[strconv.Itoa(number(r["id"]))] = true
 		}
 	}
 	for _, r := range inline {
