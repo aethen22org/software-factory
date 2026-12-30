@@ -281,22 +281,37 @@ func (report *daily) issues(w io.Writer, items map[itemStage]counts, errs map[st
 	}
 }
 
+// A failed dispatch has no worker evidence. The tick already counts the failure.
+func (e event) dispatchError(errs map[string]counts, configured map[string]any) {
+	if e.Status != "fail" {
+		return
+	}
+	stage := cmp.Or(progress.Sanitize(e.Stage, 64), e.Kind)
+	msg := e.Kind + " failed"
+	if detail := progress.Sanitize(e.Error, 1000); detail != "" {
+		msg += ": " + detail
+	}
+	increment(errs, msg, evidence(stage, nil, configured[stage]))
+}
+
 func (report *daily) summarize(cfg config.Config, w io.Writer, events, recent []event) {
 	index := measurements(events)
 	configured := section(cfg, "stage_skills")
 	items, errs := map[itemStage]counts{}, map[string]counts{}
 	var proposals []event
-	actionable, tickErrors := 0, 0
+	actionable := 0
 	for _, e := range recent {
 		switch e.Kind {
 		case "proposal":
 			proposals = append(proposals, e)
 		case "tick":
 			report.Ticks++
-			tickErrors += e.Errors
+			report.TickErrors += e.Errors
 			if e.Actionable != nil && e.Actionable != false && e.Actionable != 0.0 {
 				actionable++
 			}
+		case "spawn", "merge":
+			e.dispatchError(errs, configured)
 		case "stage":
 			report.Stages++
 			stage := cmp.Or(e.Stage, "unknown")
@@ -312,7 +327,7 @@ func (report *daily) summarize(cfg config.Config, w io.Writer, events, recent []
 			}
 		}
 	}
-	fmt.Fprintf(w, "WINDOW hours=%d events=%d ticks=%d stages=%d\nticks actionable=%d tick_errors=%d\n", report.Hours, len(recent), report.Ticks, report.Stages, actionable, tickErrors)
+	fmt.Fprintf(w, "WINDOW hours=%d events=%d ticks=%d stages=%d\nticks actionable=%d tick_errors=%d\n", report.Hours, len(recent), report.Ticks, report.Stages, actionable, report.TickErrors)
 	for _, stage := range keys(report.Health) {
 		report.Health[stage].print(w, stage)
 	}

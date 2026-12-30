@@ -51,6 +51,9 @@ func cron(c config.Config, name string) error {
 	if err := runner.Touch(c, script); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}
+	if err := install.ReconcileSkills(c); err != nil {
+		return fmt.Errorf("managed skill check: %w", err)
+	}
 	if name == dailyJob {
 		return os.Setenv("FACTORY_DAILY", "1")
 	}

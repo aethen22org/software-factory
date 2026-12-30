@@ -36,10 +36,20 @@ reported and retried on a later scan.
 The owner manages both schedules in Hermes. Sync compares the reviewed definitions
 with live settings and never registers, enables or changes a job.
 
+After the initial sync, protect each managed skill in the active Hermes profile.
+Repeat for new skill directories added to `sync_surface`. The lock blocks agent
+edits while preserving reads and repository updates.
+
+```powershell
+foreach ($name in 'software-factory','factory-triage','factory-spec','factory-coding','factory-review','factory-adversary','strata-first') {
+    hermes curator lock $name
+}
+```
+
 - [Tick](../runtime/cron-tick.yaml) runs every minute on `strata-local` while the
   gateway is running. It never cleans worktrees or branches.
 - [Daily review](../runtime/cron-daily-review.yaml) is defined for 09:00 on
-  `strata-local` and ships paused. Preview `bin/factory daily-review --cleanup dry`
+  `strata-local`. Both definitions expect enabled jobs. Preview `bin/factory daily-review --cleanup dry`
   from the control plane before enabling cleanup. Check the proposed items,
   branches and paths. The scheduled entry point `daily-review-job.sh` starts the Go CLI, which sets
   `FACTORY_DAILY=1` only in the daily process. Keep that variable out of the

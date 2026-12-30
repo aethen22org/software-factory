@@ -52,16 +52,17 @@ func readJSON(gh command, target any, args ...string) bool {
 }
 
 type daily struct {
-	Hours   int                     `json:"window_hours"`
-	Ticks   int                     `json:"ticks"`
-	Stages  int                     `json:"stages"`
-	Health  map[string]*stageHealth `json:"health"`
-	Stalled []string                `json:"stalled"`
-	Stalls  []stall                 `json:"stall_evidence"`
-	Errors  []failure               `json:"top_errors"`
-	CI      ciReport                `json:"main_ci"`
-	Drift   driftReport             `json:"drift"`
-	Labels  labelReport             `json:"label_bootstrap"`
+	Hours      int                     `json:"window_hours"`
+	Ticks      int                     `json:"ticks"`
+	TickErrors int                     `json:"tick_errors"`
+	Stages     int                     `json:"stages"`
+	Health     map[string]*stageHealth `json:"health"`
+	Stalled    []string                `json:"stalled"`
+	Stalls     []stall                 `json:"stall_evidence"`
+	Errors     []failure               `json:"top_errors"`
+	CI         ciReport                `json:"main_ci"`
+	Drift      driftReport             `json:"drift"`
+	Labels     labelReport             `json:"label_bootstrap"`
 }
 
 func cleanupMode(cfg config.Config, requested string) (string, error) {
