@@ -154,7 +154,7 @@ cleanup_mode: apply
 
 # SHA256 of .github/workflows/quality.yml as stored in Git. Enroll one validated repo at a time.
 ci_repositories:
-  aethen22org/software-factory: "9ed4fef7ff5004482946c5ad2cb0c3eb80ccf99984675e06e502edd786369f8f"
+  aethen22org/software-factory: "7a04308008fcabb1cabbc231e19038732690a7dc96e7008d858ed34c21fd234c"
 
 # Enrolled repos run tools in CI. The others still require the local quality receipt.
 quality:
@@ -177,8 +177,8 @@ quality:
     go: [sonar, semgrep, golangci, govulncheck, osv]
     terraform: [sonar, tflint, checkov, trivy]
     dockerfile: [sonar, semgrep, checkov, trivy]
-    shell: [semgrep, checkov, trivy]
-    yaml: [sonar, semgrep, checkov, trivy]
+    shell: [semgrep]
+    yaml: [sonar, semgrep, checkov]
   tool_versions:
     go: 1.27.5
     sonar-scanner: 8.5.0.16571

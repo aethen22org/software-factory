@@ -9,7 +9,15 @@ Every language present in the tracked tree must pass on the pushed SHA, not only
 | Kotlin with Gradle | Semgrep | OSV on Gradle locks | JaCoCo or Kover XML, 80% |
 | Go modules | Semgrep, golangci-lint (gosec, govet, staticcheck) | OSV and govulncheck | Go statement coverage, 80% per module |
 | Terraform | TFLint with AWS, Checkov, Trivy config | Trivy filesystem and plan JSON, Checkov plan | exempt |
-| Dockerfile, shell, YAML | Semgrep, Checkov and Trivy for supported IaC | Trivy filesystem | exempt |
+| Dockerfile | Semgrep, Checkov, Trivy config | Trivy filesystem | exempt |
+| Shell | Semgrep Bash security rules | — | exempt |
+| YAML | Semgrep, Sonar and Checkov for recognized frameworks | — | exempt |
+
+Checkov must report an actual GitHub Actions check for every tracked workflow.
+A YAML tree with no recognized Checkov target blocks the gate. When a tree
+contains Dockerfiles or Terraform, Trivy scans the entire tree, including
+any supported YAML infrastructure it detects. Trivy 0.77.0 has no built-in
+GitHub Actions analyzer. Neither Checkov nor Trivy analyzes shell scripts.
 
 IaC has no Sonar coverage metric. Shell uses the pinned shell rules rather than claiming a Sonar language analyzer. Pin Terraform providers and module versions in source; plan checks do not constitute an advisory database for every provider. Use the clean `tests/fixtures/terraform` with the locked AWS provider and `sonar.terraform.provider.aws.version=5.100.0`. Only validation is required; do not apply it. Deliberate negative tests are materialized as source in throwaway repositories only.
 

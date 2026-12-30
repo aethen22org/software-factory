@@ -15,6 +15,33 @@ from tests.quality_fixtures import expect
 
 
 class CanaryEvidenceTest(unittest.TestCase):
+    def test_shell_and_yaml_evidence_is_scanner_specific(self):
+        self.assertEqual(CFG['tools']['shell'], ['semgrep'])
+        self.assertEqual(set(CFG['tools']['yaml']), {'semgrep', 'checkov', 'sonar'})
+        for language in ('dockerfile', 'terraform'):
+            self.assertTrue({'checkov', 'trivy'} <= set(CFG['tools'][language]))
+        files = ['build.sh', 'project.yaml', 'deployment.yml']
+        semgrep = {'paths': {'scanned': ['build.sh', 'project.yaml']}}
+        self.assertEqual(tools.inspected('semgrep', ROOT, files, semgrep, ''), {'shell', 'yaml'})
+        def result(kind, target):
+            return dict(Type=kind, Target=target, Misconfigurations=[{'ID': 'A', 'Status': 'PASS'}])
+        trivy = {'Results': [result('shell', 'build.sh'), result('yaml', 'project.yaml')]}
+        self.assertEqual(tools.inspected('trivy', ROOT, files, trivy, ''), set())
+        trivy['Results'].append(result('kubernetes', 'deployment.yml'))
+        self.assertEqual(tools.inspected('trivy', ROOT, files, trivy, ''), {'yaml'})
+
+    def test_checkov_requires_real_checks_for_each_tracked_workflow(self):
+        def result(kind, target):
+            check = {'check_id': 'A', 'file_path': '/' + target}
+            return dict(check_type=kind, results={'passed_checks': [check], 'failed_checks': []})
+        paths = ['.github/workflows/build.yml', '.github/workflows/deploy.yaml', 'app.yaml']
+        data = [result('kubernetes', 'app.yaml'), result('github_actions', paths[0])]
+        for missing in (result('github_actions', 'app.yaml'), result('yaml', paths[1])):
+            with self.assertRaisesRegex(RuntimeError, 'GitHub Actions workflow'):
+                tools.inspected('checkov', ROOT, paths, data + [missing], '')
+        data.append(result('github_actions', paths[1]))
+        self.assertEqual(tools.inspected('checkov', ROOT, paths, data, ''), {'yaml'})
+
     def test_python_canary_needs_the_expected_advisory_from_both_scanners(self):
         findings = [dict(tool=tool, path='requirements.txt', rule='PYSEC-2018-28', exception=None)
                     for tool in ('osv', 'pip-audit')]
@@ -51,6 +78,12 @@ class CanaryEvidenceTest(unittest.TestCase):
         self.assertIn('--show-stats=false', argv)
         self.assertEqual(folder, ROOT / 'pkg')
         self.assertIn('relative-path-mode: wd', tools.lint_config('golangci').read_text())
+
+    def test_semgrep_explicitly_scans_go_fixtures_and_still_scans_tree(self):
+        target = 'tests/fixtures/go_module/clamp.go'
+        with mock.patch.object(tools, 'semgrep_rules', return_value=[]):
+            (argv, _, _), = tools.commands('semgrep', ROOT, [target, 'app.go'], None, CFG['tool_versions'])
+        self.assertEqual(argv[argv.index('--') + 1:], ['.', target])
 
     def test_govulncheck_unreachable_database_probe_is_blocked(self):
         error = 'creating client: unrecognized vulndb format; see https://go.dev/security/vuln/database'

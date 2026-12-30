@@ -155,6 +155,20 @@ class SonarGateTest(unittest.TestCase):
         """Server plus the transport patch: callers must use it inside `with patch:`."""
         return mock.patch.object(sonar.http.client, 'HTTPConnection', state.connection)
 
+    def test_disposable_sonar_report_keeps_locations_without_source_or_credentials(self):
+        server = mock.Mock()
+        issue = {'rule': 'python:S1234', 'component': 'project:scripts/a.py', 'line': 12,
+                 'message': 'sensitive snippet', 'author': 'private'}
+        server.api.side_effect = [{'issues': [issue], 'paging': {'total': 2}}] * 2
+        path = Path(self.tmp) / 'sonar.json'
+        sonar.write_report(server, 'project', 'head', {'status': 'ERROR', 'conditions': []}, path)
+        report = json.loads(path.read_text())
+        self.assertEqual(report['head'], 'head')
+        self.assertEqual(report['status'], 'ERROR')
+        self.assertEqual(report['issues'], [{'rule': 'python:S1234', 'path': 'scripts/a.py',
+                                            'line': 12, 'impacts': []}] * 2)
+        self.assertEqual(server.api.call_args.kwargs['p'], 2)
+
     def test_conditions_name_every_metric(self):
         rules = sonar.conditions(CFG, True)
         self.assertEqual(rules['violations'], ('GT', 0))

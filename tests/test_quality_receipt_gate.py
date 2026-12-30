@@ -283,7 +283,7 @@ class ReceiptGateTest(Harness):
     def test_shell_and_empty_tree_round_trip_readiness_and_landing(self):
         for paths, lines in [([], ['Languages: none', 'Coverage: none', 'Tools: none']),
                              (['run.sh'], ['Languages: shell', 'Coverage: shell=exempt',
-                                           'Tools: semgrep=local(0),checkov=local(0),trivy=local(0)'])]:
+                                           'Tools: semgrep=local(0)'])]:
             self.tree['tree'] = [{'path': p, 'type': 'blob'} for p in paths]
             self.files.update(files=[{'path': p} for p in paths], changedFiles=len(paths))
             body = BODY.splitlines()

@@ -7,7 +7,7 @@ from quality_policy import EXTENSIONS
 FRAMEWORKS = {'terraform': 'terraform', 'dockerfile': 'dockerfile', 'kubernetes': 'yaml',
               'openshift': 'yaml', 'github_actions': 'yaml', 'serverless': 'yaml',
               'cloudformation': 'yaml', 'azurearm': 'yaml', 'azure-arm': 'yaml', 'azure_resource_manager': 'yaml',
-              'ansible': 'yaml', 'yaml': 'yaml', 'shell': 'shell', 'bash': 'shell'}
+              'ansible': 'yaml', 'helm': 'yaml', 'kustomize': 'yaml', 'argo_workflows': 'yaml'}
 PLANS = ('plan.json', 'tfplan.json', 'terraform-plan.json')
 LOCKS = {'python': ('pipfile.lock', 'poetry.lock', 'pdm.lock', 'uv.lock', 'pylock.toml'),
          'javascript': ('package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock'),
@@ -125,6 +125,12 @@ def inspected(tool, root, files, data, manifest):
                 langs.add('python')
     elif tool in ('checkov', 'trivy'):
         plan_type = 'terraform_plan' if tool == 'checkov' else 'terraformplan'
+        # A Kubernetes result cannot prove CI workflow coverage. The pinned
+        # Checkov runner reports github_actions paths for individual checks.
+        workflows = set()
+        if tool == 'checkov' and not manifest:
+            workflows = {p for p in files if Path(p).parent.as_posix() == '.github/workflows'
+                         and _language(p) == 'yaml'}
         found = False
         for kind, raw in _iac_targets(tool, data):
             path = _tracked(root, raw, files)
@@ -136,6 +142,10 @@ def inspected(tool, root, files, data, manifest):
                     path = _tracked(root, data['ArtifactName'], files)
                 if kind == plan_type and (path == manifest or raw.lstrip('/') == Path(manifest).name):
                     found = True
+            elif kind == 'github_actions':
+                if path in workflows:
+                    workflows.remove(path)
+                    langs.add('yaml')
             elif path and kind in FRAMEWORKS and FRAMEWORKS[kind] == _language(path):
                 langs.add(FRAMEWORKS[kind])
             elif (tool == 'trivy' and kind == 'terraform'
@@ -144,6 +154,8 @@ def inspected(tool, root, files, data, manifest):
                 langs.add('terraform')
         if manifest and not found:
             raise RuntimeError(f'{tool} did not inspect the requested plan')
+        if workflows:
+            raise RuntimeError('Checkov did not inspect every tracked GitHub Actions workflow')
     elif tool in ('golangci', 'govulncheck') and Path(manifest).name == 'go.mod':
         langs.add('go')
     elif tool == 'tflint':

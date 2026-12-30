@@ -54,7 +54,9 @@ The CI runner has four CPUs and a 6 GiB limit. The Sonar lane adds a disposable
 service port is published. It rotates the fresh instance's initial password
 before analyzing code. No repository Sonar token, host checkout, Docker socket
 or Hermes profile is mounted. Jobs fetch public scanner databases and packages.
-Coverage and security artifacts have a one-day retention period.
+Coverage, security and Sonar artifacts have a one-day retention period.
+Download `sonar-report` for the failed conditions, rule IDs and source
+locations after the disposable server has been removed.
 
 The launcher verifies active runs and head revisions before registration.
 Repository-level runner labels select a machine. They do not isolate workflows.

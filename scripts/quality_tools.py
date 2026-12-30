@@ -203,8 +203,11 @@ def commands(tool, root, files, run, pins):
         raise RuntimeError('untrusted suppression policy in the analyzed tree')
     plans = [p for p in files if Path(p).name.lower() in PLANS]
     if tool == 'semgrep':
+        # Semgrep skips test directories by default, even with --no-git-ignore.
+        # Name the Go sources explicitly so fixture-only modules are scanned.
+        test_go = [p for p in files if p.endswith('.go') and {'test', 'tests'}.intersection(Path(p).parts)]
         yield ['semgrep', 'scan', *semgrep_rules(run, pins['semgrep-rules']), '--metrics=off', '--json',
-               '--disable-nosem', '--no-git-ignore', '--strict', '.'], root, ''
+               '--disable-nosem', '--no-git-ignore', '--strict', '--', '.', *test_go], root, ''
     elif tool == 'bandit':
         yield ['bandit', '-q', '--ignore-nosec', '-r', '-f', 'json',
                'scripts' if (root / 'scripts').is_dir() else '.'], root, ''

@@ -102,7 +102,8 @@ def register(project, label):
 def listen(compose, lane, jit, smoke):
     # The listener consumes and clears ACTIONS_RUNNER_INPUT_* before spawning
     # the worker. Never put JIT credentials in argv, Docker config or host files.
-    command = "read -r ACTIONS_RUNNER_INPUT_JITCONFIG; export ACTIONS_RUNNER_INPUT_JITCONFIG; "
+    command = "unset ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT; "
+    command += "read -r ACTIONS_RUNNER_INPUT_JITCONFIG; export ACTIONS_RUNNER_INPUT_JITCONFIG; "
     if lane == "factory-sonar":
         # Fresh, private Community Build only. quality_sonar.bootstrap immediately
         # replaces this factory default with a random password and mints a token.
@@ -177,7 +178,7 @@ def main():
                 launch(lane, pin)
             if args.once:
                 return
-            time.sleep(10)
+            time.sleep(30 if not lane else 2)
 
 
 if __name__ == "__main__":

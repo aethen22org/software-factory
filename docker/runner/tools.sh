@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Install only the pinned Linux/amd64 CI tools. Run while building the image.
 set -euo pipefail
-cd "$(mktemp -d)"
-trap 'rm -rf -- "$PWD"' EXIT
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
 
 download() {
   curl -fsSL --retry 3 "$1" -o "$2"

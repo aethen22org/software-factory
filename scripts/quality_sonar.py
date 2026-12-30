@@ -302,9 +302,27 @@ def delta_kind(repo, base, head):
     return 'iac' if languages and languages <= IAC else 'code'
 
 
+def write_report(server, project, sha, status, path):
+    """Keep actionable locations after the disposable server is removed."""
+    issues = []
+    for page in range(1, MAX_TREE_PAGES + 1):
+        data = server.api('issues/search', components=project, resolved='false', ps=500, p=page)
+        for row in data['issues']:
+            issues.append({'rule': row['rule'], 'path': row['component'].removeprefix(project + ':'),
+                           'line': row.get('line'), 'impacts': row.get('impacts', [])})
+        if len(issues) == data['paging']['total']:
+            break
+    else:
+        raise RuntimeError('incomplete Sonar issue list')
+    report = {'head': sha, 'status': status['status'], 'conditions': status['conditions'], 'issues': issues}
+    Path(path).write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+
+
 def execute(server, token, root, sha, project, rules, options, languages, tracked, delta):
     task_id = scan(server, token, root, sha, project, options)
     analysis_id, status = server.result(task_id, project)
+    if report := os.environ.get('FACTORY_SONAR_REPORT'):
+        write_report(server, project, sha, status, report)
     if not status_result(status, rules):
         for row in status.get('conditions', []):
             metric = row.get('metricKey')

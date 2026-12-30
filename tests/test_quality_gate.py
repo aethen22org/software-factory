@@ -81,22 +81,15 @@ class PolicyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"invalid quality\.Coverage"):
             policy.validate_evidence(lines, {'python', 'go'}, CFG, {'sonar'})
 
-    def test_shell_only_receipt_omits_sonar(self):
-        """A shell tree has no Sonar analyzer: no KeyError, and a sonar entry is invalid."""
+    def test_shell_receipt_requires_only_real_shell_analysis(self):
         lines = ['Factory quality: ok N=' + 'a' * 40, 'Factory head: ' + 'a' * 40,
                  'Languages: shell', 'Coverage: none',
-                 'Tools: semgrep=local(0),checkov=local(0),trivy=local(0)', 'Exceptions: 0']
-        self.assertEqual(policy.validate_evidence(lines, {'shell'}, CFG, set())['tools'], 3)
-        with self.assertRaisesRegex(ValueError, 'Tools'):
-            policy.validate_evidence(['Factory quality: ok N=' + 'a' * 40, 'Factory head: ' + 'a' * 40,
-                                      'Languages: shell', 'Coverage: none',
-                                      'Tools: semgrep=local(0),checkov=local(0),trivy=local(0),sonar=local(0)',
-                                      'Exceptions: 0'], {'shell'}, CFG, set())
-        with self.assertRaisesRegex(ValueError, 'Tools'):
-            policy.validate_evidence(['Factory quality: ok N=' + 'a' * 40, 'Factory head: ' + 'a' * 40,
-                                      'Languages: shell', 'Coverage: none', 'Tools: semgrep=local(0),'
-                                      'checkov=local(0),trivy=local(0),sonar=ci', 'Exceptions: 0'],
-                                     {'shell'}, CFG, {'sonar'})
+                 'Tools: semgrep=local(0)', 'Exceptions: 0']
+        self.assertEqual(policy.validate_evidence(lines, {'shell'}, CFG, set())['tools'], 1)
+        for invalid in ('none', 'semgrep=local(0),checkov=local(0)', 'semgrep=local(0),trivy=local(0)',
+                        'semgrep=local(0),sonar=local(0)', 'semgrep=local(0),sonar=ci'):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'Tools'):
+                policy.validate_evidence(lines[:4] + ['Tools: ' + invalid, lines[5]], {'shell'}, CFG, {'sonar'})
 
     def test_empty_language_receipt_round_trips(self):
         lines = ['Factory quality: ok N=' + 'a' * 40, 'Factory head: ' + 'a' * 40,
