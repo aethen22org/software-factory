@@ -996,14 +996,19 @@ def scan_issues(cfg, repos, led):
                     pass  # Keep the lock and evidence, never launch another attempt.
                 elif dead:
                     finished = run_finished(entry)
-                    delivered = finished and stage_delivered(cfg, repo, num, stage, labels, entry)
+                    if stage == "coding" and _ci_enrolled(cfg, repo):
+                        # The worker may die after publishing the exact receipt but before
+                        # writing its footer. An unreadable delivery authorizes neither action.
+                        delivered = _coding_delivery(cfg, repo, num, entry, comments)
+                    else:
+                        delivered = finished and stage_delivered(cfg, repo, num, stage, labels, entry)
                     if entry.get("head_rewrite"):
                         _escalate_rewrite(key, entry, f"factory:working-{stage}")
                         action = "none"  # never adopt a rewritten baseline, even on retry
                     elif delivered:
                         action = f"collect-{stage}"
                         _capture_rerun_proof(entry, stage, repo, num, labels)
-                    else:
+                    elif delivered is False:
                         prefix = "empty" if finished else "orphan"
                         action = f"{prefix}-{stage}->respawn"
                 elif (probed and not any(st == PROBE_ALIVE for _, (st, _) in probed)
@@ -1073,6 +1078,11 @@ def scan_issues(cfg, repos, led):
                         entry["rerun_attempt"] = next_attempt(entry, _rstage)
                         led[key] = entry
 
+            # The first review is qualified in _review_gate. Recheck later dispatches
+            # and retries too: a new workflow attempt can invalidate a previous pass.
+            if (action != "coding-delivered->review" and not action.startswith("collect-")
+                    and not _review_dispatch_allowed(cfg, repo, num, entry, snapshot, comments, action)):
+                action = "none"
             # A waiting or blocked CI run is visible without dispatching a worker.
             display = snapshot.get("observed_handoff", action) if action == "none" else action
             lines.append(f"{key} {phase} {display}")
@@ -1674,7 +1684,7 @@ def stage_delivered(cfg, repo, num, stage, labels, entry, *, review_comments=Non
                 return True
         return False
     if stage == "coding":
-        if "quality" in cfg:
+        if "quality" in cfg or _ci_enrolled(cfg, repo):
             comments = issue_comments if strict else _UNREAD
             delivery = _coding_delivery(cfg, repo, num, entry, comments)
             return not strict if delivery is None else bool(delivery)
@@ -2282,7 +2292,7 @@ def rerun_delivered(cfg, repo, num, stage, labels, entry, comments=_UNREAD):
                 return True
         return False
     if stage == "coding":
-        if "quality" in cfg:
+        if "quality" in cfg or _ci_enrolled(cfg, repo):
             proof = entry.get("rerun_proof") or {}
             signal = entry.get("rerun_signal_id")
             attempt = entry.get("rerun_attempt")
@@ -2886,6 +2896,13 @@ def pr_checks(cfg, repo, pr, passed_jobs=None):
     return True, "pass"
 
 
+def _ci_enrolled(cfg, repo):
+    try:
+        return factory_config.ci_workflow_pin(cfg, repo) is not None
+    except ValueError:
+        return True  # Never fall back to local evidence on invalid CI configuration.
+
+
 def _coding_delivery(cfg, repo, num, entry, comments):
     """An existing branch is not delivery. Return the qualified tip, False or unreadable."""
     snapshot = {}
@@ -2899,12 +2916,12 @@ def _coding_delivery(cfg, repo, num, entry, comments):
     head = snapshot["headRefOid"]
     # CI belongs to the published commit. Collect its coding worker independently,
     # even if a runner is offline. The review handoff rechecks CI before launch.
-    try:
-        if factory_config.ci_workflow_pin(cfg, repo) is not None:
+    if _ci_enrolled(cfg, repo):
+        try:
             _quality_receipt(cfg, entry, pr, head, comments, ci=True)
             return head
-    except ValueError as exc:
-        return None if "unreadable" in str(exc) else False
+        except ValueError as exc:
+            return None if "unreadable" in str(exc) else False
     error = _quality_check(cfg, repo, num, entry, pr, head, comments, "coding")
     if not isinstance(comments, list) or "unreadable" in error:
         return None
@@ -3265,6 +3282,28 @@ def ready_to_merge(cfg, repo, num, labels, entry, pr=None, threads=None, *, revi
     return True, True, f"pr={pr} MERGEABLE/CLEAN open threads=0"
 
 
+def _review_dispatch_allowed(cfg, repo, num, entry, snapshot, comments, action):
+    """Qualify the live PR before starting a review worker, including a retry."""
+    stage = stage_from_action(action)
+    if stage not in ("review", "adversary", "review-recheck"):
+        return True
+    first = action == "coding-delivered->review"
+    if not _ci_enrolled(cfg, repo) and not (first and "quality" in cfg):
+        return True
+    pr = snapshot.get("number")
+    if not pr:
+        ok, pr, _ = pr_for_issue(cfg, repo, num, entry, snapshot)
+        if not ok:
+            snapshot["observed_handoff"] = "ci-blocked"
+            return False
+    if not _review_identity(repo, num, pr, snapshot) or _conflicting(snapshot):
+        snapshot["observed_handoff"] = "ci-blocked"
+        return False
+    error = _quality_check(cfg, repo, num, entry, pr, snapshot["headRefOid"], comments,
+                           "coding" if first else stage, snapshot=snapshot)
+    return not error
+
+
 def _review_gate(cfg, repo, num, labels, entry, phase, snapshot=None, comments=None):
     """C4 + C5 for review-phase items only - never a PR read for queued/triage/spec items.
     -> (action, stage, thread ids). Zero open threads + delivered adversary + MERGEABLE/CLEAN
@@ -3328,8 +3367,8 @@ def _review_gate(cfg, repo, num, labels, entry, phase, snapshot=None, comments=N
         # withheld without recording the quality failure the spec requires (#53 review F17).
         _quality_check(cfg, repo, num, entry, pr, snapshot.get("headRefOid"), None, "review")
         return "none", None, None
-    if (action == "coding-delivered->review" and "quality" in cfg
-            and _quality_check(cfg, repo, num, entry, pr, head, comments, "coding", snapshot=snapshot)):
+    if (action == "coding-delivered->review"
+            and not _review_dispatch_allowed(cfg, repo, num, entry, snapshot, comments, action)):
         snapshot.setdefault("observed_handoff", action)  # legacy digest is independent of receipt status
         return "none", None, None
     if action or handoff:
@@ -3715,8 +3754,7 @@ def _handoff_current(cfg, item, led):
     return (ok and not merged and item["phase"] == "review" and pr == item.get("pr")
             and _open_identity(snapshot, repo, num) and snapshot["headRefOid"] == item.get("head")
             and not _conflicting(snapshot) and _next_review(cfg, entry, snapshot, comments) == action
-            and (action != "coding-delivered->review" or "quality" not in cfg
-                 or not _quality_check(cfg, repo, num, entry, pr, item["head"], comments, "coding")))
+            and _review_dispatch_allowed(cfg, repo, num, entry, snapshot, comments, action))
 
 
 def launch_pending(cfg, key, action):

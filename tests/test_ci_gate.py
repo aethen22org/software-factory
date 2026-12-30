@@ -5,7 +5,7 @@ import json
 from unittest.mock import patch
 
 from tests.test_factory_scan_merge import OPEN
-from tests.test_quality_receipt_gate import CFG_Q, CHAIN, HEAD, KEY, REPO, Harness, issue_item, scan
+from tests.test_quality_receipt_gate import CFG_Q, CHAIN, HEAD, KEY, REPO, REVIEWS, Harness, issue_item, scan
 
 
 WORKFLOW = b'name: quality\n'
@@ -31,6 +31,7 @@ class CIGateTest(Harness):
         self.jobs = [self.aggregate]
         self.other_runs = []
         self.truncated = False
+        self.labels = ['factory:review']
 
     def gh(self, args, timeout=60):
         if '/actions/' in args[-1]:
@@ -42,10 +43,87 @@ class CIGateTest(Harness):
             self.assertEqual(url, f'repos/{REPO}/actions/runs/14/attempts/3/jobs?per_page=100')
             return True, {'total_count': len(self.jobs), 'jobs': self.jobs}
         if 'list' in args:
-            return True, [dict(OPEN, reviews=[])]
+            return True, [dict(OPEN, reviews=REVIEWS)]
+        if args[:3] == ['gh', 'pr', 'view']:
+            return True, dict(OPEN, reviews=REVIEWS)
+        if f'repos/{REPO}/issues' in args:
+            return True, [issue_item(1, self.labels)]
         if args[-1] == f'repos/{REPO}/issues/1':
-            return True, dict(issue_item(1, ['factory:review']), state='open')
+            return True, dict(issue_item(1, self.labels), state='open')
         return super().gh(args, timeout)
+
+    def tick(self, entry, *, finished=False):
+        with patch.multiple(scan, run=self.gh, log_progress=self.logs.append, _LIVENESS_CHANGED=[],
+                            probe_pid=lambda pid: (scan.PROBE_DEAD, 'fixture'),
+                            run_finished=lambda row: finished, forged_labels_in_window=lambda *args: [],
+                            **self.scan_state):
+            lines, self.work = scan.scan_issues(CFG, [REPO], {KEY: entry})
+        return lines[0].split()[-1]
+
+    def test_interrupted_coding_collects_only_exact_receipt_without_waiting_for_ci(self):
+        self.labels = ['factory:working-coding']
+        self.run_row.update(status='queued', conclusion=None)
+        entry = dict(self.coding, pid=111, stage='coding')
+        self.assertEqual(self.tick(entry), 'collect-coding')
+        self.run_row.update(status='completed', conclusion='failure')
+        self.assertEqual(self.tick(entry), 'collect-coding')
+        for bad in (dict(user={'login': 'outsider'}), dict(updated_at='edited'),
+                    dict(body=CHAIN[0]['body'].replace(HEAD, 'c' * 40))):
+            self.comments = [dict(CHAIN[0], **bad)]
+            self.assertEqual(self.tick(entry), 'orphan-coding->respawn')
+        self.comments_read = False
+        self.assertEqual(self.tick(entry), 'none')
+        self.assertEqual(self.work, [])
+
+    def test_review_handoff_rechecks_ci_at_dispatch_and_when_pending(self):
+        self.comments = CHAIN[:2]
+        entry = dict(self.entry, stage='review', review_runs={k: self.entry['review_runs'][k]
+                                                            for k in ('coding', 'review')})
+        self.run_row.update(status='in_progress', conclusion=None)
+        self.assertEqual(self.tick(entry), 'waiting-for-ci')
+        self.assertEqual(self.work, [])
+        self.run_row.update(status='completed', conclusion='success')
+        self.assertEqual(self.tick(entry), 'review-delivered->adversary')
+        item = dict(self.work[0], handoff=scan.next_attempt(entry, 'adversary'))
+        with patch.multiple(scan, run=self.gh, log_progress=self.logs.append):
+            self.assertTrue(scan._handoff_current(CFG, item, {KEY: entry}))
+            self.run_row['conclusion'] = 'failure'
+            self.assertFalse(scan._handoff_current(CFG, item, {KEY: entry}))
+        self.assertEqual(self.tick(entry), 'ci-blocked')
+        self.assertEqual(self.work, [])
+
+    def test_review_recheck_and_retries_wait_for_green(self):
+        self.comments = CHAIN
+
+        def findings(*args, snapshot, **kwargs):
+            snapshot.update(number=7, reviews=REVIEWS, remote_head=HEAD)
+            return True, ['thread'], scan.ReviewEvidence(True, True)
+
+        with patch.object(scan, '_finding_ids', findings):
+            self.run_row['conclusion'] = 'failure'
+            self.assertEqual(self.tick(self.entry), 'ci-blocked')
+            self.assertEqual(self.work, [])
+            self.run_row['conclusion'] = 'success'
+            self.assertEqual(self.tick(self.entry), 'adversary-delivered->recheck-review')
+        for stage in ('review', 'adversary', 'review-recheck'):
+            self.labels = [f'factory:working-{stage}']
+            entry = dict(self.entry, stage=stage, pid=111)
+            self.run_row['conclusion'] = 'failure'
+            self.assertEqual(self.tick(entry), 'ci-blocked')
+            self.assertEqual(self.work, [])
+            with patch.object(scan, 'stage_delivered', return_value=False):
+                self.assertEqual(self.tick(entry, finished=True), 'ci-blocked')
+                self.assertEqual(self.work, [])
+            self.run_row['conclusion'] = 'success'
+            self.assertEqual(self.tick(entry), f'orphan-{stage}->respawn')
+            self.assertEqual(self.work[0]['head'], HEAD)
+
+    def test_operator_review_rerun_cannot_bypass_red_ci(self):
+        self.run_row['conclusion'] = 'failure'
+        for stage in ('review', 'adversary', 'review-recheck'):
+            cmd = dict(CHAIN[0], id=42, body=f'factory: rerun {stage}: retry')
+            self.scan_lines(CFG, self.comments + [cmd], entry=self.coding)
+            self.assertEqual(self.work, [])
 
     def test_only_enrolled_workers_receive_ci_guidance(self):
         for repo, enrolled in ((REPO, True), ('org/other', False)):
