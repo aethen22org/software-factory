@@ -25,8 +25,11 @@ GitHub, or start another factory stage.
 Every invocation launches a disposable non-root container with a read-only
 filesystem, temporary profile, no tools, no network and no host mounts. Its
 loopback adapter passes one text request over standard I/O. Only the host
-launcher connects to Strata, at `127.0.0.1:47831`. No listener opens on the
-host. No GitHub token, host Hermes profile or cloud API key is required.
+launcher connects to Strata, at `127.0.0.1:47831`. It requests a stream so
+Strata can acknowledge a queued job before generation finishes. Hermes gets
+one text answer after the model reports a normal stop and ends the stream.
+No listener opens on the host. No GitHub token, host Hermes profile or cloud
+API key is required.
 Docker retains the image for subsequent runs.
 
 If preflight fails, check `docker info`, Docker Hub access and the local
