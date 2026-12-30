@@ -10,7 +10,7 @@ job:
   model: gyro-gyro-s
   provider: strata-local
   monitor_script: ""
-  script: daily-review-job.py
+  script: daily-review-job.sh
   workdir: "{repo_root}"
   deliver: inbox
   enabled: false

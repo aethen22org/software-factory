@@ -12,10 +12,10 @@ import (
 	"software-factory/config"
 )
 
-const tick = "factory-scan.py"
-const daily = "daily-review-job.py"
-const tickRow = `{"name":"software-factory-tick","monitor_script":"factory-scan.py","enabled":true}`
-const dailyRow = `{"name":"software-factory-daily-review","script":"daily-review-job.py","enabled":true}`
+const tick = "factory-scan.sh"
+const daily = "daily-review-job.sh"
+const tickRow = `{"name":"software-factory-tick","monitor_script":"factory-scan.sh","enabled":true}`
+const dailyRow = `{"name":"software-factory-daily-review","script":"daily-review-job.sh","enabled":true}`
 
 func put(t *testing.T, path, data string) {
 	t.Helper()

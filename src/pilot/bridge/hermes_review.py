@@ -1,4 +1,4 @@
-"""Network-disabled Hermes. Only its text request and response cross the container boundary."""
+"""Network-disabled advisory pilot. Only text crosses the container boundary."""
 import json
 import os
 import sys

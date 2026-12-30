@@ -322,6 +322,10 @@ func (i *issue) enqueue() {
 	if len(i.entry) > 0 {
 		i.ledger[i.key] = i.entry
 	}
+	if i.action == "blocked" {
+		i.lines = append(i.lines, i.key+" "+str(i.entry["blocker_stage"])+" blocked")
+		return
+	}
 	display := i.action
 	if display == none && i.display != "" {
 		display = i.display

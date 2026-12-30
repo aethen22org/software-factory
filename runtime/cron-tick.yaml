@@ -8,7 +8,7 @@ job:
     - software-factory
   model: gyro-gyro-s
   provider: strata-local
-  monitor_script: factory-scan.py
+  monitor_script: factory-scan.sh
   script: ""
   workdir: "{repo_root}"
   deliver: inbox

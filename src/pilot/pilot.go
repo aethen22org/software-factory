@@ -46,7 +46,7 @@ func (p pilot) run(cfg config.Config, args []string, in io.Reader, out io.Writer
 	if err := p.checkModel(); err != nil {
 		return err
 	}
-	cmd, err := p.cmd(p.ctx, "docker", "build", "--quiet", "-f", filepath.Join(cfg.Root, "docker", "hermes", "Dockerfile"), filepath.Join(cfg.Root, "src", "cron"))
+	cmd, err := p.cmd(p.ctx, "docker", "build", "--quiet", "-f", filepath.Join(cfg.Root, "docker", "hermes", "Dockerfile"), filepath.Join(cfg.Root, "src", "pilot", "bridge"))
 	if err != nil {
 		return err
 	}

@@ -1,4 +1,4 @@
-"""Exercise the Python-only Hermes entry contracts without running a job or model."""
+"""Test the isolated Hermes review API without running a model."""
 import io
 import json
 import os
@@ -6,25 +6,12 @@ from pathlib import Path
 import runpy
 import sys
 import unittest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
-CRON = Path(__file__).resolve().parents[1] / "src" / "cron"
-RELAY = str(CRON / "hermes_review.py")
+RELAY = str(Path(__file__).resolve().parents[1] / "src" / "pilot" / "bridge" / "hermes_review.py")
 
 
-class EntryTests(unittest.TestCase):
-    def test_cron_adapters_propagate_exit_code_and_arguments(self):
-        for command in ("factory-scan", "daily-review-job"):
-            binary = "factory.exe" if os.name == "nt" else "factory"
-            proc = MagicMock(wait=AsyncMock(return_value=6))
-            with patch.object(sys, "path", [str(CRON), *sys.path]), patch.object(sys, "argv", ["entry", "--example"]), \
-                 patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=proc)) as start:
-                with self.assertRaises(SystemExit) as result:
-                    runpy.run_path(str(CRON / (command + ".py")), run_name="__main__")
-            self.assertEqual(result.exception.code, 6)
-            start.assert_awaited_once_with(CRON.parent / "runtime" / "software-factory" / "bin" / binary,
-                                           command, "--example")
-
+class PilotTests(unittest.TestCase):
     def test_pilot_rejects_host(self):
         with patch.dict(os.environ, {"HERMES_HOME": "outside"}), self.assertRaises(SystemExit):
             runpy.run_path(RELAY)

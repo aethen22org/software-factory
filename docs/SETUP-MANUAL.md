@@ -2,7 +2,7 @@
 
 ## Repository and access
 
-1. Install Git, GitHub CLI, Go 1.26+, Python and Hermes. Clone the control plane and check
+1. Install Git, Bash (Git Bash on Windows), GitHub CLI, Go 1.26+, Python and Hermes. Clone the control plane and check
    `local_root` and `paths` in [config.yaml](../config.yaml). When upgrading from
    tracked logs and drafts, use the [one-time migration](../skills/software-factory/references/control-plane.md#one-time-untrack-migration)
    before updating the checkout.
@@ -41,7 +41,7 @@ with live settings and never registers, enables or changes a job.
 - [Daily review](../runtime/cron-daily-review.yaml) is defined for 09:00 on
   `strata-local` and ships paused. Preview `bin/factory daily-review --cleanup dry`
   from the control plane before enabling cleanup. Check the proposed items,
-  branches and paths. The scheduled entry point `daily-review-job.py` starts the Go CLI, which sets
+  branches and paths. The scheduled entry point `daily-review-job.sh` starts the Go CLI, which sets
   `FACTORY_DAILY=1` only in the daily process. Keep that variable out of the
   shared profile. A manual `bin/factory daily-review` run just publishes the report.
   The explicit preview writes neither the report nor cleanup changes.

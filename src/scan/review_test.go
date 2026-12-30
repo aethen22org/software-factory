@@ -3,6 +3,8 @@ package scan
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -164,6 +166,19 @@ func TestRepeatedPrerequisite(t *testing.T) {
 	}
 	if !f.called("--add-label "+escalated) || !f.called("--remove-label "+working+"adversary") {
 		t.Fatal(f.calls)
+	}
+	i.enqueue()
+	if !slices.Equal(f.lines, []string{key + " adversary blocked"}) || len(f.work) != 0 {
+		t.Fatal(f.lines, f.work)
+	}
+	data, err := os.ReadFile(filepath.Clean(f.cfg.Progress))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	var event row
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &event); err != nil || event["kind"] != "escalated" || event["worker"] != "none" {
+		t.Fatal(err, event)
 	}
 	f.labels(escalated, reviewLabel)
 	f.comments = append(f.comments, post(author, 13, "rerun adversary: now"))

@@ -271,8 +271,8 @@ first. Repository creation alone never enables CI or registers a runner.
 ## Files the runtime actually uses
 
 - `$HERMES_HOME/runtime/software-factory/bin/factory` runs the Go commands.
-- `$HERMES_HOME/scripts/factory-scan.py` and `daily-review-job.py` forward Hermes
-  to the installed commands through `factory_entry.py`. The first enabled job
+- `$HERMES_HOME/scripts/factory-scan.sh` and `daily-review-job.sh` use Bash to
+  execute the installed Go binary directly. The first enabled job
   checks `host_packages` in the installed marker and starts the Docker runner
   watcher if necessary. See the [host setup guide](../../../docs/TOOLSET-INSTALL.md)
   for package selection and installation permissions.

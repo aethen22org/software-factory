@@ -139,6 +139,29 @@ func (f *fixture) called(part string) bool {
 	return slices.ContainsFunc(f.calls, func(call string) bool { return strings.Contains(call, part) })
 }
 
+func TestHandoffLockExpiry(t *testing.T) {
+	t.Setenv("FACTORY_STAGE_WORKER", "")
+	t.Setenv("GITHUB_ACTIONS", "")
+	f := setup(t)
+	f.cfg.Raw["handoff_lock_wait_seconds"] = 0
+	err := config.WithLock(filepath.Join(f.cfg.State, "scan.lock"), 0, func() error {
+		err := Run(f.cfg, []string{"--launch-pending", key, toReview})
+		if !errors.Is(err, config.ErrLocked) || !strings.HasPrefix(err.Error(), "HANDOFF-FAILED ") {
+			t.Fatalf("missing handoff lock failure: %v", err)
+		}
+		if err := Run(f.cfg, nil); err != config.ErrLocked {
+			t.Fatalf("ordinary tick lock failure changed: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(f.pendingPath()); !os.IsNotExist(err) {
+		t.Fatalf("locked scan touched pending work: %v", err)
+	}
+}
+
 func TestPhaseAndAttempts(t *testing.T) {
 	for label, expected := range map[string]string{done: "terminal", escalated: "escalated", reviewLabel: "review", working + "review-recheck": "review-recheck-in-flight", ready: "await-merge", waiting: "await-owner-acceptance", specApproval: "await-spec-approval", "factory:triage": "triage", "factory:spec": "spec", "factory:coding": "coding"} {
 		if phase([]string{queued, label}) != expected {

@@ -1,13 +1,68 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"software-factory/config"
 	"software-factory/version"
 )
+
+// The temporary installed executable echoes exactly what Bash passed to it.
+func TestMain(m *testing.M) {
+	if filepath.Base(os.Args[0]) == version.Binary() {
+		fmt.Println(strings.Join(os.Args[1:], " "))
+		os.Exit(6)
+	}
+	os.Exit(m.Run())
+}
+
+func TestCronLaunchers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// The Windows system bash command opens WSL instead of Git Bash.
+		git, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", filepath.Join(filepath.Dir(git), "..", "bin")+";"+os.Getenv("PATH"))
+	}
+	home := filepath.Join(t.TempDir(), "test profile")
+	bin := filepath.Join(home, "runtime", "software-factory", "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Link(exe, filepath.Join(bin, version.Binary())); err != nil {
+		t.Fatal(err)
+	}
+	for name, cmd := range map[string]*exec.Cmd{
+		"factory-scan": exec.Command("bash", "--", "scripts/factory-scan.sh"),
+		dailyJob:       exec.Command("bash", "--", "scripts/daily-review-job.sh"),
+	} {
+		source := filepath.Join("cron", name+".sh")
+		data, err := os.ReadFile(filepath.Clean(source))
+		if err != nil {
+			t.Fatal(err)
+		}
+		script := filepath.Join(home, "scripts", name+".sh")
+		if err = config.WriteFile(script, data); err != nil {
+			t.Fatal(err)
+		}
+		cmd.Dir = home
+		out, err := cmd.CombinedOutput()
+		if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 6 || strings.TrimSpace(string(out)) != name {
+			t.Fatalf("%s: %s (%v)", name, out, err)
+		}
+	}
+}
 
 // Exercise the installed configuration, version check, pause switch, package
 // check and watcher lease together, without starting a job or touching a profile.
@@ -31,7 +86,7 @@ func TestInstalledDailyEntry(t *testing.T) {
 	markerPath := filepath.Join(home, "scripts", "factory-config.yaml")
 	put(markerPath, marker)
 	put(filepath.Join(root, "config.yaml"), "gate_owner: local\n")
-	put(filepath.Join(home, "scripts", "daily-review-job.py"), "")
+	put(filepath.Join(home, "scripts", "daily-review-job.sh"), "")
 	put(filepath.Join(rt, "runner-compose.yml"), "services: {}")
 	put(filepath.Join(root, "src", "version", "VERSION"), version.Number())
 	old, action := version.Source, commands[dailyJob]
@@ -50,11 +105,11 @@ func TestInstalledDailyEntry(t *testing.T) {
 		return nil
 	}
 	jobs := filepath.Join(home, "cron", "jobs.json")
-	put(jobs, `{"jobs":[{"name":"software-factory-daily-review","script":"daily-review-job.py","state":"paused","enabled":false}]}`)
+	put(jobs, `{"jobs":[{"name":"software-factory-daily-review","script":"daily-review-job.sh","state":"paused","enabled":false}]}`)
 	if run(exe, []string{dailyJob}) == nil || calls != 0 {
 		t.Fatal("ran paused cron")
 	}
-	put(jobs, `{"jobs":[{"name":"software-factory-daily-review","script":"daily-review-job.py","state":"scheduled","enabled":true}]}`)
+	put(jobs, `{"jobs":[{"name":"software-factory-daily-review","script":"daily-review-job.sh","state":"scheduled","enabled":true}]}`)
 	state := filepath.Join(root, "state")
 	err = config.WithLock(filepath.Join(state, "runner-manager.lock"), 0, func() error { return run(exe, []string{dailyJob}) })
 	if err != nil || calls != 1 {

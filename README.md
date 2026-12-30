@@ -50,8 +50,9 @@ the version and a digest of Go sources and module files with this checkout.
 Rebuild after pulling changes. The installed cron entry points also check freshness.
 
 The Go CLI loads configuration once in `src/config` and passes it to each command.
-Hermes uses small Python adapters in `src/cron` for script discovery and its
-advisory agent API. CI runs both test suites, scanner controls and overall analysis.
+Hermes runs the two Bash scripts in `src/cron` with Bash (Git Bash on Windows).
+Each script starts the installed Go binary. The optional advisory pilot uses
+a separate Python bridge inside its container. CI tests both paths.
 
 Logs, drafts, state and run outputs stay local. The authorized daily review publishes
 its report before applying one-day log retention and cleaning verified finished work.
