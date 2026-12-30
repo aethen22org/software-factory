@@ -316,14 +316,18 @@ class AdapterTest(unittest.TestCase):
 
             def scan(tool, reported, source=manifest):
                 def run(argv, cwd, **kw):
+                    def advisories(name):
+                        return [{'id': 'PYSEC-2026-1'}] if name == 'vulnerable' else []
+
                     if tool == 'osv':
-                        packages = [{'package': {'name': name, 'version': version, 'ecosystem': 'PyPI'}}
+                        packages = [{'package': {'name': name, 'version': version, 'ecosystem': 'PyPI'},
+                                     'vulnerabilities': advisories(name)}
                                     for name, version in reported]
                         data = {'results': [{'source': {'path': source, 'type': 'lockfile'},
                                              'packages': packages}]}
                         return process(0, json.dumps(data), f'Scanned {manifest} file and found 2 packages')
                     return process(0, json.dumps({'dependencies': [
-                        {'name': name, 'version': version, 'vulns': []} for name, version in reported]}))
+                        {'name': name, 'version': version, 'vulns': advisories(name)} for name, version in reported]}))
                 return tools.scan(tool, root, [manifest], run, CFG['tool_versions'], {})
 
             for tool in ('osv', 'pip-audit'):
@@ -331,6 +335,8 @@ class AdapterTest(unittest.TestCase):
                     with self.subTest(tool=tool, reported=reported), self.assertRaisesRegex(RuntimeError, 'pin'):
                         scan(tool, reported)
                 self.assertEqual(scan(tool, pins + [('transitive', '1.2.3')]), (0, [], {'python'}))
+                _, (finding,), _ = scan(tool, pins + [('vulnerable', '2.3.4')])
+                self.assertEqual((finding['package'], finding['version']), ('vulnerable', '2.3.4'))
             with self.assertRaisesRegex(RuntimeError, 'pin'):
                 scan('osv', pins, 'other/requirements-tools.txt')
 

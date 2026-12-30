@@ -322,6 +322,10 @@ def scan(tool, root, files, run, pins, entries):
                 item['resource'] = detail[0]
             elif tool == 'trivy' and isinstance(detail[0], dict):
                 item['resource'] = detail[0].get('Resource')
+            elif tool == 'pip-audit':
+                item['package'], item['version'] = detail
+            elif tool == 'osv':
+                item.update(package=detail['name'], version=detail.get('version'))
             results.append(item)
     if not codes:
         raise RuntimeError('no scanner target')
