@@ -18,6 +18,7 @@ import (
 	"software-factory/checks"
 	"software-factory/config"
 	"software-factory/policy"
+	"software-factory/spawn"
 )
 
 var (
@@ -249,7 +250,7 @@ func (r *report) analyze(c config.Config, repo, root string, files []string, son
 			return errors.New("CI requires a repository key")
 		}
 		err = checks.SonarJob(func(args ...string) ([]byte, error) {
-			cmd := exec.Command("gh")
+			cmd := spawn.NoConsole(exec.Command("gh"))
 			cmd.Args = append(cmd.Args, args...)
 			cmd.Dir = repo
 			return cmd.Output()

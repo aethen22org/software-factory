@@ -23,6 +23,7 @@ import (
 
 	"software-factory/config"
 	"software-factory/progress"
+	"software-factory/spawn"
 )
 
 type row = map[string]any
@@ -86,7 +87,7 @@ func ghCommand(args ...string) ([]byte, error) {
 	if len(args) == 0 || !slices.Contains([]string{"api", "repo", "pr", "issue"}, args[0]) {
 		return nil, errors.New("unsupported GitHub command")
 	}
-	cmd := exec.Command("gh")
+	cmd := spawn.NoConsole(exec.Command("gh"))
 	cmd.Args = append(cmd.Args, args...)
 	data, err := cmd.Output()
 	var failed *exec.ExitError
@@ -96,7 +97,7 @@ func ghCommand(args ...string) ([]byte, error) {
 	return data, err
 }
 func gitCommand(args ...string) ([]byte, error) {
-	cmd := exec.Command("git", "--no-replace-objects")
+	cmd := spawn.NoConsole(exec.Command("git", "--no-replace-objects"))
 	cmd.Args = append(cmd.Args, args...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never")
 	return cmd.Output()

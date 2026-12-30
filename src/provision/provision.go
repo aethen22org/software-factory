@@ -19,6 +19,7 @@ import (
 
 	"software-factory/config"
 	"software-factory/runner"
+	"software-factory/spawn"
 )
 
 const (
@@ -109,7 +110,7 @@ func compose(docker string) string {
 	if docker == "" {
 		return ""
 	}
-	cmd := exec.Command("docker", "compose", "version", "--short")
+	cmd := spawn.NoConsole(exec.Command("docker", "compose", "version", "--short"))
 	if cmd.Path != docker {
 		return ""
 	}
@@ -135,13 +136,13 @@ func install(name string, args []string) error {
 	var cmd *exec.Cmd
 	switch name {
 	case "choco":
-		cmd = exec.Command("choco")
+		cmd = spawn.NoConsole(exec.Command("choco"))
 	case "winget":
-		cmd = exec.Command("winget")
+		cmd = spawn.NoConsole(exec.Command("winget"))
 	case "scoop":
-		cmd = exec.Command("scoop")
+		cmd = spawn.NoConsole(exec.Command("scoop"))
 	case apt:
-		cmd = exec.Command("apt-get")
+		cmd = spawn.NoConsole(exec.Command("apt-get"))
 	default:
 		return errDenied
 	}

@@ -2,19 +2,22 @@ package runner
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
 	"software-factory/config"
+	"software-factory/spawn"
 )
 
 // The detached child is this test binary. It acquires the same lock as the
 // manager and waits for a pause in the temporary profile. No GitHub or Docker.
 func TestMain(m *testing.M) {
-	if os.Getenv("FACTORY_WATCH_FIXTURE") == "1" && slices.Equal(os.Args[1:], []string{"runner-manager", "--factory"}) {
-		if err := simulateManager(); err != nil {
+	launch := slices.Equal(os.Args[1:], []string{"launch-manager"})
+	if os.Getenv("FACTORY_WATCH_FIXTURE") == "1" && (launch || slices.Equal(os.Args[1:], []string{"runner-manager", "--factory"})) {
+		if err := simulateManager(launch); err != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -22,11 +25,15 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func simulateManager() error {
+func simulateManager(launch bool) error {
 	path := filepath.Join(os.Getenv("HERMES_HOME"), "runtime", "software-factory", "bin", "factory")
 	cfg, err := config.Load(path)
 	if err != nil {
 		return err
+	}
+	if launch {
+		cfg.Bin = filepath.Dir(os.Args[0])
+		return startManager(cfg)
 	}
 	return config.WithLock(lockPath(cfg), 2*time.Second, func() error {
 		if err := config.WriteFile("started", []byte("ok")); err != nil {
@@ -47,13 +54,12 @@ func TestDetachedManager(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Use Go's temporary test binary as the fixed launcher target.
-	launcher := cfg
-	launcher.Bin = filepath.Dir(exe)
+	// Wait for the launcher to exit before checking that its child still
+	// holds the lock and reacts to a pause in the temporary profile.
 	starts := 0
 	start := func() error {
 		starts++
-		return startManager(launcher)
+		return spawn.NoConsole(&exec.Cmd{Path: exe, Args: []string{exe, "launch-manager"}}).Run()
 	}
 	await := func(marker string) {
 		t.Helper()

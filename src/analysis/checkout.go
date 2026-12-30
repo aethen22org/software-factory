@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"software-factory/config"
+	"software-factory/spawn"
 )
 
 var headSHA = regexp.MustCompile("^[0-9a-f]{40}$")
@@ -44,7 +45,7 @@ func execute(root string, cmd *exec.Cmd, args ...string) (string, error) {
 }
 
 func Git(root string, args ...string) (string, error) {
-	return execute(root, exec.Command("git"), args...)
+	return execute(root, spawn.NoConsole(exec.Command("git")), args...)
 }
 
 func checkHead(root, head string) error {

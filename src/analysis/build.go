@@ -11,6 +11,7 @@ import (
 
 	"software-factory/config"
 	"software-factory/policy"
+	"software-factory/spawn"
 )
 
 func index(files []string) map[string]bool {
@@ -43,7 +44,8 @@ func measureGo(root string, files []string) (float64, []string, error) {
 			return 0, nil, errCoverage
 		}
 		dir := filepath.Join(root, path.Dir(name))
-		if _, err := execute(dir, exec.Command("go", "test", "-timeout=0", "-coverprofile=coverage.out", "./...")); err != nil {
+		cmd := spawn.NoConsole(exec.Command("go", "test", "-timeout=0", "-coverprofile=coverage.out", "./..."))
+		if _, err := execute(dir, cmd); err != nil {
 			return 0, nil, err
 		}
 		data, err := readReport(root, name)
@@ -80,10 +82,10 @@ func measurePython(root string, files []string) (float64, []string, error) {
 	if slices.Contains(files, "tests/__init__.py") {
 		args = append(args, "-t", ".")
 	}
-	if _, err := execute(root, exec.Command("coverage", "run"), args...); err != nil {
+	if _, err := execute(root, spawn.NoConsole(exec.Command("coverage", "run")), args...); err != nil {
 		return 0, nil, err
 	}
-	if _, err := execute(root, exec.Command("coverage", "xml", "--omit=tests/*", "-o", pythonXML)); err != nil {
+	if _, err := execute(root, spawn.NoConsole(exec.Command("coverage", "xml", "--omit=tests/*", "-o", pythonXML))); err != nil {
 		return 0, nil, err
 	}
 	data, err := readReport(root, pythonXML)

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"software-factory/scan"
+	"software-factory/spawn"
 	"strconv"
 	"strings"
 )
@@ -24,7 +25,7 @@ var (
 )
 
 func github(args ...string) ([]byte, error) {
-	cmd := exec.Command("gh")
+	cmd := spawn.NoConsole(exec.Command("gh"))
 	cmd.Args = append(cmd.Args, args...)
 	return cmd.Output()
 }

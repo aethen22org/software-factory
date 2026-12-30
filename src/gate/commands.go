@@ -17,6 +17,7 @@ import (
 	"software-factory/analysis"
 	"software-factory/config"
 	"software-factory/policy"
+	"software-factory/spawn"
 )
 
 const configFlag = "--config"
@@ -232,21 +233,21 @@ func (c command) execute(cfg config.Config, root string) ([]byte, string, int, e
 func scanner(name string) *exec.Cmd {
 	switch name {
 	case "tflint":
-		return exec.Command("tflint")
+		return spawn.NoConsole(exec.Command("tflint"))
 	case "trivy":
-		return exec.Command("trivy")
+		return spawn.NoConsole(exec.Command("trivy"))
 	case osvTool:
-		return exec.Command("osv-scanner")
+		return spawn.NoConsole(exec.Command("osv-scanner"))
 	case auditTool:
-		return exec.Command("pip-audit")
+		return spawn.NoConsole(exec.Command("pip-audit"))
 	case "govulncheck":
-		return exec.Command("govulncheck")
+		return spawn.NoConsole(exec.Command("govulncheck"))
 	case lintTool:
-		return exec.Command("golangci-lint")
+		return spawn.NoConsole(exec.Command("golangci-lint"))
 	case "bandit":
-		return exec.Command("bandit")
+		return spawn.NoConsole(exec.Command("bandit"))
 	case "osemgrep":
-		return exec.Command("osemgrep")
+		return spawn.NoConsole(exec.Command("osemgrep"))
 	}
 	return nil
 }

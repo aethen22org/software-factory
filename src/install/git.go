@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"software-factory/config"
+	"software-factory/spawn"
 	"software-factory/version"
 )
 
@@ -31,7 +32,7 @@ var objectID = regexp.MustCompile(`^[0-9a-f]{40}$`)
 type repository string
 
 func (repo repository) command(args ...string) *exec.Cmd {
-	cmd := exec.Command("git", "--no-replace-objects", "--literal-pathspecs")
+	cmd := spawn.NoConsole(exec.Command("git", "--no-replace-objects", "--literal-pathspecs"))
 	cmd.Dir = string(repo)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never")
 	cmd.Args = append(cmd.Args, args...)

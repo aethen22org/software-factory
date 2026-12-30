@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"software-factory/config"
+	"software-factory/spawn"
 )
 
 const tick = "factory-scan.sh"
@@ -58,7 +59,7 @@ func TestInstalledLauncher(t *testing.T) {
 	if err := Touch(cfg, "unexpected"); err != nil {
 		t.Fatal(err)
 	}
-	if startManager(cfg) == nil || detached() == nil {
+	if startManager(cfg) == nil || spawn.DetachedAttr() == nil {
 		t.Fatal("started non-installed executable")
 	}
 	calls := 0
