@@ -62,7 +62,9 @@ func TestDetachedWorker(t *testing.T) {
 	}
 	launcher := spawn.NoConsole(&exec.Cmd{
 		Path: exe, Args: []string{exe, "launch"}, Dir: dir,
-		Env: []string{"FACTORY_WORKER_FIXTURE=1", "PATH=" + bin},
+		// Both children run this test binary. Keep coverage warnings out of
+		// the launcher's PID output and the worker's combined log.
+		Env: []string{"FACTORY_WORKER_FIXTURE=1", "PATH=" + bin, "GOCOVERDIR=" + t.TempDir()},
 	})
 	out, err := launcher.CombinedOutput()
 	if err != nil {
