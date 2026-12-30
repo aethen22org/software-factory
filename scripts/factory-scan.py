@@ -1076,8 +1076,10 @@ def scan_issues(cfg, repos, led):
             # A waiting or blocked CI run is visible without dispatching a worker.
             display = snapshot.get("observed_handoff", action) if action == "none" else action
             lines.append(f"{key} {phase} {display}")
-            if action in HANDOFFS:
-                lines.append(_handoff_line(key, action, entry, led))
+            if display in HANDOFFS:
+                # This line tracks process exit only. The work queue below uses
+                # the qualified action, even when a local receipt is missing.
+                lines.append(_handoff_line(key, display, entry, led))
             if action != "none":
                 operator = None
                 if action == "start-triage":
@@ -3829,7 +3831,7 @@ def main():
         "repos": len(repos),
         "actionable": len(pending["work"]),
         "errors": sum(1 for l in digest if l.startswith("SCAN-ERROR")),
-        "digest_sha": hashlib.sha1("\n".join(digest).encode("utf-8"), usedforsecurity=False).hexdigest()[:12],
+        "digest_sha": hashlib.sha256("\n".join(digest).encode("utf-8")).hexdigest()[:12],
     })
 
 

@@ -76,8 +76,9 @@ class CIGateTest(Harness):
             self.assertTrue(scan.stage_delivered(CFG, REPO, 1, 'coding', [], self.coding))
         self.run_row.update(status='completed', conclusion='success')
         text, logs = self.scan_lines(CFG, self.comments, entry=self.coding)
-        self.assertEqual(text, f'{KEY} review coding-delivered->review')
-        self.assertEqual((logs[-1]['ci_run'], logs[-1]['ci_attempt']), (14, 3))
+        self.assertEqual(text, f'{KEY} review coding-delivered->review\n'
+                               f'{KEY} handoff coding-delivered->review ready')
+        self.assertEqual([(e['ci_run'], e['ci_attempt']) for e in logs if e['kind'] == 'quality'], [(14, 3)])
         item = dict(self.work[0], handoff=scan.next_attempt(self.coding, 'review'))
         with patch.object(scan, 'run', self.gh), patch.object(scan, 'log_progress', self.logs.append):
             self.assertTrue(scan._handoff_current(CFG, item, {KEY: self.coding}))
