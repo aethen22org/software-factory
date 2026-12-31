@@ -41,7 +41,26 @@ report the problem and stop. Never reuse results from the previous head.
    enrollment and maintenance” in `software-factory/references/control-plane.md`.
    Use the trusted factory generator and operator-approved release. Leave
    enrollment, pin approval and runner registration to the operator.
-2. Add regression tests, run focused checks and inspect the diff.
+2. Add regression tests and inspect the diff. Record results as you go. Never
+   rerun a command just to restate a recorded result. Each coding attempt has
+   this budget:
+
+   - After implementation, run focused checks exactly once.
+   - Before committing, make one hygiene pass: `git status --porcelain` once
+     and `git diff --check --cached` once on the staged changes. Do not add
+     `git status --short --branch` or `git diff --stat`; both count toward
+     the same two-command limit.
+   - Only when run data lacks `ci_quality: true`, run the full suite exactly
+     once on the final commit as part of step 3.
+
+   These checks are exempt and remain mandatory wherever their gates apply:
+   remote head verification, exact comment read-back, the `Factory quality:`
+   report and its read-back, and CI workflow and job evidence on the checked
+   head. For a required local suite, run it in whichever checkout passes on the
+   same commit. If the worktree prevents a valid run, the clean-clone suite run
+   is mandatory and exempt. Fresh evidence for `verify_head` and `ci_failed_head`
+   takes precedence over this budget.
+
    Commit only intended paths. Push the non-default `factory-<repo>-<issue>`
    branch normally. Verify the remote head, open or update one PR against the
    verified base with `Closes #<n>` and include commands, results and remaining risks.
@@ -64,9 +83,11 @@ report the problem and stop. Never reuse results from the previous head.
    means failed delivery. Do not advance, install tools or reuse an earlier head.
 4. On success post a separate issue receipt. The first two lines must be exactly
    `Factory coding: N=<full pushed oid>` and `Attempt <attempt>: PR #<number>`.
-   Include the PR URL, test evidence and final bot marker. Verify the PR and report,
-   set `factory:review` and release only your working lock. If tests, publication or
-   verification fail, log the failure and report what is missing; do not advance.
+   Include the PR URL and report the recorded check and test results from this
+   attempt for this head. Do not rerun checks to write the receipt. End with the
+   final bot marker. Verify the PR and report, set `factory:review` and release
+   only your working lock. If tests, publication or verification fail, log the
+   failure and report what is missing; do not advance.
 
 Conflict repair is separate work. Only on an authorized repair, follow the shared
 software-factory repair procedure, post the verified issue report and end the
