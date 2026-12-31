@@ -199,7 +199,7 @@ func TestApprovals(t *testing.T) {
 	f.plan(toSpec)
 	f.events = append(f.events, row{"event": "unlabeled", "label": row{"name": approved}})
 	f.plan(none)
-	f.events = nil
+	f.events = []row{}
 	f.fail = "/events"
 	if f.makeIssue().plan(false) == nil {
 		t.Fatal("approved despite event outage")

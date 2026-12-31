@@ -175,10 +175,6 @@ func (i *issue) running(stage string) error {
 		_ = i.post("The worker applied "+strings.Join(forged, ", ")+" during its own run. Removed the approvals and escalated to an operator.", ping)
 		return i.log(row{"kind": "stage", "item": i.key, "stage": stage, "status": "escalated", "worker": "none", "error": "self-approval"})
 	}
-	if i.approved["abort"] == true {
-		i.action = "abort"
-		return nil
-	}
 	if state != dead || i.entry["head_rewrite"] != nil {
 		return nil
 	}
@@ -237,6 +233,16 @@ func (i *issue) finish(stage string, ciCoding bool) error {
 	return nil
 }
 
+// A retry cannot grant permission to edit another file.
+func needsScopeApproval(blockers map[string]string) bool {
+	for _, reason := range blockers {
+		if path, ok := strings.CutPrefix(reason, "expand approved scope to "); ok && strings.TrimSpace(path) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (i *issue) blocker(stage string, blockers map[string]string) error {
 	n := attempt(i.entry, stage)
 	ids := slices.Sorted(maps.Keys(blockers))
@@ -256,7 +262,8 @@ func (i *issue) blocker(stage string, blockers map[string]string) error {
 		repeated := last == n-1 && slices.Equal(stringList(i.entry["blocker_ids"]), ids)
 		maps.Copy(i.entry, row{"blocker_stage": stage, "blocker_attempt": n, "blocker_ids": ids, "blocker_repeat": repeated})
 	}
-	if i.entry["blocker_repeat"] != true || !slices.Equal(stringList(i.entry["blocker_ids"]), ids) {
+	repeat := i.entry["blocker_repeat"] == true && slices.Equal(stringList(i.entry["blocker_ids"]), ids)
+	if !repeat && !needsScopeApproval(blockers) {
 		i.action = "empty-" + stage + "->respawn"
 		return i.qualify()
 	}

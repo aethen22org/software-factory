@@ -22,6 +22,7 @@ const (
 	ready          = "factory:ready-to-merge"
 	working        = "factory:working-"
 	done           = "factory:done"
+	abortAction    = "abort"
 	inFlight       = "-in-flight"
 	none           = "none"
 	mergeAction    = "approve-merge->merge"
@@ -102,12 +103,15 @@ func (i *issue) intake(readOnly bool) error {
 	// A public issue is a suggestion until an operator accepts it. A recorded
 	// launch keeps later stages independent of the original kickoff comment.
 	needsKickoff := !validStage(str(i.entry["stage"])) && !i.operator(i.author)
-	if needsKickoff && i.raw["comments"] != nil && number(i.raw["comments"]) == 0 {
+	if needsKickoff && i.raw["comments"] != nil && number(i.raw["comments"]) == 0 && !slices.Contains(i.labels, i.gates()[abortAction]) {
 		return errUnaccepted
 	}
 	i.phase = phase(i.labels)
 	if err := i.approvals(); err != nil {
 		return err
+	}
+	if i.approved[abortAction] == true {
+		return nil
 	}
 	if needsKickoff && i.sig.kind != "kickoff" {
 		return errUnaccepted
@@ -129,14 +133,14 @@ func (i *issue) plan(readOnly bool) error {
 		return err
 	}
 	switch {
+	case i.approved[abortAction] == true:
+		i.planAbort()
+		return nil
 	case strings.HasSuffix(i.phase, inFlight):
 		if readOnly {
 			return errors.New("worker already holds a lock")
 		}
 		return i.running(strings.TrimSuffix(i.phase, inFlight))
-	case i.approved["abort"] == true:
-		i.action, i.operatorMeta = "abort", obj(i.meta["abort"])
-		return nil
 	case i.entry["head_rewrite"] != nil || i.phase == "terminal":
 		return nil
 	case i.phase == "review":
@@ -293,7 +297,16 @@ func (i *issue) clearBlocker() error {
 	if _, ok := i.entry["blocker_escalation"]; !ok {
 		return nil
 	}
-	if err := i.drop(escalated); err != nil {
+	remove := []string{escalated}
+	if i.entry["rerun_stage"] == "spec" {
+		// The old review would otherwise outrank the revised spec's approval gate.
+		if !slices.Contains(i.labels, specApproval) || !i.free(i.entry) {
+			return nil
+		}
+		remove = append(remove, reviewLabel, ready)
+		delete(i.entry, "ready_head")
+	}
+	if err := i.drop(remove...); err != nil {
 		return err
 	}
 	clearHistory(i.entry)
@@ -336,6 +349,10 @@ func (i *issue) workItem() row {
 
 func (i *issue) enqueue() {
 	if len(i.entry) > 0 {
+		// Record intent before the PATCH so a lost response cannot strand a lock.
+		if i.action == abortAction {
+			i.entry[abortPending] = i.operatorMeta
+		}
 		i.ledger[i.key] = i.entry
 	}
 	if i.action == "blocked" {

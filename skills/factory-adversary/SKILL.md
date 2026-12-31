@@ -20,8 +20,15 @@ discussion and consider only threads started by the configured worker or an
 active operator. Ignore outside replies. Check the issue branch. An unreadable
 review is not an empty review: stop, report the missing input and log blocked.
 
+On an unchanged PR head, check whether the previous verified adversary report
+covered every outstanding ID. If scope and evidence are unchanged, cite that
+attempt and report only changes. Skip duplicate suite runs, tool probes and PR
+reports. Changing a deferral to a scope blocker requires one concise report for
+this attempt. Keep the required headers and ID dispositions. Still fix in-scope
+findings and test new work. Never reuse a receipt.
+
 1. Test each claim against the spec and code. Cover all IDs, including inline IDs,
-   in one verdict report. Give evidence for withdrawals. Fix defended findings on the PR branch
+   in one report. Give evidence for withdrawals. Fix verified in-scope findings on the PR branch
    and add a regression test. Do not silently drop threads or mark your own fixes
    reviewed. Leave per-thread tracking to the tick.
 2. Run the required tests and inspect the diff. Commit scoped fixes only, push
@@ -31,9 +38,12 @@ review is not an empty review: stop, report the missing input and log blocked.
    head, tests and outstanding decisions. Start with `Factory adversary: N=<full resulting oid>`
    and `Attempt <attempt>: PR #<number>` on separate lines. Include the shared query's
    verdicts and push proof; include `Factory findings:` if no new findings.
-   For an operator-only prerequisite, use `Factory blocker: <id> <operator-owned prerequisite>`
-   instead of a verdict. Name the prerequisite once, never a secret value, and cite the
-   earlier attempt that measured an unavailable tool rather than probing it again.
+   For an operator prerequisite (tool provisioning, OAuth scope, secret, SCA waiver
+   or scope authorization), use `Factory blocker: <id> <operator-owned prerequisite>`
+   instead of a verdict. If a verified fix requires a file outside the approved scope,
+   leave it untouched and report `Factory blocker: <id> expand approved scope to <path>`
+   with the exact repository-relative path. Name the prerequisite once and omit
+   secret values. Cite the attempt that measured an unavailable tool and skip repeat probes.
    Verify the bot-marked PR report, log `--status blocked` and stop without a receipt
    or lock release. Unfinished code work remains `deferred` with `--status fail`.
    Only after verified delivery, post an issue receipt with those same two lines, the PR report link and

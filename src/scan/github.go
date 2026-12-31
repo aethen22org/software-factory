@@ -240,7 +240,7 @@ func (i *issue) labelActor(name string, last time.Time) row {
 		if who == "" {
 			who = field(r["user"], "login")
 		}
-		if timestamp(r).After(last) && i.operator(who) {
+		if timestamp(r).After(last) && !timestamp(r).After(time.Now()) && i.operator(who) {
 			return actor(who, r)
 		}
 		return nil
@@ -271,23 +271,51 @@ func (i *issue) approvals() error {
 	})
 	gates := i.gates()
 	last := latestBot(i.comments)
-	if i.needsEvents(gates) {
+	i.sig = i.command()
+	if i.sig.kind == abortAction || i.needsEvents(gates) {
 		i.events, err = i.pages(i.endpoint() + "/events")
 		if err != nil {
 			return errors.New("unreadable issue events")
 		}
 	}
+	if err = i.labelApprovals(gates, last); err != nil {
+		return err
+	}
+	i.commandApproval(last)
+	return nil
+}
+
+func (i *issue) commandApproval(last time.Time) {
+	if i.sig.kind == abortAction {
+		// A worker can post after the stop request. Reopening the issue,
+		// however, retires every previous abort comment.
+		last = time.Time{}
+		for _, event := range i.events {
+			if event["event"] == "reopened" {
+				last = timestamp(event)
+			}
+		}
+	}
+	if i.sig.at.After(last) && i.sig.at.After(timeOf(obj(i.meta[i.sig.kind])["ts"])) && slices.Contains([]string{"triage", "spec", "merge", abortAction}, i.sig.kind) {
+		i.approved[i.sig.kind], i.meta[i.sig.kind] = true, i.sig.meta
+	}
+}
+
+func (i *issue) labelApprovals(gates map[string]string, last time.Time) error {
 	for gate, label := range gates {
 		if !slices.Contains(i.labels, label) || slices.Contains(i.labels, working+gate) {
 			continue
 		}
-		if meta := i.labelActor(label, last); meta != nil {
-			i.approved[gate], i.meta[gate] = true, meta
+		// A later worker report invalidates approvals, never a standing stop request.
+		after := last
+		if gate == abortAction {
+			after = time.Time{}
 		}
-	}
-	i.sig = i.command()
-	if i.sig.kind != "" && i.sig.at.After(last) && i.sig.at.After(timeOf(obj(i.meta[i.sig.kind])["ts"])) && slices.Contains([]string{"triage", "spec", "merge", "abort"}, i.sig.kind) {
-		i.approved[i.sig.kind], i.meta[i.sig.kind] = true, i.sig.meta
+		if meta := i.labelActor(label, after); meta != nil {
+			i.approved[gate], i.meta[gate] = true, meta
+		} else if gate == abortAction {
+			return errors.New("unverified abort label")
+		}
 	}
 	return nil
 }

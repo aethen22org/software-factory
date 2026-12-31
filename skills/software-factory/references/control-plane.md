@@ -158,11 +158,12 @@ verbatim so a multi-word stage never collapses to `review` (#23 C5).
 | `review` + adversary delivered + 0 open threads + `MERGEABLE`/`CLEAN` | `none`; the tick adds `factory:ready-to-merge` once (#23 C4) |
 | `review` + adversary delivered + open threads | `adversary-delivered->recheck-review` (stage `review-recheck`, lock `factory:working-review-recheck`) with no round limit (#23 C5) |
 | `review-recheck-in-flight` (lock present) | the same process and evidence checks as every other worker |
-| exited review, adversary or recheck + first or changed blocker set | `empty-<stage>->respawn`, retain the lock |
+| verified scope blocker from an exited review, adversary or recheck | escalate on the first report, keep the finding open and wait for an operator |
+| other first or changed blocker set from an exited review stage | `empty-<stage>->respawn`, retain the lock |
 | exited worker + same blocker IDs on consecutive attempts of that stage | `<key> <stage> blocked`; add `factory:escalated` before releasing the lock, no respawn |
 | `escalated` | `none` until a fresh operator `factory: rerun <stage>`; keep the label until delivery is proved |
 | unreadable mergeability / thread read | Wait for verifiable evidence. Never add readiness (#23 C4). |
-| any phase + your `factory:abort` | `abort` |
+| any phase + your `factory:abort` | `abort-wait` while PID status is live or uncertain, then `abort` closes as not planned and sets `factory:done` |
 | `*-in-flight` (working label) | keep the lock while alive or uncertain. Only confirmed exits can trigger a retry. |
 | `terminal` (`factory:done` / `factory:blocked`) | `none` |
 
@@ -177,8 +178,9 @@ Unverified reads block readiness. Rechecks use the outstanding IDs until they
 are resolved, with no attempt limit.
 
 `Factory blocker: <id> <operator-owned prerequisite>` is a disposition for missing
-provisioning, permission, a secret or a waiver decision. It is not a code deferral
-(`Factory verdict: <id> deferred`, still a failed delivery). A blocker overrides
+provisioning, permission, a secret, a waiver decision or scope authorization.
+Use `Factory blocker: <id> expand approved scope to <path>` for a verified
+out-of-scope edit. In-scope deferrals remain failed deliveries. A blocker overrides
 even a fixed or withdrawn verdict for the same ID. It cannot prove delivery, trigger
 a recheck or permit readiness. A later report must explicitly retire the ID.
 
@@ -192,7 +194,10 @@ evidence never authorize this transition. A successful pause logs `kind=escalate
 there is no issue comment. Cards have no issue label to apply.
 
 The tick clears the blocker escalation directly, outside ordinary `keep_labels`
-pruning, only after the forced attempt delivers. A failed removal leaves the label
+pruning, only after the forced attempt delivers. For an operator-requested spec
+rerun, wait for the worker to exit and verify `factory:spec-approval` before
+retiring the old review and readiness labels. Require fresh spec approval.
+A failed removal leaves the label
 in place and logs `kind=prune status=fail`. A blocked rerun cannot reopen its own
 pause. The verified merge gate still takes precedence over a rerun.
 
