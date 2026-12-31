@@ -71,6 +71,7 @@ func TestInstalledDailyEntry(t *testing.T) {
 		t.Setenv(key, "")
 	}
 	home, root := t.TempDir(), t.TempDir()
+	t.Chdir(root)
 	t.Setenv("HERMES_HOME", filepath.ToSlash(home))
 	t.Setenv("FACTORY_REPO", filepath.ToSlash(root))
 	t.Setenv("FACTORY_CONFIG", filepath.ToSlash(filepath.Join(root, "config.yaml")))
