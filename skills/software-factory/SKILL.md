@@ -122,7 +122,15 @@ of the ordinary refresh below. Do not install or resume writers until restore is
 
 The 9am daily job, when enabled, runs `bin/factory daily-review` on `logs/progress.jsonl` and files at most three non-duplicate improvement issues in **software-factory**. Check open and recently closed issues. For a previously fixed problem, require evidence that it recurred after the fix reached Hermes. Check the current code and distinguish observed symptoms from possible causes. Account for changes in scope when comparing durations.
 
-Cite the stage, exact tracked skill path, observed counts, durations or sanitized errors, proposed edit and test. Treat configured skills as candidates until the launch log confirms them. Never auto-approve, install, change jobs, push logs to default or loosen a gate.
+Use `cron_health` for Hermes execution and delivery outcomes. The tick caches
+measurements across scheduler history rotation. The next successful review
+covers those measurements through its report timestamp. Its own result appears
+in the following report. Treat catch-up groups and silent deliveries as context.
+Use the latest examples to check impact on issues. A later successful run can
+show recovery without proving the cause was fixed. Leave raw cron data to the
+Go collector.
+
+Cite the affected stage or job, exact tracked file, observed counts, durations or sanitized errors, proposed edit and test. Treat configured skills as candidates until the launch log confirms them. Never auto-approve, install, change jobs, push logs to default or loosen a gate.
 
 **#35 routines and runtimes exception.** A software-factory issue or an owner-approved daily-review proposal may change factory-owned files under `$HERMES_HOME` through the same gates. Only the post-merge orchestrator refreshes the control plane first: `git fetch origin`, switch to the default branch, `git merge --ff-only origin/<default>`, stop if it diverges, confirm HEAD equals the refreshed remote default and the merged commit — then build with `go -C src run ./cmd/build`, verify `bin/factory version --check`, run `FACTORY_ORCHESTRATOR=1 bin/factory sync-runtime`, confirm its sync log entry, then `--check`. Sync derives the default branch from origin itself (`git ls-remote --symref origin HEAD`) and refuses a config `default_branch` that disagrees, a remote commit that is not present locally, and a stale checkout report. Authority is enforced in code, not prose: install and `--ping` (preview included) need the orchestrator context; a stage worker — detected by its own script or cwd under `runs/` — installs nothing, pings nothing and reads neither live store, while the daily audit (`FACTORY_AUDIT=1`) still reads both. Install only `sync_surface` declarations and bytes from that remote default commit. Track guidance in the repo or the next sync reverts it. `scripts/factory-config.yaml` is **generated** from merged `config.yaml`, never committed.
 

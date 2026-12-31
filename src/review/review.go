@@ -16,6 +16,7 @@ import (
 
 	"software-factory/cleanup"
 	"software-factory/config"
+	"software-factory/cronhealth"
 	"software-factory/install"
 	"software-factory/runner/host"
 )
@@ -50,6 +51,7 @@ type daily struct {
 	Hours      int                         `json:"window_hours"`
 	Ticks      int                         `json:"ticks"`
 	TickErrors int                         `json:"tick_errors"`
+	Cron       cronhealth.Report           `json:"cron_health"`
 	Stages     int                         `json:"stages"`
 	Health     map[string]*stageHealth     `json:"health"`
 	Stalled    []string                    `json:"stalled"`
@@ -100,9 +102,16 @@ func run(cfg config.Config, args []string, w io.Writer, gh, self command, now ti
 	if err != nil {
 		return err
 	}
-	recent := recentEvents(events, now.Add(-time.Duration(*hours)*time.Hour))
+	since := now.Add(-time.Duration(*hours) * time.Hour)
+	recent := recentEvents(events, since)
 	report := daily{Hours: *hours, Health: map[string]*stageHealth{}, Stalled: []string{}, Stalls: []stall{}, Errors: []failure{}}
 	report.summarize(cfg, w, events, recent)
+	report.Cron = cronhealth.Snapshot(cfg, since, now)
+	cronJSON, err := json.Marshal(report.Cron)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(w, "cron_health", string(cronJSON))
 	report.CI = mainCI(cfg, gh, now)
 	ciJSON, err := json.Marshal(report.CI)
 	if err != nil {
