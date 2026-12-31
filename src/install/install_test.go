@@ -64,6 +64,7 @@ func git(t *testing.T, repo string, args ...string) string {
 }
 
 func fixture(t *testing.T) (config.Config, string) {
+	t.Chdir(t.TempDir())
 	t.Helper()
 	temp := t.TempDir()
 	root := filepath.Join(temp, "checkout")

@@ -39,6 +39,7 @@ const refRoute = repoAPI + "git/ref/heads/main"
 const jobsRoute = repoAPI + "actions/runs/123/attempts/1/jobs?per_page=100"
 
 func setup(t *testing.T) *fixture {
+	t.Chdir(t.TempDir())
 	t.Helper()
 	root := t.TempDir()
 	caller := []byte("trusted workflow")
