@@ -57,6 +57,7 @@ func fakeGH(args ...string) ([]byte, error) {
 	return nil, errBadResponse
 }
 func planForTest(t *testing.T) *plan {
+	t.Chdir(t.TempDir())
 	t.Helper()
 	root := t.TempDir()
 	cfg := config.Config{Root: filepath.Join(root, "control"), State: filepath.Join(root, "state"), Runs: filepath.Join(root, "runs"), Progress: filepath.Join(root, logFile), Ledger: filepath.Join(root, ledgerFile), Paths: map[string]string{"local_root": root}, Raw: row{"owners": row{"org": "org"}}}
