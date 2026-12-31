@@ -16,9 +16,13 @@ attempt count or review round count ends a job.
 
 A retry rechecks all known process IDs, including Windows children. On success
 the launcher replaces the dead process list with the new PID. Counters stay per
-stage. A legacy `run_attempt` applies only to its recorded stage. An abort
-suppresses further launches and preserves the checkout. Only the authorized daily
-review can dispose of verified finished work.
+stage. A legacy `run_attempt` applies only to its recorded stage.
+
+An operator's `factory:abort` blocks launches, handoffs and merges, even if a
+worker posts a later report. The scanner shows `abort-wait` while a process
+is live or uncertain. It rechecks the operator and processes before closing
+as not planned with `factory:done` and releasing the lock. The PR and checkout
+stay intact. Only daily review can dispose of verified finished work.
 
 ## One launcher for every attempt
 

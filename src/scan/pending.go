@@ -114,11 +114,11 @@ func (i *issue) retryPending(action string) bool {
 	if !i.retryTarget(stage) {
 		return false
 	}
-	// A receipt may have arrived after the worker exited. Repeat the same
-	// check that selected this retry and bind it to the current PR head.
+	// A receipt or scope blocker may have arrived after the worker exited.
+	// Recheck the current PR head before launching a replacement.
 	if strings.HasPrefix(action, "empty-") || stage == "coding" && i.enrolled() {
 		delivered, err := i.delivered(stage)
-		if err != nil || delivered {
+		if err != nil || delivered || i.pr != nil && needsScopeApproval(i.pr.current.blockers) {
 			return false
 		}
 	}

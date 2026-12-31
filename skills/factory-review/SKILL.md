@@ -35,11 +35,13 @@ blocked rather than reporting a clean review.
 2. For `review`, give each distinct finding a stable `Factory findings: <id> <path>:<line>`
    in the report, with consequence, evidence and suggested fix. Use `Factory findings:`
    alone if clean. Do not rely on inline writes. For `review-recheck`, re-list the
-   assigned IDs, including inline IDs, and give each a verdict per the shared query.
+   assigned IDs, including inline IDs, and give each a disposition per the shared query.
    Revisit the existing thread until resolved. Never start a duplicate thread.
    In either stage, use `Factory blocker: <id> <operator-owned prerequisite>` only
-   for operator action, not an unfinished code fix (`deferred`). Name it once without
-   secret values. Cite the earlier attempt that measured an unavailable tool and do
+   for operator action. If a verified fix requires a file outside the approved scope,
+   report `Factory blocker: <id> expand approved scope to <path>` with the exact
+   repository-relative path. Unfinished in-scope work stays `deferred`. Name the blocker
+   once without secret values. Cite the attempt that measured an unavailable tool and do
    not measure it again. Keep the findings declaration even on a blocked attempt.
 3. Use `gh pr review --comment --body-file` for the PR report, giving the reviewed
    head, tests, thread IDs and dispositions even if clean. Start the report with

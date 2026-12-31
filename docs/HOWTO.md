@@ -129,7 +129,7 @@ Approvals, as tags (preferred, one click in the GitHub UI):
 | `factory:approve-spec` | spec accepted → coding stage starts |
 | `factory:revise-spec` | spec rerun; must come with a comment carrying your notes |
 | `factory:approve-merge` | PR merged (only if CI green and no open review threads) |
-| `factory:abort` | stop further launches and retain the working files |
+| `factory:abort` | stop launches and merges, wait for workers to exit, then close as not planned |
 
 Comments, exact strings (fallback when you'd rather type than tag):
 
@@ -143,9 +143,18 @@ Comments, exact strings (fallback when you'd rather type than tag):
 | `factory: approve merge` | same as the tag |
 | `factory: abort` | same as the tag |
 
+Apply `factory:abort` to the **issue**. Leave it there for the scanner.
+Once all recorded workers have exited, the scanner replaces factory labels
+with `factory:done`. It keeps other labels, the PR and unmerged work.
+Daily review can then retire verified disposable files. A paused tick
+processes the request when it resumes.
+
 Use `factory: rerun <stage>` to request another attempt of a stage that is
 no longer in flight. Add `: <scope>` to target specific findings. The scanner
 ignores duplicate requests for an already delivered attempt.
+When a required fix is outside the approved scope, the scanner escalates
+the finding. Request a revised spec with `factory: rerun spec: <changes>`
+and approve the new spec before coding continues.
 
 ## 5. From a draft to a merge
 

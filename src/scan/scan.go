@@ -168,6 +168,7 @@ func (e *engine) tick() error {
 		return err
 	}
 	spawned, merges := e.dispatch()
+	e.work = slices.DeleteFunc(e.work, func(job row) bool { return job["action"] == abortAction })
 	popped := e.purge(repos, merges)
 	if err := e.save(); err != nil {
 		return err
@@ -188,11 +189,7 @@ func (e *engine) scanRepo(repo string) {
 		e.problem(repo + " issue list unavailable")
 		return
 	}
-	for _, key := range slices.Sorted(maps.Keys(e.ledger)) {
-		if strings.HasPrefix(key, repo+"#") && e.ledger[key]["landing"] != nil {
-			e.recoverLanding(key)
-		}
-	}
+	open := map[string]bool{}
 	for _, raw := range issues {
 		if raw["pull_request"] != nil || raw["state"] != "open" {
 			continue
@@ -202,9 +199,11 @@ func (e *engine) scanRepo(repo string) {
 			e.problem(repo + " invalid issue data")
 			continue
 		}
+		open[item.key] = true
 		if item.entry["landing"] != nil {
 			continue
 		}
+		delete(item.entry, abortPending)
 		if err = item.plan(false); errors.Is(err, errUnaccepted) {
 			continue
 		} else if err != nil {
@@ -213,6 +212,20 @@ func (e *engine) scanRepo(repo string) {
 		}
 		item.enqueue()
 	}
+	e.recoverTracked(repo, open)
+}
+
+func (e *engine) recoverTracked(repo string, open map[string]bool) {
+	for _, key := range slices.Sorted(maps.Keys(e.ledger)) {
+		if !strings.HasPrefix(key, repo+"#") {
+			continue
+		}
+		if e.ledger[key]["landing"] != nil {
+			e.recoverLanding(key)
+		} else if !open[key] && e.ledger[key]["phase"] != "terminal" {
+			e.closedAbort(key)
+		}
+	}
 }
 
 func (e *engine) dispatch() ([]row, []row) {
@@ -220,6 +233,8 @@ func (e *engine) dispatch() ([]row, []row) {
 	for _, work := range e.work {
 		a := str(work["action"])
 		switch {
+		case a == abortAction:
+			e.result(work, abortAction, e.abort(work))
 		case handoff(a): // The agent must ask for this exact handoff separately.
 		case a == mergeAction || a == "resume-landing":
 			merges = append(merges, e.result(work, "merge", e.merge(work)))
