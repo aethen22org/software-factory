@@ -10,6 +10,7 @@ import (
 	"software-factory/analysis"
 	"software-factory/cleanup"
 	"software-factory/config"
+	"software-factory/cronhealth"
 	"software-factory/gate"
 	"software-factory/install"
 	"software-factory/pilot"
@@ -56,6 +57,10 @@ func cron(c config.Config, name string) error {
 	}
 	if name == dailyJob {
 		return os.Setenv("FACTORY_DAILY", "1")
+	}
+	// Telemetry is best effort. Never stop issue work on a history outage.
+	if err := cronhealth.Capture(c); err != nil {
+		fmt.Fprintln(os.Stderr, "factory: cron history unavailable")
 	}
 	return nil
 }

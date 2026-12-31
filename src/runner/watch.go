@@ -19,39 +19,6 @@ type heartbeat struct {
 	Script string  `json:"script"`
 }
 
-type cronJob struct {
-	Name, State, Script string
-	Monitor             string `json:"monitor_script"`
-	Enabled             bool
-}
-
-func enabled(path, script string) bool {
-	data, err := os.ReadFile(filepath.Clean(path))
-	var store struct{ Jobs []cronJob }
-	if err != nil || json.Unmarshal(data, &store) != nil {
-		return false
-	}
-	name := "software-factory-tick"
-	if script == "daily-review-job.sh" {
-		name = "software-factory-daily-review"
-	}
-	count := 0
-	for _, job := range store.Jobs {
-		if job.Name != name {
-			continue
-		}
-		count++
-		actual := job.Monitor
-		if name == "software-factory-daily-review" {
-			actual = job.Script
-		}
-		if !job.Enabled || job.State == "paused" || actual != script {
-			return false
-		}
-	}
-	return count == 1
-}
-
 func composeFile(cfg config.Config, installed bool) string {
 	if installed {
 		return filepath.Join(cfg.Home, "runtime", "software-factory", "runner-compose.yml")
@@ -80,7 +47,16 @@ func installedFiles(cfg config.Config, script string) bool {
 			return false
 		}
 	}
-	return enabled(jobs, script)
+	factory, err := config.FactoryJobs(cfg.Home)
+	if err != nil {
+		return false
+	}
+	if script == "factory-scan.sh" {
+		j := factory[config.TickName]
+		return j.Active() && j.Monitor == script
+	}
+	j := factory[config.DailyName]
+	return j.Active() && j.Script == script
 }
 
 // ActiveJob verifies the installed profile, source job and pinned caller.
