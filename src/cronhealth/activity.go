@@ -28,7 +28,7 @@ SELECT a.seq, coalesce(m.role,''), coalesce(m.tool_name,''), coalesce(m.tool_cal
  coalesce(m.role='assistant' AND lower(trim(m.content,char(9,10,13,32)))='tick: nothing actionable.',0),
  CASE
  WHEN m.role='assistant' THEN coalesce(m.tool_calls,'')
- WHEN m.role='user' AND instr(m.content,?2)>0 THEN substr(m.content,instr(m.content,?2)+length(?2),65536)
+ WHEN m.role='user' AND instr(m.content,?3)>0 THEN substr(m.content,instr(m.content,?3)+length(?3),65536)
  WHEN m.role='tool' AND m.tool_name='terminal' AND json_valid(m.content) THEN
   CASE WHEN m.content->>'status' IN ('blocked','denied','disabled') THEN 'denied'
        WHEN m.content->>'status'='pending_approval' THEN ''
@@ -38,11 +38,11 @@ SELECT a.seq, coalesce(m.role,''), coalesce(m.tool_name,''), coalesce(m.tool_cal
  ELSE '' END
 FROM session_admissions a JOIN sessions s ON s.id=a.target_session_id AND s.source='cron'
 LEFT JOIN messages m ON m.session_id=s.id AND m.id>a.transcript_mark
-WHERE a.principal_id='cron-owner' AND a.request_id=?1
+WHERE a.principal_id='cron-owner' AND a.request_id=('cron:' || ?1 || ':' || ?2)
 ORDER BY m.id`
 
 func activityFor(db *sql.DB, jobID, executionID string) (activity, error) {
-	rows, err := db.Query(activityQuery, "cron:"+jobID+":"+executionID, "### Current output\n\n```\n")
+	rows, err := db.Query(activityQuery, jobID, executionID, "### Current output\n\n```\n")
 	if err != nil {
 		return activity{}, err
 	}
