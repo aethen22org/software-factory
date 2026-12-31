@@ -297,7 +297,16 @@ func (i *issue) clearBlocker() error {
 	if _, ok := i.entry["blocker_escalation"]; !ok {
 		return nil
 	}
-	if err := i.drop(escalated); err != nil {
+	remove := []string{escalated}
+	if i.entry["rerun_stage"] == "spec" {
+		// The old review would otherwise outrank the revised spec's approval gate.
+		if !slices.Contains(i.labels, specApproval) || !i.free(i.entry) {
+			return nil
+		}
+		remove = append(remove, reviewLabel, ready)
+		delete(i.entry, "ready_head")
+	}
+	if err := i.drop(remove...); err != nil {
 		return err
 	}
 	clearHistory(i.entry)

@@ -84,3 +84,27 @@ func TestLateScopeBlockerStopsPendingRetry(t *testing.T) {
 	}
 	f.plan("blocked")
 }
+
+func TestScopeRevisionReturnsToSpecApproval(t *testing.T) {
+	f := scopeFixture(t, "adversary", scopeReport)
+	entry := f.plan("blocked").entry
+	f.labels(escalated, reviewLabel)
+	f.events = []row{labeled(author, 9, escalated)}
+	f.comments = []row{post(author, 10, "rerun spec: revise the approved paths")}
+	f.plan("rerun-spec")
+	entry["stage"], entry["rerun_stage"], entry["spec_attempt"], entry["run_started_at"] = "spec", "spec", 1, at(11)
+	f.comments = append(f.comments, post(author, 12, spec))
+	f.plan(none)
+	if f.called("--remove-label " + escalated) {
+		t.Fatal("released without the spec approval gate")
+	}
+	f.labels(escalated, reviewLabel, specApproval)
+	i := f.plan(none)
+	if !slices.Equal(i.labels, []string{specApproval}) || entry["phase"] != awaitSpec || entry["pr"] != prNum {
+		t.Fatal(i.labels, entry["phase"])
+	}
+	f.labels(i.labels...)
+	f.plan(none)
+	f.comments = append(f.comments, post(author, 13, "go"))
+	f.plan(toCoding)
+}

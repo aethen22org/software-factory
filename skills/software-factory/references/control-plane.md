@@ -194,7 +194,10 @@ evidence never authorize this transition. A successful pause logs `kind=escalate
 there is no issue comment. Cards have no issue label to apply.
 
 The tick clears the blocker escalation directly, outside ordinary `keep_labels`
-pruning, only after the forced attempt delivers. A failed removal leaves the label
+pruning, only after the forced attempt delivers. For an operator-requested spec
+rerun, wait for the worker to exit and verify `factory:spec-approval` before
+retiring the old review and readiness labels. Require fresh spec approval.
+A failed removal leaves the label
 in place and logs `kind=prune status=fail`. A blocked rerun cannot reopen its own
 pause. The verified merge gate still takes precedence over a rerun.
 
