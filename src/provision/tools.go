@@ -55,7 +55,7 @@ func WorkerPath(root string) string {
 
 func workerPath(platform, base, path string) string {
 	if platform == "windows" {
-		for _, name := range []string{"terraform", "sops", "age", "aws", "bash", "node", "jq"} {
+		for _, name := range []string{"curl", "terraform", "sops", "age", "aws", "bash", "node", "jq"} {
 			if file := windowsTool(base, name); file != "" {
 				path = filepath.Dir(file) + string(os.PathListSeparator) + path
 			}
@@ -72,6 +72,17 @@ func versioned(name string) bool {
 
 func windowsTool(base, name string) string {
 	switch name {
+	case "curl":
+		// Hermes Git Bash prepends a debug curl that warns before its version.
+		// Windows hard-links its own curl to the component store.
+		dir := filepath.Join(os.Getenv("SystemRoot"), "System32")
+		if !filepath.IsAbs(dir) || strings.ContainsRune(dir, os.PathListSeparator) || config.Redirected(dir) {
+			return ""
+		}
+		if info, err := fs.Lstat(os.DirFS(dir), "curl.exe"); err == nil && info.Mode().IsRegular() {
+			return filepath.Join(dir, "curl.exe")
+		}
+		return ""
 	case "bash":
 		if file := knownFile(os.Getenv("ProgramFiles"), "Git", "bin", "bash.exe"); file != "" {
 			return file
