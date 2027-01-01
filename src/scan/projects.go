@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -86,31 +87,159 @@ func rows(value any) []row {
 }
 func nodes(parent row, name string) []row { return rows(obj(parent[name])["nodes"]) }
 
-const listProjects = `query($org:String!) { organization(login:$org) { projectsV2(first:100) {
- nodes { number items(first:100) { nodes { id type isArchived createdAt creator { login }
- content { ... on DraftIssue { title } } status: fieldValueByName(name:"Status") {
- ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } } }`
+const listProjects = `query($org:String!, $after:String) {
+ organization(login:$org) { projectsV2(first:100, after:$after) {
+  pageInfo { hasNextPage endCursor }
+  nodes { id number closed }
+ } }
+}`
 
-func (e *engine) projects() error {
+const projectItems = `query($project:ID!, $field:String!, $after:String) {
+ node(id:$project) { ... on ProjectV2 {
+  id viewerCanUpdate
+  field(name:$field) { ... on ProjectV2SingleSelectField { id options { id name } } }
+  items(first:100, after:$after) {
+   pageInfo { hasNextPage endCursor }
+   nodes { id type isArchived createdAt creator { login }
+    content { __typename ... on DraftIssue { title }
+     ... on Issue { number state stateReason repository { nameWithOwner }
+      labels(first:100) { nodes { name } pageInfo { hasNextPage } }
+     }
+    }
+    status: fieldValueByName(name:$field) { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+   }
+  }
+ } }
+}`
+
+const statusMutation = `mutation($project:ID!, $item:ID!, $field:ID!, $option:String!){
+ updateProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field,value:{singleSelectOptionId:$option}}) { projectV2Item { id } }
+}`
+
+func nextPage(page row, vars row) (bool, error) {
+	info := obj(page["pageInfo"])
+	if info["hasNextPage"] == false {
+		return false, nil
+	}
+	cursor := str(info["endCursor"])
+	if info["hasNextPage"] != true || cursor == "" || cursor == vars["after"] {
+		return false, errors.New("incomplete project page")
+	}
+	vars["after"] = cursor
+	return true, nil
+}
+
+func (e *engine) projects(sync bool) error {
 	org := field(e.cfg.Raw["owners"], "org")
 	if org == "" {
 		return nil
 	}
-	data, err := e.graph(listProjects, row{"org": org})
-	if err != nil {
-		return err
-	}
-	projects := nodes(obj(data["organization"]), "projectsV2")
-	if len(projects) == 0 {
-		e.lines = append(e.lines, "PROJECTS none")
-	}
-	for _, p := range projects {
-		for _, card := range nodes(p, "items") {
-			e.card(fmt.Sprintf("%s/%d", org, number(p["number"])), card)
+	vars := row{"org": org}
+	for {
+		data, err := e.graph(listProjects, vars)
+		if err != nil {
+			return err
+		}
+		page := obj(obj(data["organization"])["projectsV2"])
+		projects := rows(page["nodes"])
+		if len(projects) == 0 && vars["after"] == nil {
+			e.lines = append(e.lines, "PROJECTS none")
+		}
+		for _, p := range projects {
+			if p["closed"] != false {
+				continue
+			}
+			if err := e.project(org, p, sync); err != nil {
+				return err
+			}
+		}
+		if more, err := nextPage(page, vars); !more {
+			return err
 		}
 	}
-	return nil
 }
+
+// A linked card mirrors the issue. Reading a draft for handoff validation
+// must never write a status, and a board column never grants approval.
+func (e *engine) project(org string, p row, sync bool) error {
+	cfg := obj(e.cfg.Raw["projects"])
+	n := number(p["number"])
+	name := fmt.Sprintf("%s/%d", org, n)
+	vars := row{"project": p["id"], "field": cfg["status_field"]}
+	for {
+		data, err := e.graph(projectItems, vars)
+		board := obj(data["node"])
+		if err != nil || str(board["id"]) == "" || board["id"] != p["id"] {
+			return errors.New("cannot read project " + name)
+		}
+		for _, card := range nodes(board, "items") {
+			if sync && n == number(cfg["board"]) {
+				e.syncCard(board, card)
+			}
+			e.card(name, card)
+		}
+		if more, err := nextPage(obj(board["items"]), vars); !more {
+			return err
+		}
+	}
+}
+
+func (e *engine) cardStatus(content row) string {
+	repo := field(content["repository"], "nameWithOwner")
+	if content["__typename"] != "Issue" || number(content["number"]) < 1 ||
+		!slices.ContainsFunc(e.watched, func(r string) bool { return strings.EqualFold(r, repo) }) {
+		return ""
+	}
+	if content["state"] == "CLOSED" {
+		return map[string]string{"COMPLETED": "Done", "NOT_PLANNED": "Cancelled"}[str(content["stateReason"])]
+	}
+	page := obj(content["labels"])
+	if content["state"] != "OPEN" || obj(page["pageInfo"])["hasNextPage"] != false {
+		return ""
+	}
+	labels, err := labelsOf(row{"labels": page["nodes"]})
+	if err != nil {
+		return ""
+	}
+	switch strings.TrimSuffix(phase(labels), inFlight) {
+	case "queued", "await-owner-acceptance":
+		return "Backlog"
+	case "triage", awaitTriage:
+		return "Triage"
+	case "spec", awaitSpec:
+		return "Approved"
+	case "coding":
+		return "Building"
+	case "review", "adversary", "review-recheck", "await-merge":
+		return "Review"
+	}
+	return ""
+}
+
+func (e *engine) syncCard(board, card row) {
+	if card["type"] != "ISSUE" || card["isArchived"] != false || str(card["id"]) == "" {
+		return
+	}
+	status := e.cardStatus(obj(card["content"]))
+	if status == "" || status == field(card["status"], "name") {
+		return
+	}
+	f := obj(board["field"])
+	for _, opt := range rows(f["options"]) {
+		if opt["name"] != status || str(opt["id"]) == "" || str(f["id"]) == "" || board["viewerCanUpdate"] != true {
+			continue
+		}
+		reply, err := e.graph(statusMutation, row{"project": board["id"], "item": card["id"], "field": f["id"], "option": opt["id"]})
+		item := obj(reply["updateProjectV2ItemFieldValue"])["projectV2Item"]
+		if err == nil && field(item, "id") == card["id"] {
+			card["status"] = row{"name": status}
+			return
+		}
+		break
+	}
+	e.problem("project item " + str(card["id"]) + " status pending " + status)
+}
+
 func (e *engine) card(project string, card row) {
 	key := "project:" + project + "/card/" + str(card["id"])
 	if !projectKey.MatchString(key) {
@@ -142,50 +271,4 @@ func (e *engine) card(project string, card row) {
 	operator := row{"actor": creator, "ts": card["createdAt"]}
 	e.queue(row{"key": key, "project": project, "card": card["id"], "operator": operator,
 		"title": strings.TrimSpace(field(card["content"], "title")), "action": newRepo, "stage": "triage"}, entry)
-}
-
-const linkedQuery = `query($org:String!, $board:Int!){ organization(login:$org) { projectV2(number:$board) {
- id items(first:100) { nodes { id content { __typename ... on Issue { number repository { nameWithOwner } } } } }
- fields(first:100){ nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } }
-} } }`
-const doneMutation = `mutation($project:ID!, $item:ID!, $field:ID!, $option:String!){
- updateProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field,value:{singleSelectOptionId:$option}}) { projectV2Item { id } }
-}`
-
-func (i *issue) cardDone() error {
-	org := field(i.cfg.Raw["owners"], "org")
-	if org == "" {
-		return nil
-	}
-	board := obj(i.cfg.Raw["projects"])
-	data, err := i.graph(linkedQuery, row{"org": org, "board": max(1, number(board["board"]))})
-	if err != nil {
-		return nil
-	} // Cards mirror issues, a missing project credential is not a gate.
-	project := obj(obj(data["organization"])["projectV2"])
-	card := i.linkedCard(project)
-	if card == "" {
-		return nil
-	}
-	for _, f := range nodes(project, "fields") {
-		if f["name"] != board["status_field"] {
-			continue
-		}
-		for _, opt := range rows(f["options"]) {
-			if opt["name"] == "Done" {
-				_, err = i.graph(doneMutation, row{"project": project["id"], "item": card, "field": f["id"], "option": opt["id"]})
-				return err
-			}
-		}
-	}
-	return nil
-}
-func (i *issue) linkedCard(project row) string {
-	for _, item := range nodes(project, "items") {
-		c := obj(item["content"])
-		if c["__typename"] == "Issue" && field(c["repository"], "nameWithOwner") == i.repo && number(c["number"]) == i.num {
-			return str(item["id"])
-		}
-	}
-	return ""
 }

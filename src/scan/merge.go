@@ -211,9 +211,6 @@ func (i *issue) confirm() error {
 	if err = i.drop(reviewLabel, ready, i.gates()["merge"]); err != nil {
 		return err
 	}
-	if err = i.cardDone(); err != nil {
-		return err
-	}
 	approval := obj(obj(obj(i.entry["landing"])["approval_meta"])["merge"])
 	delete(i.entry, "landing")
 	delete(i.entry, "repair")

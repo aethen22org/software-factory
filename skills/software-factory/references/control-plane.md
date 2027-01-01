@@ -15,7 +15,7 @@ Examples use checkout-relative paths. In a worker, use the installed `factory` o
 | `owners.org` | org whose repos **and** Projects boards are watched (`aethen22org`) |
 | `local_root` | where clones and new repos land (`C:/github`) |
 | `projects.board` | Projects v2 board number (1 = "Software Factory") |
-| `projects.status_field` | built-in Status field, drives card phase |
+| `projects.status_field` | single-select field mirroring linked issue phases |
 | `projects.custom_fields` | `Complexity`, `Work type`, `Target repo` |
 | `projects.card_rule` | draft card opened by active operator in Backlog = create-a-new-repository |
 | `operator_team` | GitHub organization and team slug. Only active members can issue commands. |
@@ -167,7 +167,19 @@ verbatim so a multi-word stage never collapses to `review` (#23 C5).
 | `*-in-flight` (working label) | keep the lock while alive or uncertain. Only confirmed exits can trigger a retry. |
 | `terminal` (`factory:done` / `factory:blocked`) | `none` |
 
-Projects cards map Status → phase: `Backlog→queued`, `Triage→triage`, `Approved→approved`, `Building→coding`, `Review→review`, `Done→terminal`. Only `DRAFT_ISSUE` cards created by an active operator in `Backlog` produce work (`triage-new-repo`); cards linked to issues are handled by the issue pipeline.
+Only `DRAFT_ISSUE` cards created by an active operator in Backlog produce `triage-new-repo` work. Linked issues use the issue pipeline. After dispatch, each tick updates the configured board from the live issue state.
+
+| Issue stage | Status |
+| --- | --- |
+| Queued or waiting for acceptance | Backlog |
+| Triage or waiting for triage approval | Triage |
+| Writing or awaiting approval of a spec | Approved |
+| Coding | Building |
+| Review, adversary, recheck or waiting to merge | Review |
+| Closed as completed | Done |
+| Closed as not planned | Cancelled |
+
+Archived cards, issues outside the watched repositories and open issues without a mapped stage keep their current status. Board writes are retried on later ticks independently of issue completion. A card move never approves a stage.
 
 ## Review evidence (#23 C4, C5 and F4)
 

@@ -157,9 +157,6 @@ func (e *engine) tick() error {
 	for _, repo := range repos {
 		e.scanRepo(repo)
 	}
-	if err := e.projects(); err != nil {
-		e.problem("projects " + err.Error())
-	}
 	for key, entry := range e.ledger {
 		if err := e.collect(key, entry); err != nil {
 			e.problem(key + " summary unavailable")
@@ -171,6 +168,11 @@ func (e *engine) tick() error {
 		return err
 	}
 	spawned, merges := e.dispatch()
+	// Read labels after dispatch, including fresh worker locks and closures.
+	// Drafts are handed off separately through pending.json.
+	if err := e.projects(true); err != nil {
+		e.problem("projects " + err.Error())
+	}
 	e.work = slices.DeleteFunc(e.work, func(job row) bool { return job["action"] == abortAction })
 	popped := e.purge(repos, merges)
 	if err := e.save(); err != nil {

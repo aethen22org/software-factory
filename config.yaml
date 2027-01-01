@@ -76,7 +76,7 @@ assert_surface:
 
 projects:
   board: 1                 # "Software Factory" (GraphQL id PVT_kwDOCtu-p84Bw3DL)
-  status_field: Status     # Backlog / Triage / Approved / Building / Review / Done
+  status_field: Status     # Backlog / Triage / Approved / Building / Review / Done / Cancelled
   custom_fields:
     complexity: Complexity    # low / medium / high   (PVTSSF_lADOCtu-p84Bw3DLzhuxwzQ)
     type: Work type           # enhancement / bugfix  (PVTSSF_lADOCtu-p84Bw3DLzhuxwzU)
