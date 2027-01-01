@@ -134,6 +134,7 @@ func TestUpgradeRequests(t *testing.T) {
 
 func TestWorkerPath(t *testing.T) {
 	base := t.TempDir()
+	t.Setenv("SystemRoot", base)
 	t.Setenv("LOCALAPPDATA", base)
 	t.Setenv("ProgramFiles", "")
 	t.Setenv("PATH", "old")

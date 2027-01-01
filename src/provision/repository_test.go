@@ -96,6 +96,7 @@ func TestInstalledRepositoryCooldown(t *testing.T) {
 
 func TestWindowsProjectPath(t *testing.T) {
 	base := t.TempDir()
+	t.Setenv("SystemRoot", base)
 	t.Setenv("ProgramFiles", base)
 	node := filepath.Join(base, "Programs", "nodejs", "node.exe")
 	bash := filepath.Join(base, "Git", "bin", "bash.exe")
@@ -113,6 +114,20 @@ func TestWindowsProjectPath(t *testing.T) {
 	path := filepath.SplitList(workerPath("windows", base, "system"))
 	if len(path) != 3 || path[0] != filepath.Dir(node) || path[1] != filepath.Dir(bash) || path[2] != "system" {
 		t.Fatal(path)
+	}
+	curl := filepath.Join(base, "System32", "curl.exe")
+	if err := config.WriteFile(filepath.Join(base, "component.exe"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Dir(curl), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(base, "component.exe"), curl); err != nil {
+		t.Fatal(err)
+	}
+	path = filepath.SplitList(workerPath("windows", base, "ucrt64"))
+	if windowsTool(base, "curl") != curl || len(path) != 4 || path[1] != filepath.Dir(bash) || path[2] != filepath.Dir(curl) || path[3] != "ucrt64" {
+		t.Fatal("expected Git Bash first, then Windows curl ahead of the bundled debug build", path)
 	}
 	if knownFile("relative", "node.exe") != "" || knownFile(base+string(os.PathListSeparator), "node.exe") != "" {
 		t.Fatal("unsafe package directory")
