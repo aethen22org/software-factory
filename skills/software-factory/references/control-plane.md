@@ -236,7 +236,7 @@ postdates the signal. The signal must carry a parseable timestamp and follow eve
 The scanner decodes every JSON page from `gh api --paginate` and holds the
 gate if any page is missing, unreadable or malformed.
 
-For repositories listed in `ci_repositories`, require the pinned quality workflow and
+For explicitly pinned and automatically enrolled repositories, require the pinned quality workflow and
 the successful `quality / factory-quality` job on the current PR head. Missing, skipped, pending
 and unreadable required checks block progression. Only unenrolled repositories can
 continue when GitHub reports no checks. A failed check blocks merge.
@@ -246,9 +246,15 @@ bot-marked comment and keeps the labels. Open findings trigger `factory:escalate
 
 ## Quality workflow enrollment and maintenance
 
-Only an operator can promote a validated software-factory release or enroll an
-organization repository. Validate the shared workflow on software-factory
-first. Repository creation alone never enables CI or registers a runner.
+Validate the shared workflow on software-factory first. The approved
+`new_repo_ci_release` selects the exact generated caller for a verified
+`new_repo` delivery. The scanner binds PRs to the approved, watched target,
+keeps approvals and receipts on the source issue, and rejects ambiguous branches.
+Use `pr_repo` for the target and the original issue key for the branch identity.
+For later issues in the new repository the exact caller on main identifies
+the enrollment. At review and merge the scanner independently verifies the
+PR's workflow bytes, run and aggregate. Explicit `ci_repositories` pins take
+precedence. Workers cannot approve a different caller or register runners.
 Use standard GitHub-hosted Linux runners for public repositories. Only a
 verified private repository may register a local Docker runner. Keep public
 issue intake open and restrict pull request creation to collaborators.
@@ -269,7 +275,7 @@ issue intake open and restrict pull request creation to collaborators.
    on it and supply `with.native-coverage` with the artifact name. Include the
    fresh LCOV, JaCoCo or Kover report and its head/digest sidecar as described
    in `docs/QUALITY-GATES.md`. The generator refuses customized callers.
-3. Before assigning a runner, the operator reviews the exact caller blob at the
+3. For custom callers or before assigning a private runner, the operator reviews the exact caller blob at the
    PR head, verifies the printed SHA256, and promotes that hash under the target
    `owner/repo` in the factory's `ci_repositories`. For a hand-edited caller,
    compute the SHA256 from the committed bytes. In Git Bash in the target checkout

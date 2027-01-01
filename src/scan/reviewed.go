@@ -86,6 +86,13 @@ func reportTime(r row) time.Time {
 	}
 	return timeOf(r["created_at"])
 }
+
+// Coding prerequisites are consumed before handoff. They are never review
+// findings that an adversary must fix in the product.
+func codingReport(body string) bool {
+	return strings.HasPrefix(body, "Factory coding: N=") || strings.HasPrefix(body, "Coding attempt ")
+}
+
 func inventory(all []row, ids map[string]bool) (time.Time, error) {
 	var latest time.Time
 	for _, r := range all {
@@ -93,6 +100,9 @@ func inventory(all []row, ids map[string]bool) (time.Time, error) {
 		at := reportTime(r)
 		if !ok || at.IsZero() {
 			return latest, errors.New("unreadable review")
+		}
+		if codingReport(body) {
+			continue
 		}
 		for _, line := range reportLines(body) {
 			if registerFinding(line, ids) && at.After(latest) {

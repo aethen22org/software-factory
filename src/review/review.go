@@ -18,6 +18,8 @@ import (
 	"software-factory/config"
 	"software-factory/cronhealth"
 	"software-factory/install"
+	"software-factory/progress"
+	"software-factory/provision"
 	"software-factory/runner/host"
 )
 
@@ -52,6 +54,7 @@ type daily struct {
 	Ticks      int                         `json:"ticks"`
 	TickErrors int                         `json:"tick_errors"`
 	Cron       cronhealth.Report           `json:"cron_health"`
+	Host       hostReport                  `json:"host_tools"`
 	Stages     int                         `json:"stages"`
 	Health     map[string]*stageHealth     `json:"health"`
 	Stalled    []string                    `json:"stalled"`
@@ -61,6 +64,28 @@ type daily struct {
 	Drift      driftReport                 `json:"drift"`
 	Labels     labelReport                 `json:"label_bootstrap"`
 	Work       map[string]cleanup.Evidence `json:"issue_work,omitempty"`
+}
+
+type hostReport struct {
+	Status      string   `json:"status"`
+	Issues      []string `json:"issues"`
+	Failures    int      `json:"failures"`
+	LastFailure string   `json:"last_failure,omitempty"`
+}
+
+func hostTools(cfg config.Config, recent []event) hostReport {
+	r := hostReport{Status: "ok", Issues: []string{}}
+	if err := provision.Run(cfg, []string{"--check"}); err != nil {
+		r.Status = "blocked"
+		r.Issues = strings.Split(err.Error(), "\n")
+	}
+	for _, e := range recent {
+		if e.Kind == "provision" && e.Status == "fail" {
+			r.Failures++
+			r.LastFailure = progress.Sanitize(e.Error, 1000)
+		}
+	}
+	return r
 }
 
 func cleanupMode(cfg config.Config, requested string) (string, error) {
@@ -112,6 +137,12 @@ func run(cfg config.Config, args []string, w io.Writer, gh, self command, now ti
 		return err
 	}
 	fmt.Fprintln(w, "cron_health", string(cronJSON))
+	report.Host = hostTools(cfg, recent)
+	hostJSON, err := json.Marshal(report.Host)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(w, "host_tools", string(hostJSON))
 	report.CI = mainCI(cfg, gh, now)
 	ciJSON, err := json.Marshal(report.CI)
 	if err != nil {

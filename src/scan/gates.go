@@ -161,6 +161,9 @@ func (i *issue) plan(readOnly bool) error {
 	if reviewStage(stageFor(i.action)) {
 		return i.qualify()
 	}
+	if i.action == toCoding {
+		return i.bindDelivery()
+	}
 	return nil
 }
 func (i *issue) transition() {
@@ -343,6 +346,9 @@ func (i *issue) workItem() row {
 		"prune": i.prune, "thread_ids": i.threads, "repair": i.entry["repair"]}
 	if i.pr != nil {
 		job["pr"], job["head"] = i.pr.num, i.pr.head
+	}
+	if target := i.deliveryRepo(); target != i.repo {
+		job[prRepo] = target
 	}
 	return job
 }

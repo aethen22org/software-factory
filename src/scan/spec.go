@@ -152,26 +152,33 @@ func (i *issue) latestSpec(num string, started, before time.Time) row {
 	return best
 }
 func proposal(body string, num int) bool {
+	return triage(body, num) != nil
+}
+
+func triage(body string, num int) row {
 	lines := reportLines(body)
 	if len(lines) < 2 {
-		return false
+		return nil
 	}
 	title := strings.ToLower(strings.TrimLeft(lines[0], "# *_"))
 	heading := regexp.MustCompile(fmt.Sprintf(`^triage proposal(?: \(revision \d+\))?(?: (?:[-–—] )?#%d\b.*)?$`, num))
 	block := jsonFence.FindStringSubmatch(cleanBody(body))
 	var data row
 	if !heading.MatchString(title) || block == nil || decode([]byte(block[1]), &data) != nil {
-		return false
+		return nil
 	}
 	for _, key := range []string{"type", "complexity", "repo_action", "target_repo", "scope"} {
 		if strings.TrimSpace(str(data[key])) == "" {
-			return false
+			return nil
 		}
 	}
 	_, files := data["files_touched"].([]any)
 	_, risks := data["risks"].([]any)
 	plan, _ := data["test_plan"].([]any)
-	return files && risks && (len(plan) > 0 || strings.TrimSpace(str(data["test_plan"])) != "")
+	if files && risks && (len(plan) > 0 || strings.TrimSpace(str(data["test_plan"])) != "") {
+		return data
+	}
+	return nil
 }
 func (i *issue) proposalID(after, before time.Time, signalID int) int {
 	id := 0

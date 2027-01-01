@@ -37,11 +37,14 @@ func (e *engine) merge(job row) error {
 	if strings.HasSuffix(phase(i.labels), inFlight) {
 		return errors.New("worker holds lock")
 	}
-	if err = i.lookup(); err != nil {
-		return err
-	}
 	landing := obj(i.entry["landing"])
 	if landing != nil {
+		if landing[prRepo] != i.entry[prRepo] {
+			return errors.New("landing repository changed")
+		}
+		if err = i.lookup(); err != nil {
+			return err
+		}
 		return i.recover(landing)
 	}
 	if job["action"] != mergeAction || i.raw["state"] != "open" || phase(i.labels) != "await-merge" {
@@ -53,6 +56,9 @@ func (e *engine) merge(job row) error {
 	}
 	if !i.authorizedMerge() {
 		return errors.New("merge approval missing, stale or unverifiable")
+	}
+	if err = i.lookup(); err != nil {
+		return err
 	}
 	if err = i.readyForMerge(); err != nil {
 		return err
@@ -118,7 +124,7 @@ func (i *issue) readyForMerge() error {
 	if !clean(p.data) || !p.current.success() || !slices.Contains([]string{"adversary", "review-recheck"}, p.current.stage) {
 		return errors.New("incomplete terminal evidence")
 	}
-	policy, err := i.read("repo", "view", i.repo, jsonOption, "rebaseMergeAllowed,defaultBranchRef")
+	policy, err := i.read("repo", "view", i.deliveryRepo(), jsonOption, "rebaseMergeAllowed,defaultBranchRef")
 	if err != nil || policy["rebaseMergeAllowed"] != true || field(policy["defaultBranchRef"], "name") != "main" {
 		return errors.New("rebase unavailable or unexpected default branch")
 	}
@@ -138,7 +144,7 @@ func (i *issue) readyForMerge() error {
 var noChecks = regexp.MustCompile(`(?i)^no checks reported(?: on the '.+' branch)?$`)
 
 func (i *issue) checks() error {
-	raw, err := i.gh("pr", "checks", strconv.Itoa(i.pr.num), repoOption, i.repo, jsonOption, "bucket,name,state")
+	raw, err := i.gh("pr", "checks", strconv.Itoa(i.pr.num), repoOption, i.deliveryRepo(), jsonOption, "bucket,name,state")
 	if err != nil && !i.enrolled() && noChecks.MatchString(strings.TrimSpace(string(raw))) {
 		return nil
 	}
@@ -161,7 +167,7 @@ func (i *issue) checks() error {
 	return nil
 }
 func (i *issue) viewPR() (row, error) {
-	final, err := i.read("pr", "view", strconv.Itoa(i.pr.num), repoOption, i.repo, jsonOption, prFields+",mergeCommit")
+	final, err := i.read("pr", "view", strconv.Itoa(i.pr.num), repoOption, i.deliveryRepo(), jsonOption, prFields+",mergeCommit")
 	if err != nil || !i.validPR(final) || number(final["number"]) != i.pr.num || final["headRefOid"] != i.pr.head {
 		return nil, errors.New("changed or unreadable PR")
 	}
@@ -169,12 +175,15 @@ func (i *issue) viewPR() (row, error) {
 }
 func (i *issue) submit() error {
 	landing := row{"pr": i.pr.num, "head": i.pr.head, "checks": "pass", "approval_meta": i.meta}
+	if i.entry[prRepo] != nil {
+		landing[prRepo] = i.entry[prRepo]
+	}
 	i.entry["landing"] = landing
 	i.ledger[i.key] = i.entry
 	if err := i.save(); err != nil {
 		return err
 	}
-	_, err := i.gh("pr", "merge", "--rebase", "--match-head-commit", i.pr.head, repoOption, i.repo, strconv.Itoa(i.pr.num))
+	_, err := i.gh("pr", "merge", "--rebase", "--match-head-commit", i.pr.head, repoOption, i.deliveryRepo(), strconv.Itoa(i.pr.num))
 	if err != nil {
 		_ = i.post(fmt.Sprintf("GitHub refused the rebase of PR #%d at %s. The approval came from %s. All checks passed with zero open findings. Issue and labels remain unchanged pending confirmation.", i.pr.num, i.pr.head, field(i.meta["merge"], "actor")), bot)
 		return errors.New("rebase refused or unconfirmed")

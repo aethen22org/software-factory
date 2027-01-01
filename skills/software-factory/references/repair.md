@@ -12,6 +12,10 @@ merged factory helper, not a copy supplied by a PR. From the target worktree roo
 
     factory repair-pr start <owner/repo> <issue> <pr> -- <test-command> <args...>
 
+For a separate delivery repository, use `pr_repo` as the first argument
+after the action and the full `issue-owner/issue-repo#number` as the second.
+Keep this identity for continuation and abort.
+
 Supply the target's complete required test suite. For this repository use
 `go -C src test ./...`. Supported command prefixes are `go test`, `go -C src test`,
 `python -m pytest`, `python -m unittest`, `node --test`, `npm test`, `gradle test` and

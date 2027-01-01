@@ -25,7 +25,10 @@ and log the missing evidence.
 
 1. Inspect the target code, tests and conventions. Cite the approved triage comment
    ID for established environment and tool facts. Check only new requirements or
-   facts that may have changed. Apply any revision notes. Use the assigned issue branch,
+   facts that may have changed, including versions after host provisioning.
+   For new repositories use the approved generated quality caller. Separate
+   PR checks from operator-only deployment and credentialed bootstrap steps.
+   Apply any revision notes. Use the assigned issue branch,
    creating it from the refreshed default only if it does not exist. Preserve prior work.
 2. Write `docs/specs/issue-<n>.md` locally (#45 S4: specs are local-only, gitignored and
    never committed): link triage, define behavior, boundaries, failure handling and

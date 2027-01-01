@@ -31,23 +31,35 @@ func (i *issue) lookup() error {
 	if i.pr != nil {
 		return nil
 	}
-	raw, err := i.gh("pr", "list", repoOption, i.repo, "--head", i.branch(), "--state", "all", jsonOption, prFields, "--limit", "50")
+	if i.deliveryRepo() != i.repo {
+		return i.lookupDelivery()
+	}
+	pr, err := i.pullIn(i.repo)
+	i.pr = pr
+	return err
+}
+
+func (i *issue) pullIn(repo string) (*pull, error) {
+	raw, err := i.gh("pr", "list", repoOption, repo, "--head", i.branch(), "--state", "all", jsonOption, prFields, "--limit", "50")
 	var prs []row
 	if err != nil || decode(raw, &prs) != nil || prs == nil {
-		return errors.New("unreadable PR list")
+		return nil, errors.New("unreadable PR list")
 	}
 	expected := number(obj(i.entry["landing"])["pr"])
+	var match *pull
 	for _, r := range prs {
 		if expected != 0 && number(r["number"]) != expected || r["headRefName"] != i.branch() || r["isCrossRepository"] == true {
 			continue
 		}
-		if !i.validPR(r) {
-			return errors.New("unexpected PR identity")
+		if !i.validPR(r) || match != nil {
+			return nil, errors.New("unexpected PR identity")
 		}
-		i.pr = &pull{num: number(r["number"]), head: str(r["headRefOid"]), data: r}
-		return nil
+		match = &pull{num: number(r["number"]), head: str(r["headRefOid"]), data: r}
 	}
-	return errNoPR
+	if match == nil {
+		return nil, errNoPR
+	}
+	return match, nil
 }
 func (i *issue) validPR(r row) bool {
 	return r["baseRefName"] == "main" && r["isCrossRepository"] == false && r["headRefName"] == i.branch() && number(r["number"]) > 0 && validOID(str(r["headRefOid"]))
@@ -58,17 +70,12 @@ func (p *pull) conflict() bool {
 func clean(r row) bool {
 	return r["state"] == "OPEN" && r["mergeable"] == "MERGEABLE" && r["mergeStateStatus"] == "CLEAN"
 }
-func (i *issue) enrolled() bool {
-	for name := range i.cfg.CIRepositories {
-		if strings.EqualFold(name, i.repo) {
-			return true
-		}
-	}
-	return false
+func (i *issue) qualityRequest(stage string) checks.Request {
+	return checks.Request{Repo: i.deliveryRepo(), Num: i.num, PR: i.pr.num, Head: i.pr.head, Stage: stage, Entry: i.entry, Comments: i.comments}
 }
 func (i *issue) quality(stage string) error {
 	p := i.pr
-	err := checks.Verify(i.cfg, checks.Request{Repo: i.repo, Num: i.num, PR: p.num, Head: p.head, Stage: stage, Entry: i.entry, Comments: i.comments}, i.gh)
+	err := checks.Verify(i.deliveryConfig(), i.qualityRequest(stage), i.gh)
 	ev := row{"kind": "quality", "item": i.key, "stage": stage, "head": p.head, "status": "ok", "worker": "none"}
 	if err != nil {
 		ev["status"], ev["error"] = "fail", err.Error()
@@ -156,7 +163,34 @@ func (i *issue) codingDelivered() (bool, error) {
 	if errors.Is(err, checks.ErrUnreadable) || errors.Is(err, checks.ErrWaiting) {
 		return false, err
 	}
-	return err == nil, nil
+	if err == nil {
+		return true, nil
+	}
+	return false, i.codingBlockers()
+}
+
+func (i *issue) codingBlockers() error {
+	if !i.enrolled() {
+		blockers := checks.BlockedTools(i.cfg, i.qualityRequest("coding"))
+		if len(blockers) > 0 {
+			i.pr.current.blockers = blockers
+			return nil
+		}
+	}
+	reports, err := i.pages(fmt.Sprintf("repos/%s/pulls/%d/reviews", i.deliveryRepo(), i.pr.num))
+	if err != nil {
+		return err
+	}
+	for _, raw := range reports {
+		if !authored(raw, workerLogin(i.cfg)) {
+			continue
+		}
+		r := i.pr.parseReview(raw)
+		if r.stage == "coding" && r.attempt == attempt(i.entry, "coding") && r.at.After(timeOf(i.entry["run_started_at"])) {
+			i.pr.current = r
+		}
+	}
+	return nil
 }
 
 func (i *issue) review(readOnly bool) error {
@@ -303,7 +337,7 @@ func (p *pull) parseReview(raw row) report {
 	}
 	stage, n, lines := p.envelope(str(raw["body"]))
 	r := report{stage: stage, attempt: n, at: at, findings: map[string]string{}, votes: map[string]string{}, blockers: map[string]string{}}
-	if !reviewStage(stage) || n < 1 || !r.fields(lines) {
+	if n < 1 || !r.fields(lines) || stage == "coding" && len(r.blockers) == 0 {
 		return report{}
 	}
 	if len(r.votes) > 0 && r.proof != p.head && len(r.blockers) == 0 {
@@ -318,7 +352,7 @@ func (i *issue) evidence() error {
 		return nil
 	}
 	var err error
-	p.inline, p.reviews, err = i.reviewEvidence(i.repo, p.num)
+	p.inline, p.reviews, err = i.reviewEvidence(i.deliveryRepo(), p.num)
 	if err != nil {
 		return err
 	}
@@ -348,6 +382,9 @@ func (i *issue) reviewFindings(required map[string]bool) error {
 		}
 		// Preserve declarations across revisions, but only one complete,
 		// current, authenticated report may retire them.
+		if codingReport(str(raw["body"])) {
+			continue
+		}
 		for _, line := range reportLines(str(raw["body"])) {
 			registerFinding(line, required)
 		}
@@ -400,7 +437,7 @@ func (i *issue) descendant(old, head string) error {
 	if !validOID(old) || !validOID(head) {
 		return errors.New("unverified commit")
 	}
-	data, err := i.read("api", "repos/"+i.repo+"/compare/"+old+"..."+head)
+	data, err := i.read("api", "repos/"+i.deliveryRepo()+"/compare/"+old+"..."+head)
 	if err != nil {
 		return errors.New("unverified ancestry")
 	}

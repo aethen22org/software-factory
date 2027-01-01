@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"cmp"
 	"errors"
 	"flag"
 	"fmt"
@@ -29,6 +30,7 @@ var (
 )
 
 type report struct {
+	prRepo     string
 	Head       string              `json:"head"`
 	Key        string              `json:"key"`
 	Attempt    int                 `json:"attempt"`
@@ -50,6 +52,7 @@ func Run(c config.Config, args []string) error {
 	repo := f.String("repo-path", "", "checkout")
 	head := f.String("head", "", "expected commit")
 	key := f.String("key", "", "repository#issue")
+	prRepo := f.String("pr-repo", "", "watched repository carrying the delivery PR")
 	attempt := f.Int("attempt", 1, "attempt number")
 	only := f.String("only", "", "diagnostic subset or security")
 	dest := f.String("json-out", "", "report path")
@@ -70,11 +73,17 @@ func Run(c config.Config, args []string) error {
 	if *dest == "" {
 		*dest = filepath.Join(c.Runs, fmt.Sprintf("%s-quality-%d.json", unsafeKey.ReplaceAllString(*key, "-"), *attempt))
 	}
-	r := report{Key: *key, Attempt: *attempt, Partial: *only != "", Coverage: object{}, Paths: map[string][]string{}, Findings: []object{}, Blockers: []string{}, Failures: []string{}, Tools: []object{}, Exceptions: []string{}}
-	if err = r.evaluate(c, root, *head, *only); err != nil {
+	if *prRepo != "" && !watchedTarget(c, *prRepo) {
+		return errors.New("delivery repository is outside the configured owners")
+	}
+	r := report{prRepo: *prRepo, Key: *key, Attempt: *attempt, Partial: *only != "", Coverage: object{}, Paths: map[string][]string{}, Findings: []object{}, Blockers: []string{}, Failures: []string{}, Tools: []object{}, Exceptions: []string{}}
+	if err = r.evaluate(c, root, *head, *only); err != nil && !errors.Is(err, ErrBlocked) {
 		r.Blockers = append(r.Blockers, err.Error())
 	}
 	result := r.summarize()
+	if *only == runnerOnly {
+		return r.writeRunnerEvidence(c, os.Stdout)
+	}
 	if err = config.WriteJSON(*dest, &r); err != nil {
 		return err
 	}
@@ -85,12 +94,17 @@ func Run(c config.Config, args []string) error {
 	}
 	return result
 }
+func watchedTarget(c config.Config, repo string) bool {
+	owner, name, _ := strings.Cut(repo, "/")
+	owners := obj(c.Raw["owners"])
+	return name != "." && name != ".." && target.MatchString(repo) && (strings.EqualFold(owner, str(owners["org"])) || strings.EqualFold(owner, str(owners["personal"])))
+}
 func selected(c config.Config, langs []string, only string) ([]string, error) {
 	tools := policy.Tools(c, langs)
 	if only == "" {
 		return tools, nil
 	}
-	if only == "security" {
+	if only == "security" || only == runnerOnly {
 		return slices.DeleteFunc(tools, func(s string) bool { return s == "sonar" }), nil
 	}
 	list := strings.Split(only, ",")
@@ -136,13 +150,18 @@ func (r *report) evaluateFiles(c config.Config, repo, root string, files []strin
 	if err != nil {
 		return err
 	}
-	for _, name := range tools {
-		if name == "sonar" {
-			continue
+	if useDocker(c, tools, only) {
+		if err = r.runDocker(c, root, tools); err != nil {
+			return err
 		}
-		e := evidence{root: root, files: files, tool: name, seen: map[string]bool{}, langs: map[string]bool{}, exceptions: entries}
-		code, problem := e.scan(c)
-		r.record(c, e, code, problem)
+	} else {
+		r.scanAll(c, root, files, tools, entries)
+	}
+	if only == runnerOnly {
+		if err = r.coverage(c, repo, root, root, files); err != nil {
+			return err
+		}
+		return analysis.Checkout(root, r.Head)
 	}
 	if !r.Partial || slices.Contains(tools, "sonar") {
 		if err = r.analyze(c, repo, root, files, slices.Contains(tools, "sonar")); err != nil {
@@ -154,6 +173,17 @@ func (r *report) evaluateFiles(c config.Config, repo, root string, files []strin
 		return errors.New("commit changed during analysis")
 	}
 	return nil
+}
+
+func (r *report) scanAll(c config.Config, root string, files, tools []string, entries map[policy.Identity]string) {
+	for _, name := range tools {
+		if name == "sonar" {
+			continue
+		}
+		e := evidence{root: root, files: files, tool: name, seen: map[string]bool{}, langs: map[string]bool{}, exceptions: entries}
+		code, problem := e.scan(c)
+		r.record(c, e, code, problem)
+	}
 }
 func registry(c config.Config, root string, files []string) (map[policy.Identity]string, error) {
 	name := c.Raw["quality"].(object)["exceptions_path"].(string)
@@ -245,16 +275,7 @@ func (r *report) analyze(c config.Config, repo, root string, files []string, son
 	mode := "local"
 	if c.Raw["quality"].(object)["sonar_url"] == "" {
 		mode = "ci"
-		name, _, _ := strings.Cut(r.Key, "#")
-		if !target.MatchString(name) {
-			return errors.New("CI requires a repository key")
-		}
-		err = checks.SonarJob(func(args ...string) ([]byte, error) {
-			cmd := spawn.NoConsole(exec.Command("gh"))
-			cmd.Args = append(cmd.Args, args...)
-			cmd.Dir = repo
-			return cmd.Output()
-		}, name, r.Head)
+		err = r.sonarJob(repo)
 	} else {
 		err = analysis.LocalSonar(c, clean, r.Head, files, r.Paths)
 	}
@@ -268,6 +289,26 @@ func (r *report) analyze(c config.Config, repo, root string, files []string, son
 	}
 	return nil
 }
+func (r *report) sonarJob(repo string) error {
+	name, _, _ := strings.Cut(r.Key, "#")
+	name = cmp.Or(r.prRepo, name)
+	if !target.MatchString(name) {
+		return errors.New("CI requires a repository key")
+	}
+	return checks.SonarJob(func(args ...string) ([]byte, error) {
+		cmd := spawn.NoConsole(exec.Command("gh"))
+		cmd.Args = append(cmd.Args, args...)
+		cmd.Dir = repo
+		return cmd.Output()
+	}, name, r.Head)
+}
+
+func (r *report) needCoverage(lang string) bool {
+	if r.Partial {
+		return lang == "go" || lang == "python"
+	}
+	return r.Coverage[lang] == nil
+}
 func (r *report) coverage(c config.Config, repo, root, clean string, files []string) error {
 	q := c.Raw["quality"].(object)
 	imports, err := r.imports(repo, clean, files)
@@ -275,6 +316,9 @@ func (r *report) coverage(c config.Config, repo, root, clean string, files []str
 		return err
 	}
 	for _, lang := range r.Languages {
+		if !r.needCoverage(lang) {
+			continue
+		}
 		if slices.Contains(policy.StringList(q["iac_no_coverage"]), lang) {
 			r.Coverage[lang] = "exempt"
 			continue
@@ -282,7 +326,6 @@ func (r *report) coverage(c config.Config, repo, root, clean string, files []str
 		work := root
 		if lang == "javascript" || lang == "kotlin" {
 			work = clean
-
 		}
 		value, paths, err := analysis.Measure(lang, work, files, imports)
 		if err != nil {
@@ -380,7 +423,7 @@ func (r *report) receipt() string {
 }
 
 func (r *report) imports(repo, clean string, files []string) (map[string][]string, error) {
-	if slices.Contains(r.Languages, "kotlin") || slices.Contains(r.Languages, "javascript") {
+	if !r.Partial && (slices.Contains(r.Languages, "kotlin") || slices.Contains(r.Languages, "javascript")) {
 		return analysis.ImportReports(repo, clean, files, r.Head)
 	}
 	return nil, nil

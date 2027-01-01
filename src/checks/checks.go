@@ -174,8 +174,37 @@ func approvedReceipt(selected []string, head string) ([]string, error) {
 func codingPost(lines []string, attempt, pr int) bool {
 	return strings.HasPrefix(lines[0], "Factory coding:") && len(lines) >= 4 && lines[1] == fmt.Sprintf("Attempt %d: PR #%d", attempt, pr)
 }
+
+var toolID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+// BlockedTools only accepts the current worker's unedited local gate report
+// within this attempt. Older failures cannot park a freshly provisioned job.
+func BlockedTools(cfg config.Config, req Request) map[string]string {
+	w, err := codingWindow(cfg, req.Entry, req.PR)
+	if err != nil {
+		return nil
+	}
+	for _, post := range slices.Backward(req.Comments) {
+		lines, _, err := w.post(post)
+		if err != nil || !validReceipt(lines, req.Head) || !strings.HasSuffix(lines[0], " N="+req.Head) {
+			continue
+		}
+		if lines[0] != "Factory quality: blocked N="+req.Head {
+			return nil
+		}
+		blockers := map[string]string{}
+		for tool := range strings.SplitSeq(strings.TrimPrefix(lines[4], "Tools: "), ",") {
+			id, blocked := strings.CutSuffix(strings.TrimSpace(tool), "=blocked")
+			if blocked && toolID.MatchString(id) {
+				blockers[id] = "local quality tool blocked: " + id
+			}
+		}
+		return blockers
+	}
+	return nil
+}
 func validDelivery(lines []string, head string, at, review time.Time, qualified bool) bool {
-	return qualified && lines[0] == "Factory coding: N="+head && (review.IsZero() || !at.After(review)) && strings.TrimSpace(strings.Join(lines[2:len(lines)-1], "")) != ""
+	return qualified && lines[0] == "Factory coding: N="+head && (review.IsZero() || !at.After(review)) && !slices.ContainsFunc(lines, func(s string) bool { return strings.HasPrefix(s, "Factory blocker:") }) && strings.TrimSpace(strings.Join(lines[2:len(lines)-1], "")) != ""
 }
 func validReceipt(lines []string, head string) bool {
 	if len(lines) < 8 || lines[1] != "Factory head: "+head || strings.TrimSpace(strings.Join(lines[6:len(lines)-1], "")) == "" {

@@ -407,16 +407,20 @@ func parse(args []string) (*session, error) {
 	if len(args) < 4 || !slices.Contains([]string{"start", "continue", "abort"}, args[0]) || !repository.MatchString(args[1]) {
 		return nil, errors.New("expected repair-pr start|continue|abort OWNER/REPO ISSUE PR [-- TEST ...]")
 	}
-	issue, err := strconv.Atoi(args[2])
+	origin, number, routed := strings.Cut(args[2], "#")
+	if !routed {
+		origin, number = args[1], args[2]
+	}
+	issue, err := strconv.Atoi(number)
 	pr, other := strconv.Atoi(args[3])
-	if err != nil || issue <= 0 || other != nil || pr <= 0 {
+	if !repository.MatchString(origin) || err != nil || issue <= 0 || other != nil || pr <= 0 {
 		return nil, errors.New("issue and PR numbers must be positive")
 	}
 	tests := args[4:]
 	if len(tests) > 0 && tests[0] == "--" {
 		tests = tests[1:]
 	}
-	branch := fmt.Sprintf("factory-%s-%d", strings.Split(args[1], "/")[1], issue)
+	branch := fmt.Sprintf("factory-%s-%d", strings.Split(origin, "/")[1], issue)
 	return &session{journal: journal{Repo: args[1], PR: pr, Branch: branch, Tests: tests}, git: git, verify: verifyOrigin, head: githubHead}, nil
 }
 func Run(_ config.Config, args []string) error {

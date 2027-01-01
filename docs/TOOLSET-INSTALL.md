@@ -23,10 +23,10 @@ Installed Hermes jobs perform this check before starting.
 
 ## Host packages
 
-`tool-setup --check` reports missing host commands without changing the host.
+`tool-setup --check` reports missing or outdated host commands without changing the host.
 If needed, run `.\bin\factory.exe tool-setup --install` from the primary
 checkout in an operator terminal, then repeat the check. This opt-in command
-can install missing packages immediately. It requires the checkout's
+can install missing packages and upgrade incompatible ones. It requires the checkout's
 `config.yaml` and refuses linked worktrees, Hermes sessions, workers, audits
 and CI.
 
@@ -35,14 +35,25 @@ watcher. It uses `host_packages` in the installed `scripts/factory-config.yaml`
 copied from verified main. Checkout overrides cannot select the job's packages.
 Hermes must already be available. The factory checks Git, GitHub CLI, Go 1.26+
 (including the local SDK), Docker and the Compose subcommand, version 2 or later.
-A missing tool triggers installation under the account's existing permissions.
-A Docker outage does not block the review.
+The reviewed `minimum` fields also require Terraform 1.10+, SOPS 3.9+, age 1+
+and AWS CLI 2+. The factory leaves compatible versions alone. It verifies
+each installation with a fresh probe under the account's existing permissions.
 
-Windows tries WinGet, Scoop and Chocolatey in order when configured. Only
-the installed job uses WinGet's [agreement flags](https://learn.microsoft.com/en-us/windows/package-manager/winget/install)
+The daily report's `host_tools` section separates current problems from failed
+provisioning attempts during the review window. Failures are recorded without
+installer output. After an unsuccessful attempt, jobs continue checking the
+host but wait an hour before retrying installation. The manual command can
+retry immediately. A Docker outage does not block the review.
+
+For missing tools Windows tries WinGet, Scoop and Chocolatey in order when
+configured. Upgrades use the existing Chocolatey or Scoop shim where present.
+Terraform, SOPS, age and AWS CLI use WinGet user scope. Host probes and new workers use
+their specific user install directories ahead of stale machine PATH entries.
+Only the installed job uses WinGet's [agreement flags](https://learn.microsoft.com/en-us/windows/package-manager/winget/install)
 for exact IDs from the synced list. Review package terms before adding IDs.
 Linux uses apt-get with removals disabled. Configure the [Docker repository](https://docs.docker.com/compose/install/linux/)
 or select your distribution's Docker and Compose packages in the list.
+Linux installations require those package IDs and versions in configured sources.
 The factory never grants itself administrative privileges or changes sources.
 After a PATH change, restart Hermes if needed. Authenticate `gh` separately.
 
@@ -60,7 +71,9 @@ review, merge and runtime sync.
     apt-get: ripgrep
 ```
 
-Omit unsupported managers. Keep project dependencies and CI scanners in the
+Omit unsupported managers. New commands default to presence checks. A version
+floor requires a reviewed offline probe in `src/provision/tools.go`.
+Keep project dependencies and CI scanners in the
 runner image. Never derive package names or installation flags from an issue,
 a PR or a worker prompt.
 

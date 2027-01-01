@@ -118,7 +118,7 @@ func (i *issue) retryPending(action string) bool {
 	// Recheck the current PR head before launching a replacement.
 	if strings.HasPrefix(action, "empty-") || stage == "coding" && i.enrolled() {
 		delivered, err := i.delivered(stage)
-		if err != nil || delivered || i.pr != nil && needsScopeApproval(i.pr.current.blockers) {
+		if err != nil || delivered || i.pr != nil && (needsScopeApproval(i.pr.current.blockers) || stage == "coding" && len(i.pr.current.blockers) > 0) {
 			return false
 		}
 	}

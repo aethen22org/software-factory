@@ -73,7 +73,7 @@ func approved(cfg config.Config, blob []byte, check bool) error {
 		return errors.New("default branch has no factory configuration")
 	}
 	if !check {
-		for _, key := range []string{"sync_surface", "assert_surface", "paths", "local_root", "default_branch"} {
+		for _, key := range []string{"sync_surface", "assert_surface", "paths", "local_root", "default_branch", "owners", "working_labels"} {
 			if !reflect.DeepEqual(cfg.Raw[key], merged[key]) {
 				return fmt.Errorf("unmerged %s declaration, nothing copied", key)
 			}
@@ -341,7 +341,10 @@ func run(cfg config.Config, args []string, w io.Writer, verify func(config.Confi
 		r.report(w, o.paths)
 		return nil
 	}
-	return r.apply(cfg, w)
+	if err = r.apply(cfg, w); err != nil {
+		return err
+	}
+	return bootstrapLabels(cfg, github, w)
 }
 
 // Run executes sync-runtime. Only an authorized orchestrator installs releases.

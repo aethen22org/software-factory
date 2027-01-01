@@ -70,6 +70,16 @@ against the pushed revision.
 bin/factory quality-gate --repo-path <checkout> --key owner/repo#number --head <full-sha> --attempt 1
 ```
 
+For an approved delivery in another watched repository, keep the issue key
+and add `--pr-repo owner/target` to check Sonar on the PR commit.
+On Windows with CI Sonar, the full gate uses `software-factory-ci:local`
+for scanners and Go/Python coverage. Build the image from the same release
+and policy as the host binary. The gate mounts a detached snapshot read-only
+and forwards no host credentials. It verifies the returned revision and policy
+before checking the native coverage reports and Sonar on the host. Missing
+Docker, stale evidence or a stale image block the gate. Diagnostic subsets
+run in the environment where the CLI was invoked.
+
 The full gate writes `<safe-key>-quality-1.json` in the configured runs
 directory and prints the issue comment. Override the destination with
 `--json-out`. Exit 0 means success, 1 indicates failure and 2 means

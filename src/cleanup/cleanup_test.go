@@ -239,6 +239,43 @@ func TestLocksAndIdentity(t *testing.T) {
 	}
 }
 
+func TestRoutedDelivery(t *testing.T) {
+	p := planForTest(t)
+	const sourceKey = "org/intake#7"
+	p.ledger = row{sourceKey: row{"pr_repo": repo}, key: row{}}
+	entry := obj(p.ledger[sourceKey])
+	p.gh = func(args ...string) ([]byte, error) {
+		if args[0] != "issue" || args[4] != "org/intake" {
+			t.Fatal(args)
+		}
+		return []byte(issueDone), nil
+	}
+	root := filepath.Join(p.cfg.Paths["local_root"], "sample")
+	must(t, os.MkdirAll(filepath.Join(root, dotGit), 0700))
+	p.git = func(dir string, args ...string) (string, error) {
+		if dir != root {
+			t.Fatal(dir)
+		}
+		if args[0] == parse {
+			return root, nil
+		}
+		return remoteURL, nil
+	}
+	it, done, err := p.target(sourceKey, entry)
+	if err != nil || !done || it.repo != repo || it.branch != "factory-intake-7" || it.root != root {
+		t.Fatal(it, err)
+	}
+	if p.group(repo, map[string]bool{key: true}) != nil || len(p.group(repo, map[string]bool{key: true, sourceKey: true})) != 2 {
+		t.Fatal("delivery clone belongs to both ledger items")
+	}
+	for _, bad := range []string{"", "org/..", "other/product", "org/../folder"} {
+		entry["pr_repo"] = bad
+		if _, _, err := p.target(sourceKey, entry); err == nil {
+			t.Fatal(bad)
+		}
+	}
+}
+
 func TestRemoteEvidence(t *testing.T) {
 	p := planForTest(t)
 	it := item{repo: repo, num: "7", branch: branch, refs: refs{defaultBranch: "main"}}

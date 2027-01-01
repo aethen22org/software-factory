@@ -9,48 +9,20 @@ provider, access, environment and schedules.
 Keep the gateway running. Verify access to the repositories, org team membership
 and Projects board before dispatching work.
 
-### 1.1 Working-label bootstrap (six locks, before the first tick)
+### 1.1 Working-label bootstrap
 
-Every stage takes a lock label while it runs, and `gh issue edit --add-label` **silently fails** for
-a label the repo does not have — the Go scanner reports that failure
-rather than pretending success, so the item never gets its lock or its phase label. Bootstrap is an
-**orchestrator/setup step, never a worker's porcelain**: a detached worker cannot create labels
-(`gh label create` is not approved worker porcelain; raw `gh api` POST/PUT/DELETE is refused in cron
-approval mode). `gh label create` errors when the label already exists — treat that as success
-(`|| true`), or restyle it with `gh label edit`. A newly created repo inherits no labels, so re-run
-this whenever a repo is created (`triage` -> `new_repo`, approved, created under `aethen22org`).
+Run `bin/factory sync-runtime` in the authorized orchestrator context after
+merging the factory release and whenever a watched repository is created.
+The sync checks the repositories of the configured owners and creates only
+the six missing `factory:working-*` locks declared in `working_labels`.
+Existing labels keep their colors and descriptions. The command reports
+each created lock. If any repository or label list is unreadable, sync
+reports the error and skips writes for the affected scope. Resolve the
+access issue and repeat the sync to finish setup.
 
-The six locks are the values of `config.yaml working_labels` (`config.yaml:66-72`), one per stage:
-
-- `gh label create factory:working-triage --repo "$repo" --color "#0e7a6f" || true`
-- `gh label create factory:working-spec --repo "$repo" --color "#0e7a6f" || true`
-- `gh label create factory:working-coding --repo "$repo" --color "#0e7a6f" || true`
-- `gh label create factory:working-review --repo "$repo" --color "#0e7a6f" || true`
-- `gh label create factory:working-adversary --repo "$repo" --color "#0e7a6f" || true`
-- `gh label create factory:working-review-recheck --repo "$repo" --color "#0e7a6f" || true`
-
-For every watched repo (`<repo>` = a `nameWithOwner` from `owners:` in `config.yaml:2-4`, resolved
-by `gh repo list aethen22 --json nameWithOwner` and `gh api orgs/aethen22org/repos` — the same two
-reads the scanner uses):
-
-```bash
-for repo in $(gh repo list aethen22 --json nameWithOwner --jq '[.[].nameWithOwner]') \
-            $(gh api orgs/aethen22org/repos --jq '[.[].full_name]'); do
-  for lock in factory:working-triage factory:working-spec factory:working-coding \
-              factory:working-review factory:working-adversary factory:working-review-recheck; do
-    gh label create "$lock" --repo "$repo" --color "#0e7a6f" \
-      --description "stage in flight: $lock" || true   # already exists is a no-op
-  done
-done
-```
-
-The daily job reports what is missing without touching GitHub: `bin/factory daily-review` reads
-`gh api --paginate --slurp repos/<repo>/labels` for each watched repo and prints
-`label_bootstrap repos=<n> gaps=<total> unknown=<k>`, plus one sorted `label-bootstrap missing
-<repo> <label>` line per gap and `label-bootstrap unknown <repo> <short error>` for a repo whose
-read failed. It runs on the daily path only — never the tick — so the monitor digest stays
-byte-stable (#23 C6), and it fails closed: an unreadable read is reported `unknown`, never as
-"nothing missing".
+The tick and workers do not bootstrap labels. The daily review reads
+the same inventory and reports missing labels and unreadable repositories
+under `label_bootstrap`. Neither the review nor a sync preview creates labels.
 
 ## 2. Control plane
 
