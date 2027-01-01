@@ -94,6 +94,10 @@ func TestMalformedEvidence(t *testing.T) {
 }
 func TestTrivyPlanAndModules(t *testing.T) {
 	e := evidenceFor(t, "trivy")
+	args := strings.Join(trivyCommands(loadFactory(t), []string{"dockerfile"})[0].args, " ")
+	if !strings.Contains(args, "--file-patterns dockerfile:(?i)(^|/)dockerfile$") {
+		t.Fatal(args)
+	}
 	data := []byte(`{"SchemaVersion":2,"ArtifactName":"plan.json","Results":[{"Target":".","Type":"terraformplan","Misconfigurations":[{"ID":"x","Status":"FAIL"}]}]}`)
 	if err := e.parse(command{args: []string{"config"}, manifest: "plan.json"}, data, ""); err != nil {
 		t.Fatal(err)

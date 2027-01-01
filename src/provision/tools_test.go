@@ -135,8 +135,9 @@ func TestUpgradeRequests(t *testing.T) {
 func TestWorkerPath(t *testing.T) {
 	base := t.TempDir()
 	t.Setenv("LOCALAPPDATA", base)
+	t.Setenv("ProgramFiles", "")
 	t.Setenv("PATH", "old")
-	if WorkerPath() != "old" || userTool("relative", "age") != "" || userTool(base, "unknown") != "" {
+	if WorkerPath(base) != "old" || userTool("relative", "age") != "" || userTool(base, "unknown") != "" {
 		t.Fatal("unexpected fallback")
 	}
 	dirs := []string{
@@ -173,7 +174,7 @@ func TestProvisionFailureAndRecovery(t *testing.T) {
 		return nil
 	}}
 	for range 2 {
-		if err := maintain(cfg, s); err == nil || strings.Contains(err.Error(), "private") {
+		if err := maintain(cfg, s, ""); err == nil || strings.Contains(err.Error(), "private") {
 			t.Fatal(err)
 		}
 	}
@@ -185,7 +186,7 @@ func TestProvisionFailureAndRecovery(t *testing.T) {
 	if err := os.Chtimes(filepath.Join(root, "provision.failed"), past, past); err != nil {
 		t.Fatal(err)
 	}
-	if err := maintain(cfg, s); err != nil || calls != 2 {
+	if err := maintain(cfg, s, ""); err != nil || calls != 2 {
 		t.Fatal(err, calls)
 	}
 	if _, err := os.Stat(filepath.Join(root, "provision.failed")); !errors.Is(err, os.ErrNotExist) {

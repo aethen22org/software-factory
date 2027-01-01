@@ -90,7 +90,14 @@ ending with a pipeline marker are excluded.
 
 An active operator's issue can start triage directly. Other issues require
 acceptance. A Backlog draft by an operator proposes a new organization repository.
-Approve its triage before creation.
+Approve its triage before creation. For a new public organization repository,
+follow the [repository setup procedure](../skills/software-factory/references/control-plane.md#repository-setup-and-label-bootstrap-28-92)
+on the trusted orchestrator before accepting a delivery.
+
+When finishing work outside the factory, close a completed issue with
+`factory:done` and remove other factory labels after the worker exits. The
+next tick reconciles a collected assignment. Daily review still verifies
+the work before any cleanup. Use `factory:abort` for abandoned work.
 
 Approvals, as tags (preferred, one click in the GitHub UI):
 

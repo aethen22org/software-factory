@@ -67,3 +67,46 @@ func TestPreserveUnconfirmedCodingHandoff(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileReleasedApprovalLocks(t *testing.T) {
+	for _, tt := range []struct{ stage, label, phase string }{
+		{"triage", awaiting, awaitTriage}, {"spec", specApproval, awaitSpec},
+	} {
+		f := codingHandoff(t)
+		f.labels(tt.label)
+		f.comments = []row{post(author, 3, spec)}
+		r := f.ledger[key]
+		r["stage"], r["phase"], r["lock"] = tt.stage, tt.stage+inFlight, working+tt.stage
+		f.plan(none)
+		if r["phase"] != tt.phase || r["lock"] != nil || r["pid_state"] != dead || r["collected_out"] != r["run_out"] || f.called("issue edit") {
+			t.Fatal(r, f.calls)
+		}
+	}
+}
+
+func TestCompletedIssueReconciliation(t *testing.T) {
+	for name, prepare := range map[string]func(*fixture){
+		"completed":         func(f *fixture) {},
+		"open":              func(f *fixture) { f.item["state"] = "open" },
+		"no terminal label": func(f *fixture) { f.labels(awaiting) },
+		"still locked":      func(f *fixture) { f.labels(done, working+"triage") },
+		"missing reason":    func(f *fixture) { delete(f.item, "state_reason") },
+		"unverified child":  func(f *fixture) { f.probe = func(int) string { return unknown } },
+		"unfinished":        func(f *fixture) { put(t, str(f.ledger[key]["run_out"]), "incomplete") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := codingHandoff(t)
+			f.labels(done, "bugfix")
+			f.item["state"], f.item["state_reason"] = "closed", "completed"
+			r := f.ledger[key]
+			r["stage"], r["phase"], r["lock"] = "triage", "triage"+inFlight, working+"triage"
+			r["collected_out"] = r["run_out"]
+			prepare(f)
+			f.recoverTracked(repo, map[string]bool{})
+			if (r["phase"] == "terminal" && r["lock"] == nil && r["pid_state"] == dead) != (name == "completed") ||
+				f.called("issue edit") || f.called("PATCH") || f.called("pr ") || r["merge_sha"] != nil {
+				t.Fatal(r, f.calls)
+			}
+		})
+	}
+}

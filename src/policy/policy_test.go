@@ -15,6 +15,16 @@ func TestLanguagesAndEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := []string{"other/app.kt", "other/lone.go", "a/app.go", "a/go.mod", "a/b/x.go", "Dockerfile", "go.sh", "foo.txt", "app.py", "app.ts"}
+	for _, file := range []string{"src/dockerfile", "src/Dockerfile", "src/DOCKERFILE"} {
+		if Language(file) != "dockerfile" {
+			t.Fatal(file)
+		}
+	}
+	for _, file := range []string{"script.mjs", "app.cjs", "index.jsx", "typed.mts", "index.cts"} {
+		if Language(file) != "javascript" {
+			t.Fatal(file)
+		}
+	}
 	langs := Languages(files)
 	if strings.Join(langs, ",") != "dockerfile,go,python,shell" {
 		t.Fatal(langs)

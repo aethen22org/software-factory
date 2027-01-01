@@ -31,7 +31,7 @@ type result struct {
 
 type options struct {
 	check, paths, dry, preserve, restore, stopped bool
-	ping                                          string
+	ping, setupRepo, qualityRef                   string
 }
 
 func parse(args []string) (options, error) {
@@ -41,6 +41,8 @@ func parse(args []string) (options, error) {
 	fs.BoolVar(&o.paths, "user-paths", false, "include local file grouping")
 	fs.BoolVar(&o.dry, "dry-run", false, "preview without writing")
 	fs.StringVar(&o.ping, "ping", "", "issue for owner decisions")
+	fs.StringVar(&o.setupRepo, "setup-repo", "", "bootstrap one public organization repository instead of syncing Hermes")
+	fs.StringVar(&o.qualityRef, "quality-ref", "", "verify the approved quality caller at this commit and require its check on main")
 	fs.BoolVar(&o.preserve, "preserve-untracked", false, "preserve legacy logs and specs")
 	fs.BoolVar(&o.restore, "restore-untracked", false, "restore legacy logs and specs")
 	fs.BoolVar(&o.stopped, "writers-stopped", false, "confirm legacy writers stopped")
@@ -50,11 +52,14 @@ func parse(args []string) (options, error) {
 	if fs.NArg() > 0 {
 		return o, errors.New("sync-runtime accepts flags only")
 	}
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "ping" && o.ping == "" {
-			o.ping = "invalid"
-		}
-	})
+	empty := false
+	fs.Visit(func(f *flag.Flag) { empty = empty || f.Value.String() == "" })
+	if empty {
+		return o, errors.New("empty sync option")
+	}
+	if err := o.validateSetup(); err != nil {
+		return o, err
+	}
 	if o.ping != "" && !issue.MatchString(o.ping) {
 		return o, errors.New("--ping needs owner/repo#issue")
 	}
@@ -73,7 +78,7 @@ func approved(cfg config.Config, blob []byte, check bool) error {
 		return errors.New("default branch has no factory configuration")
 	}
 	if !check {
-		for _, key := range []string{"sync_surface", "assert_surface", "paths", "local_root", "default_branch", "owners", "working_labels"} {
+		for _, key := range []string{"sync_surface", "assert_surface", "paths", "local_root", "default_branch", "owners", "working_labels", "repository_labels", "ci_repositories", "new_repo_ci_release"} {
 			if !reflect.DeepEqual(cfg.Raw[key], merged[key]) {
 				return fmt.Errorf("unmerged %s declaration, nothing copied", key)
 			}
@@ -333,6 +338,9 @@ func run(cfg config.Config, args []string, w io.Writer, verify func(config.Confi
 	r, err := load(cfg, o.check, role == "orchestrator" || role == "audit")
 	if err != nil {
 		return err
+	}
+	if o.setupRepo != "" {
+		return setupPublic(cfg, o, w, github, writeGitHub)
 	}
 	if o.ping != "" {
 		return r.ping(cfg, o, w, send)

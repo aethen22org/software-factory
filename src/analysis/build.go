@@ -156,6 +156,11 @@ func build(root, output, head string, files []string, minimum int) error {
 	if err := os.Mkdir(output, 0700); err != nil {
 		return err
 	}
+	if os.Getenv("FACTORY_BUILD_NPM") == "true" {
+		if err := buildNPM(root, output, head, files); err != nil {
+			return err
+		}
+	}
 	for _, language := range policy.Languages(files) {
 		if language != "python" && language != "go" {
 			continue

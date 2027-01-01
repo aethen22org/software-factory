@@ -64,3 +64,21 @@ func TestAutoEnrollmentOnMain(t *testing.T) {
 		t.Fatal(pin, err)
 	}
 }
+
+func TestExistingDeliveryRetainsApprovedPin(t *testing.T) {
+	f := deliveryFixture(t)
+	f.cfg.Raw["new_repo_ci_release"] = head
+	f.cfg.CIRepositories = map[string]string{destination: workflow.GeneratedPin(old)}
+	i := f.makeIssue()
+	i.target = destination
+	ctx := i.context(row{}, worker{}, "review")
+	if ctx["pr_repo"] != destination || ctx["ci_quality"] != true || ctx["ci_release"] != nil {
+		t.Fatal(ctx)
+	}
+	i.cfg.Installed = true
+	i.cfg.Raw["repository_packages"] = row{destination: row{"example-tool-for-test": row{}}}
+	i.action = toReview
+	if i.prepareHandoff() == nil || i.checkWorkerTools("coding") == nil || i.checkWorkerTools("triage") != nil {
+		t.Fatal("repository prerequisites not checked for delivery handoff")
+	}
+}

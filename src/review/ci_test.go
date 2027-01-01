@@ -50,6 +50,7 @@ func setup(t *testing.T) *fixture {
 	}
 	f.row = obj{"id": 123, "run_attempt": 1, "head_sha": head, "head_branch": "main", "repository": obj{"full_name": factoryRepo}, "head_repository": obj{"full_name": factoryRepo}, "path": workflow.Path, "event": "schedule", "created_at": nowTime, "status": "completed", "conclusion": "success"}
 	f.data[runsRoute] = obj{"total_count": 1, "workflow_runs": []obj{f.row}}
+	f.data[dispatchRoute] = obj{"total_count": 0, "workflow_runs": []obj{}}
 	f.data[refRoute] = obj{"object": obj{"sha": head}}
 	f.data[repoAPI+"contents/"+workflow.Path+"?ref="+head] = workflow.Content{Type: "file", Path: workflow.Path, Encoding: "base64", Content: base64.StdEncoding.EncodeToString(caller)}
 	for _, name := range requiredJobs {

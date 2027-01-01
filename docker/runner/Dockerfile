@@ -1,3 +1,4 @@
+FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS node
 FROM ghcr.io/actions/actions-runner@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f AS runner
 USER root
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade \
@@ -18,9 +19,16 @@ RUN python3 -m venv /opt/tools \
 COPY src/cron/quality.tflint.hcl docker/runner/tools.sh /opt/
 RUN bash /opt/tools.sh && chmod 0700 /home/runner
 COPY config.yaml /opt/factory/
-RUN apt-get update && apt-get install -y --no-install-recommends gh \
+COPY --from=node /usr/local/bin/node /usr/local/bin/
+COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+# Chromium headless shell for projects that declare Playwright coverage.
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && apt-get update && apt-get install -y --no-install-recommends gh \
+       libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libcairo2 libcups2t64 libdrm2 \
+       libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 \
+       libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation \
     && rm -rf /var/lib/apt/lists/* \
-    && for tool in go git gh osemgrep govulncheck golangci-lint actionlint trivy tflint \
+    && for tool in node npm go git gh osemgrep govulncheck golangci-lint actionlint trivy tflint \
        terraform osv-scanner coverage bandit pip-audit zizmor sonar-scanner; \
        do command -v "$tool" || exit 1; done
 # Product jobs use the same release without a cross-repository token.

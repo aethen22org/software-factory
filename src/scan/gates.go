@@ -148,6 +148,11 @@ func (i *issue) plan(readOnly bool) error {
 			return err
 		}
 	default:
+		if !readOnly {
+			if err := i.reconcileApproval(); err != nil {
+				return err
+			}
+		}
 		i.transition()
 	}
 	if i.sig.kind == "revise" {
@@ -363,6 +368,10 @@ func (i *issue) enqueue() {
 	}
 	if i.action == "blocked" {
 		i.lines = append(i.lines, i.key+" "+str(i.entry["blocker_stage"])+" blocked")
+		return
+	}
+	if err := i.prepareHandoff(); err != nil {
+		i.problem(i.key + " " + err.Error())
 		return
 	}
 	display := i.action

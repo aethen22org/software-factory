@@ -87,6 +87,8 @@ func helperCommand(action string) *exec.Cmd {
 }
 func TestCommand(t *testing.T) {
 	switch os.Getenv("TEST_RUNNER_ACTION") {
+	case "json":
+		fmt.Print(os.Getenv("TEST_RUNNER_JSON"))
 	case "ready":
 		fmt.Println("linux")
 	case "fail":

@@ -27,6 +27,18 @@ func TestFactoryBytes(t *testing.T) {
 	}
 }
 
+func TestDailyDispatchUpgrade(t *testing.T) {
+	oldDaily, _ := Render(oldPin, "main", true)
+	legacy := strings.Replace(string(oldDaily), "  workflow_dispatch:\n", "", 1)
+	legacy = strings.Replace(legacy, "((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&\n       github.repository", "(github.event_name == 'schedule' && github.repository", 1)
+	if !bytes.Equal(upgradeSchedule([]byte(legacy)), oldDaily) || !strings.Contains(string(oldDaily), "  workflow_dispatch:\n") || !bytes.Equal(upgradeSchedule(oldDaily), oldDaily) {
+		t.Fatal("daily dispatch migration mismatch")
+	}
+	if GeneratedPin("invalid") != "" || GeneratedPin(oldPin) == "" {
+		t.Fatal("unverified release")
+	}
+}
+
 func TestReadOnlyCaller(t *testing.T) {
 	var out, diagnostics bytes.Buffer
 	if err := run([]string{"--pin", oldPin}, &out, &diagnostics); err != nil {

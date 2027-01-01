@@ -16,14 +16,19 @@ import (
 	"software-factory/config"
 )
 
-var extensions = map[string]string{".py": "python", ".js": "javascript", ".ts": "javascript", ".tsx": "javascript", ".kt": "kotlin", ".kts": "kotlin", ".go": "go", ".tf": "terraform", ".sh": "shell", ".yml": "yaml", ".yaml": "yaml"}
+var extensions = map[string]string{".py": "python", ".kt": "kotlin", ".kts": "kotlin", ".go": "go", ".tf": "terraform", ".sh": "shell", ".yml": "yaml", ".yaml": "yaml"}
 var manifests = map[string][]string{"go": {"go.mod"}, "javascript": {"package.json"}, "kotlin": {"build.gradle", "build.gradle.kts"}}
 
 func Language(file string) string {
-	if path.Base(file) == "Dockerfile" {
+	if strings.EqualFold(path.Base(file), "Dockerfile") {
 		return "dockerfile"
 	}
-	return extensions[strings.ToLower(path.Ext(file))]
+	ext := strings.ToLower(path.Ext(file))
+	switch ext {
+	case ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts":
+		return "javascript"
+	}
+	return extensions[ext]
 }
 func tracked(tree map[string]bool, file, lang string) bool {
 	if manifests[lang] == nil {

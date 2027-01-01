@@ -58,6 +58,9 @@ func cron(c config.Config, name string) error {
 	if name == dailyJob {
 		return os.Setenv("FACTORY_DAILY", "1")
 	}
+	if err := review.EnsureMainCI(c); err != nil {
+		fmt.Fprintln(os.Stderr, "factory: daily CI recovery:", err)
+	}
 	// Telemetry is best effort. Never stop issue work on a history outage.
 	if err := cronhealth.Capture(c); err != nil {
 		fmt.Fprintln(os.Stderr, "factory: cron history unavailable")

@@ -133,6 +133,9 @@ working_labels:
   adversary: factory:working-adversary
   review-recheck: factory:working-review-recheck   # reviewer recheck after the adversary (#23 C5). Lock only: there is no factory:review-recheck phase label (#23 F3)
 
+# Sync and daily review combine these with the working locks above.
+repository_labels: [bugfix, complexity-low, complexity-medium, complexity-high, enhancement, factory:abort, factory:approve-merge, factory:approve-spec, factory:approve-triage, factory:awaiting-approval, factory:blocked, factory:coding, factory:done, factory:escalated, factory:queued, factory:ready-to-merge, factory:review, factory:revise-spec, factory:revise-triage, factory:spec, factory:spec-approval, factory:triage, factory:waiting-acceptance]
+
 # Labels a transition never prunes (#23 C3): typology and the terminal/escalated markers.
 # complexity-* is kept by prefix in prune_consumed(), and a live factory:working-* lock is
 # kept until the worker releases it. This is data, not a hardcoded list a worker
@@ -204,11 +207,22 @@ host_packages:
     choco: awscli
     apt-get: awscli
 
+# Additional prerequisites are scoped to the verified delivery repository.
+repository_packages:
+  Aethen22/discord-activity-rpgvtt:
+    node: {minimum: "22.19.0", winget: OpenJS.NodeJS.24, choco: nodejs, apt-get: nodejs}
+  aethen22org/backend-infrastructure:
+    bash: {minimum: "4.4.0", winget: Git.Git, choco: git, apt-get: bash}
+    curl: {minimum: "7.82.0", winget: cURL.cURL, choco: curl, apt-get: curl}
+    jq: {minimum: "1.7.0", winget: jqlang.jq, choco: jq, apt-get: jq}
+
 # New repositories use exactly the caller generated from this reviewed release.
 # Explicit SHA256 pins take precedence, including the scheduled factory caller.
 new_repo_ci_release: "bfc70169ded5181705c99febf0630aaf9127e15c"
 ci_repositories:
-  aethen22org/software-factory: "aeab1b4c6dbcde021f75b8b8b1b61bef9edf615ae6d63c0dbe34fa4d679eee0a"
+  aethen22org/software-factory: "176327c68a2b05a894afecac2519367b20110afa7ee3525e458aba9634934af8"
+  # Keep the approved delivery in Infra #1 on its original immutable workflow.
+  aethen22org/backend-infrastructure: "e46ffaa377204b85c90a5e297e6fb57a47329adb7dd3b1c0dc8f5db556666448"
 
 # Enrolled repos run tools in CI. The others still require the local quality receipt.
 quality:

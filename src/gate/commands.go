@@ -116,6 +116,9 @@ func trivyCommands(cfg config.Config, files []string) []command {
 	ignore := filepath.Join(cfg.Scripts, "quality.trivyignore")
 	base := []string{"config", "--format", "json", "--include-non-failures", "--ignorefile", ignore}
 	args := slices.Clone(base)
+	if slices.Contains(policy.Languages(files), "dockerfile") {
+		args = append(args, "--file-patterns", "dockerfile:(?i)(^|/)dockerfile$")
+	}
 	var list []command
 	for _, f := range files {
 		if slices.Contains(plans, strings.ToLower(path.Base(f))) {

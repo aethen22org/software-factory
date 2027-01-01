@@ -108,10 +108,19 @@ open factory item keeps its repo, `repo_root` is never deleted, and a tracked fi
 removed. Remote-branch deletion is orchestrator work - never a stage worker's; a refused write
 logs `blocked` and leaves both refs standing.
 
+## New public organization repositories
+
+After operator approval and creation of the initial main branch, the
+orchestrator follows “Repository setup and label bootstrap” in
+`references/control-plane.md`. Preview and apply `sync-runtime --setup-repo`
+for that repository. Repeat with the approved green `--quality-ref` before
+provisioning any secrets. Leave credentials and infrastructure activation
+to the operator. Stage workers never change repository settings.
+
 ## Self-upgrade loop
 
 Start the daily review with `main_ci` in `logs/daily-report.json`. Check the
-linked scheduled run and its failed jobs. Prioritize newly reported security
+linked scheduled run or verified fallback and its failed jobs. Prioritize newly reported security
 advisories and regressions within the existing three-proposal limit. Cite the
 run, affected package and version or rule and path. Check for duplicates and
 confirm the problem is still present. Missing, stale, pending or unavailable

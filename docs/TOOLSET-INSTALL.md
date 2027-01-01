@@ -57,9 +57,36 @@ Linux installations require those package IDs and versions in configured sources
 The factory never grants itself administrative privileges or changes sources.
 After a PATH change, restart Hermes if needed. Authenticate `gh` separately.
 
+## Repository tools
+
+`repository_packages` in the same trusted factory config associates an exact
+owner/repository with its dependencies. The factory checks the delivery
+repository before claiming a coding or review lock. The installed tick can
+provision those tools. Manual handoffs only verify them. Each repository
+has a separate retry cooldown, so a failed Node installation cannot hold up
+an unrelated job.
+
+Check a repository together with the common host tools from the factory root.
+Use `--install` in place of `--check` for an explicit operator installation.
+
+```powershell
+.\bin\factory.exe tool-setup --check --repo aethen22org/backend-infrastructure
+.\bin\factory.exe tool-setup --check --repo Aethen22/discord-activity-rpgvtt
+```
+
+The backend requires Git Bash on Windows (Bash 4.4+), curl 7.82+ and jq 1.7+.
+Discord requires Node.js 22.19+ and uses the Node 24 WinGet package for a
+fresh installation. On Windows a portable user SDK with `node.exe` and
+`npm.cmd` in `%LOCALAPPDATA%\Programs\nodejs` takes precedence over an old
+system Node. Workers also prefer Git Bash over the Windows WSL shim and
+include the validated Go SDK on their own PATH. No machine PATH edits are
+required by the worker launcher.
+
 ### Add a host dependency
 
-Add a command under `host_packages` with its exact package IDs. For example,
+Add a common command under `host_packages` or a project command under
+`repository_packages` for one delivery repository with its exact package IDs.
+Do not declare the same tool in both lists. For example,
 the following entry would provision ripgrep on the next enabled job after
 review, merge and runtime sync.
 
@@ -83,6 +110,12 @@ terminal exception is required. Keep `approvals.cron_mode` and
 to the whole profile. Broad package globs would also cover unrelated sessions.
 
 ## Linux runner
+
+The enabled factory job starts one watcher for explicitly pinned private
+organization repositories in `ci_repositories`. Public repositories stay
+on GitHub-hosted CI. The watcher exits if every target is public and retires
+on pin changes or lease expiry. The two private job labels are `factory-ci`
+and `factory-sonar`. Existing ARC deployment jobs remain separate.
 
 Build the image following [local CI](LOCAL-CI.md). The Dockerfile checks the
 commands, builds the factory under `/opt/factory/bin` and verifies its version.

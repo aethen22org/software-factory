@@ -3,6 +3,7 @@ package runner
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"time"
@@ -73,12 +74,8 @@ func ActiveJob(cfg config.Config, script string) bool {
 	if err != nil || fresh.File != cfg.File || !fresh.Installed {
 		return false
 	}
-	pin, err := workflow.Pin(fresh, repository)
-	if err != nil {
-		return false
-	}
-	expected, err := workflow.Pin(cfg, repository)
-	return err == nil && expected == pin
+	_, err = workflow.Pin(fresh, repository)
+	return err == nil && maps.Equal(fresh.CIRepositories, cfg.CIRepositories)
 }
 
 func beatPath(cfg config.Config) string { return filepath.Join(cfg.State, "runner-manager.heartbeat") }
