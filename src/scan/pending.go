@@ -128,7 +128,7 @@ func (i *issue) retryPending(action string) bool {
 func (e *engine) revalidateCard(job row) (*issue, error) {
 	fresh := *e
 	fresh.work, fresh.lines = nil, nil
-	if err := fresh.projects(); err != nil {
+	if err := fresh.projects(false); err != nil {
 		return nil, err
 	}
 	for _, candidate := range fresh.work {

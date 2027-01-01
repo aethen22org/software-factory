@@ -225,30 +225,20 @@ func TestRecheckRounds(t *testing.T) {
 	}
 }
 func TestProjectsAndGraph(t *testing.T) {
-	f := setup(t)
-	f.cfg.Raw["owners"] = row{"org": "org"}
-	f.cfg.Raw["projects"] = row{"board": 3, "status_field": "Status"}
+	f := boardFixture(t)
 	card := row{"id": "abc", "type": "DRAFT_ISSUE", "isArchived": false, "createdAt": at(2), "creator": row{"login": author}, "content": row{"title": "Build X"}}
-	item := row{"id": "i", "content": row{"__typename": "Issue", "repository": row{"nameWithOwner": repo}, "number": 1}}
-	field := row{"id": "f", "name": "Status", "options": []any{row{"id": "d", "name": "Done"}}}
-	count := 0
+	item := row{"id": "i", "type": "ISSUE", "isArchived": false, "content": boardIssue(reviewLabel)}
 	f.graphql = func(query string, variables row) (row, error) {
 		switch query {
 		case listProjects:
-			return row{"organization": row{"projectsV2": row{"nodes": []any{row{"number": 3, "items": row{"nodes": []any{card}}}}}}}, nil
-		case linkedQuery:
-			return row{"organization": row{"projectV2": row{"id": "p", "items": row{"nodes": []any{item}}, "fields": row{"nodes": []any{field}}}}}, nil
-		case doneMutation:
-			if variables["project"] != "p" || variables["item"] != "i" || variables["field"] != "f" || variables["option"] != "d" {
-				t.Fatal(variables)
-			}
-			count++
-			return row{}, nil
+			return row{"organization": row{"projectsV2": boardPage("", row{"id": "p", "number": 3, "closed": false})}}, nil
+		case projectItems:
+			return boardItems(boardPage("", card, item)), nil
 		}
-		t.Fatal(query)
+		t.Fatal("draft revalidation must never write a linked issue", query)
 		return nil, nil
 	}
-	if err := f.projects(); err != nil || len(f.work) != 1 {
+	if err := f.projects(false); err != nil || len(f.work) != 1 || f.work[0]["title"] != "Build X" {
 		t.Fatal(f.lines, err)
 	}
 	if _, err := f.revalidate(f.work[0]); err != nil {
@@ -258,12 +248,9 @@ func TestProjectsAndGraph(t *testing.T) {
 	if _, err := f.revalidate(f.work[0]); err == nil {
 		t.Fatal("archived request")
 	}
-	if err := f.makeIssue().cardDone(); err != nil || count != 1 {
-		t.Fatal(count, err)
-	}
 	t.Setenv("GH_PROJECTS_TOKEN", "")
 	f.graphql = nil
-	if err := f.projects(); err == nil {
+	if err := f.projects(true); err == nil {
 		t.Fatal("no credentials")
 	}
 	put(t, filepath.Join(f.cfg.Home, ".env"), "GH_TOKEN=fallback\nGH_PROJECTS_TOKEN=project\n")

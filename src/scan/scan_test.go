@@ -322,14 +322,14 @@ func TestFailedMergeInDispatch(t *testing.T) {
 func TestMonitorAndLedger(t *testing.T) {
 	f := setup(t, done)
 	f.cfg.Raw["owners"] = row{"personal": "org", "org": "org"}
-	f.graphql = func(string, row) (row, error) { return row{}, nil }
+	f.graphql = func(string, row) (row, error) { return row{"organization": row{"projectsV2": boardPage("")}}, nil }
 	if err := f.load(); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.tick(); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.work) != 0 || !slices.Contains(f.lines, "REPOS 1") || !slices.Contains(f.lines, key+" terminal none") {
+	if f.errs != 0 || len(f.work) != 0 || !slices.Contains(f.lines, "REPOS 1") || !slices.Contains(f.lines, key+" terminal none") {
 		t.Fatal(f.lines)
 	}
 	if _, err := os.Stat(f.pendingPath()); err != nil {

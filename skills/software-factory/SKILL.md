@@ -194,13 +194,14 @@ tip. Require fresh review, adversary and readiness on that SHA after requalifica
 
 **Merge** — orchestrator only. Reverify the paginated, timestamped operator gate and bot ordering. Find the PR by branch (`--state all`). For an open PR require rebase enabled, correct same-repo head and base, MERGEABLE/CLEAN, green checks (explicit no-CI is `none-reported`), zero readable threads and unchanged identity. Only `gh pr merge --rebase --match-head-commit <checked-head-oid> --repo <repo> <pr>` is permitted. Never fall back or delegate. Already merged: resume confirmation without another write.
 Confirm `state == MERGED` and a valid `mergeCommit.oid` → close issue → add `factory:done` → **only then** remove
-`factory:review` + `factory:ready-to-merge` + the consumed `factory:approve-merge` → card → Done → log
-`merged pr=<n> sha=<landing-tip>; checks=<none-reported|pass>; card=<done|none>` (sha also
-stored in the ledger as `merge_sha`, never in the digest). In cron approval mode `gh pr merge` is refused: post one bot-marked evidence comment naming PR / gate actor / checks / intended teardown, log `kind=merge status=blocked`, leave the labels intact (the item stays `await-merge` and the next tick retries), and never reroute a refused write through a worker.
+`factory:review` + `factory:ready-to-merge` + the consumed `factory:approve-merge` → log
+`merged pr=<n> sha=<landing-tip>` (sha also stored in the ledger as `merge_sha`, never in the digest).
+The scanner reconciles cards separately after dispatch and retries failed updates on the next tick.
+In cron approval mode `gh pr merge` is refused: post one bot-marked evidence comment naming PR / gate actor / checks / intended teardown, log `kind=merge status=blocked`, leave the labels intact (the item stays `await-merge` and the next tick retries), and never reroute a refused write through a worker.
 
 ## Org Projects
 
-Board **#1 "Software Factory"** (`PVT_kwDOCtu-p84Bw3DL`). Cards cannot have labels; state lives in fields: built-in **Status** (`Backlog / Triage / Approved / Building / Review / Done`) plus custom fields **Complexity** (low/medium/high), **Work type** (enhancement/bugfix), **Target repo** (text).
+Board **#1 "Software Factory"** (`PVT_kwDOCtu-p84Bw3DL`) uses Status, Complexity, Work type and Target repo. On each tick the scanner updates linked issue cards from their labels and closure reason. Triage approval moves work into Approved during specification. Coding maps to Building. Review includes adversary, recheck and merge approval. Completed issues go to Done and issues closed as not planned go to Cancelled. Moving a card never grants approval.
 
 Projects go through **GraphQL only** — REST needs `read:project`, which gh's OAuth token cannot grant. Use the GraphQL client in `src/scan/projects.go` ( `GH_PROJECTS_TOKEN` from Hermes `.env`). Keep that variable named `GH_PROJECTS_TOKEN`, never `GH_TOKEN`: gh would then use the fine-grained PAT for every REST call and lose private repos (`aethen22org/Infra` 403s with it). A fine-grained PAT also cannot delete or archive repositories.
 
