@@ -193,6 +193,19 @@ func (i *issue) failedHead(job row) string {
 	return ""
 }
 
+func (i *issue) deliveryContext(ctx row) {
+	ctx["branch"], ctx["ci_quality"] = i.branch(), i.enrolled()
+	target := i.deliveryRepo()
+	if target == i.repo {
+		return
+	}
+	ctx[prRepo] = target
+	release := str(i.cfg.Raw["new_repo_ci_release"])
+	if pin, err := workflow.Pin(i.cfg, target); err != nil || pin == workflow.GeneratedPin(release) {
+		ctx["ci_release"] = release
+	}
+}
+
 func (i *issue) context(job row, w worker, stage string) row {
 	ctx := row{}
 	for _, key := range []string{"project", "card", "title", "pr", "head", "approved_scope", "artifacts", "repair", "thread_ids"} {
@@ -207,14 +220,7 @@ func (i *issue) context(job row, w worker, stage string) row {
 	if i.repo == "" {
 		return ctx
 	}
-	ctx["branch"], ctx["ci_quality"] = i.branch(), i.enrolled()
-	if target := i.deliveryRepo(); target != i.repo {
-		ctx[prRepo] = target
-		release := str(i.cfg.Raw["new_repo_ci_release"])
-		if pin, err := workflow.Pin(i.cfg, target); err != nil || pin == workflow.GeneratedPin(release) {
-			ctx["ci_release"] = release
-		}
-	}
+	i.deliveryContext(ctx)
 	if failed := i.failedHead(job); stage == "coding" && failed != "" {
 		ctx["ci_failed_head"] = failed
 	}
