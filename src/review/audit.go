@@ -1,25 +1,19 @@
 package review
 
 import (
-	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
 
 	"software-factory/config"
+	"software-factory/install"
 	"software-factory/progress"
 )
 
-type labelReport struct {
-	Repos   int                 `json:"repos"`
-	Gaps    map[string][]string `json:"gaps"`
-	Unknown []string            `json:"unknown"`
-	Errors  map[string]string   `json:"unknown_errors"`
-}
+type labelReport = install.LabelReport
 
 type set map[string]bool
 
@@ -32,87 +26,12 @@ func section(cfg config.Config, name string) map[string]any {
 
 func text(raw any) string { s, _ := raw.(string); return s }
 
-var repoName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9_.-]+$`)
-
-func watched(cfg config.Config, gh command) ([]string, map[string]string) {
-	owners := section(cfg, "owners")
-	personal := text(owners["personal"])
-	personal = cmp.Or(personal, "aethen22")
-	errors := map[string]string{}
-	repos := set{}
-	var listed []struct{ NameWithOwner string }
-	if strings.HasPrefix(personal, "-") || !readJSON(gh, &listed, "repo", "list", personal, "--json", "nameWithOwner", "--limit", "1000") || listed == nil {
-		errors["repo-list:personal repos"] = "personal repos: unreadable repository list"
-	}
-	for _, r := range listed {
-		if repoName.MatchString(r.NameWithOwner) {
-			repos[r.NameWithOwner] = true
-		}
-	}
-	if org := text(owners["org"]); org != "" {
-		var orgRepos [][]repository
-		if !readJSON(gh, &orgRepos, "api", "--paginate", "--slurp", "orgs/"+org+"/repos?per_page=100") || len(orgRepos) == 0 {
-			errors["repo-list:org repos"] = "org repos: unreadable repository list"
-		}
-		for _, r := range slices.Concat(orgRepos...) {
-			if repoName.MatchString(r.Name) {
-				repos[r.Name] = true
-			}
-		}
-	}
-	return keys(repos), errors
-}
-
-func missingLabels(gh command, repo string, wanted []string) ([]string, string) {
-	if len(wanted) == 0 {
-		return nil, "config.yaml declares no working_labels"
-	}
-	const unreadable = "unreadable label page"
-	var pages [][]struct{ Name string }
-	if !readJSON(gh, &pages, "api", "--paginate", "--slurp", "repos/"+repo+"/labels?per_page=100") || len(pages) == 0 {
-		return nil, unreadable
-	}
-	have := set{}
-	for _, page := range pages {
-		if page == nil {
-			return nil, unreadable
-		}
-		for _, row := range page {
-			if row.Name == "" {
-				return nil, unreadable
-			}
-			have[row.Name] = true
-		}
-	}
-	var missing []string
-	for _, label := range wanted {
-		if !have[label] {
-			missing = append(missing, label)
-		}
-	}
-	return missing, ""
-}
-
 func labels(cfg config.Config, gh command, w io.Writer) labelReport {
-	wanted := set{}
-	for _, v := range section(cfg, "working_labels") {
-		if label := text(v); label != "" {
-			wanted[label] = true
-		}
-	}
-	repos, errs := watched(cfg, gh)
-	result := labelReport{Repos: len(repos), Gaps: map[string][]string{}, Errors: errs}
+	result := install.LabelGaps(cfg, gh)
 	total := 0
-	for _, repo := range repos {
-		missing, problem := missingLabels(gh, repo, keys(wanted))
-		if problem != "" {
-			result.Errors[repo] = problem
-		} else if len(missing) > 0 {
-			result.Gaps[repo] = missing
-			total += len(missing)
-		}
+	for _, missing := range result.Gaps {
+		total += len(missing)
 	}
-	result.Unknown = keys(result.Errors)
 	fmt.Fprintf(w, "label_bootstrap repos=%d gaps=%d unknown=%d\n", result.Repos, total, len(result.Unknown))
 	for _, repo := range keys(result.Gaps) {
 		for _, label := range result.Gaps[repo] {

@@ -18,6 +18,7 @@ import (
 	"go.yaml.in/yaml/v3"
 	"software-factory/config"
 	"software-factory/install"
+	"software-factory/provision"
 	"software-factory/spawn"
 )
 
@@ -47,7 +48,7 @@ func startWorker(w worker) (int, error) {
 	cmd := spawn.Detached(exec.Command("hermes"))
 	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = w.worktree
-	cmd.Env = append(os.Environ(), "FACTORY_STAGE_WORKER=1", "HERMES_HOME="+w.cfg.Home, "FACTORY_REPO="+w.cfg.Root, "FACTORY_PROGRESS="+w.cfg.Progress, "PATH="+w.cfg.Bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd.Env = append(os.Environ(), "FACTORY_STAGE_WORKER=1", "HERMES_HOME="+w.cfg.Home, "FACTORY_REPO="+w.cfg.Root, "FACTORY_PROGRESS="+w.cfg.Progress, "PATH="+w.cfg.Bin+string(os.PathListSeparator)+provision.WorkerPath())
 	cmd.Stdout, cmd.Stderr = out, out
 	if err = cmd.Start(); err != nil {
 		return 0, err
@@ -206,6 +207,10 @@ func (i *issue) context(job row, w worker, stage string) row {
 		return ctx
 	}
 	ctx["branch"], ctx["ci_quality"] = i.branch(), i.enrolled()
+	if target := i.deliveryRepo(); target != i.repo {
+		ctx[prRepo] = target
+		ctx["ci_release"] = i.cfg.Raw["new_repo_ci_release"]
+	}
 	if failed := i.failedHead(job); stage == "coding" && failed != "" {
 		ctx["ci_failed_head"] = failed
 	}
@@ -281,7 +286,7 @@ func (i *issue) launchTarget(stage string) (string, error) {
 	if stage != "adversary" && stage != "review-recheck" {
 		return "", nil
 	}
-	root := "repos/" + i.repo + "/git/ref/heads/" + i.branch()
+	root := "repos/" + i.deliveryRepo() + "/git/ref/heads/" + i.branch()
 	ref, err := i.read("api", root)
 	head := field(ref["object"], "sha")
 	if err != nil || !validOID(head) || i.pr == nil || head != i.pr.head {

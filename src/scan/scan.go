@@ -30,16 +30,18 @@ type row = map[string]any
 type command func(...string) ([]byte, error)
 
 type engine struct {
-	cfg     config.Config
-	gh, git command
-	graphql func(string, row) (row, error)
-	probe   func(int) string
-	spawn   func(worker) (int, error)
-	members map[string]bool
-	ledger  map[string]row
-	lines   []string
-	work    []row
-	errs    int
+	cfg        config.Config
+	gh, git    command
+	graphql    func(string, row) (row, error)
+	probe      func(int) string
+	spawn      func(worker) (int, error)
+	members    map[string]bool
+	ledger     map[string]row
+	watched    []string
+	incomplete bool
+	lines      []string
+	work       []row
+	errs       int
 }
 
 func Run(cfg config.Config, args []string) error {
@@ -150,6 +152,7 @@ func (e *engine) problem(msg string) {
 func (e *engine) tick() error {
 	e.work = []row{}
 	repos := e.repositories()
+	e.watched, e.incomplete = repos, e.errs != 0
 	e.lines = append(e.lines, fmt.Sprintf("REPOS %d", len(repos)))
 	for _, repo := range repos {
 		e.scanRepo(repo)

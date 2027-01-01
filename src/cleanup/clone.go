@@ -60,7 +60,11 @@ func (p *plan) recover(key string) error {
 	if m == nil || !filepath.IsLocal(m[2]) || m[2] == "." || !p.watched(m[1]) {
 		return errQuarantined
 	}
-	return p.restore(m[1], filepath.Join(p.cfg.Paths["local_root"], m[2]))
+	repo, root, err := p.deliveryRoot(key, obj(p.ledger[key]))
+	if err != nil {
+		return errQuarantined
+	}
+	return p.restore(repo, root)
 }
 func (p *plan) restore(repo, root string) error {
 	slot, journal := p.reservation(root)

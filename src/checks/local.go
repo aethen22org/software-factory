@@ -92,13 +92,21 @@ func SonarJob(gh github, repo, head string) error {
 		Count int   `json:"total_count"`
 		Runs  []job `json:"check_runs"`
 	}
-	if get(gh, &data, "api", apiPrefix+repo+"/commits/"+head+"/check-runs?check_name=sonar&filter=latest") != nil || data.Count != len(data.Runs) || data.Count < 1 {
+	if get(gh, &data, "api", apiPrefix+repo+"/commits/"+head+"/check-runs?filter=latest&per_page=100") != nil || data.Count != len(data.Runs) {
 		return ErrUnreadable
 	}
+	found := false
 	for _, row := range data.Runs {
-		if row.Name != "sonar" || row.Head != head || row.Status != "completed" || row.Conclusion != "success" {
+		if row.Name != "sonar" && row.Name != "quality / sonar" {
+			continue
+		}
+		if found || row.Head != head || row.Status != "completed" || row.Conclusion != "success" {
 			return errors.New("no successful Sonar job on this head")
 		}
+		found = true
+	}
+	if !found {
+		return ErrUnreadable
 	}
 	return nil
 }

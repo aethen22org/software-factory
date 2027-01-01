@@ -56,6 +56,7 @@ func TestStageRequiresMatchingAttempt(t *testing.T) {
 
 func TestDailyHealth(t *testing.T) {
 	f := setup(t)
+	f.cfg.Raw["host_packages"] = obj{"missing-tool-for-fixture": obj{}}
 	f.cfg.State = filepath.Join(f.cfg.Root, "state")
 	f.cfg.Ledger = filepath.Join(f.cfg.State, "ledger.json")
 	f.cfg.Raw["stage_skills"] = obj{"coding": []any{"factory-coding"}, "review": []any{"../invalid"}}
@@ -75,6 +76,8 @@ func TestDailyHealth(t *testing.T) {
 		fmt.Fprintln(&log, string(raw))
 	}
 	write(obj{"kind": "tick", "ts": "2026-01-16T08:00:00", "actionable": 2, "errors": 1})
+	write(obj{"kind": "provision", "status": "fail", "error": "failed TOKEN=private"})
+	write(obj{"kind": "provision", "status": "fail", "error": "old failure", "ts": oldTime})
 	write(obj{"kind": "proposal", "item": "org/example#1", "note": "check labels"})
 	write(obj{"kind": "drift", "file": "scripts/owner/a", "decision": "keep-runtime"})
 	write(obj{"kind": "drift", "file": "runtime/cron-tick.yaml", "decision": "pending"})
@@ -106,6 +109,9 @@ func TestDailyHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := readReport(t, f.cfg)
+	if r.Host.Status != "blocked" || len(r.Host.Issues) != 1 || !strings.Contains(r.Host.Issues[0], "missing-tool-for-fixture") || r.Host.Failures != 1 || strings.Contains(r.Host.LastFailure, "private") || !strings.Contains(out.String(), "host_tools ") {
+		t.Fatal(r.Host)
+	}
 	if r.Hours != 24 || r.Ticks != 1 || r.Stages != 8 || r.CI.Status != "passed" || r.Drift.Pending != 1 || r.Drift.Paths != 1 || r.Drift.Roots != 1 || len(r.Drift.Files) != 3 {
 		t.Fatal(r)
 	}

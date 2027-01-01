@@ -24,7 +24,7 @@ func skillText(t *testing.T, name string) string {
 }
 
 func TestScopeBlockerInstructions(t *testing.T) {
-	for _, name := range []string{"software-factory", "factory-adversary", "factory-review"} {
+	for _, name := range []string{"software-factory", "factory-adversary", "factory-review", "factory-coding"} {
 		body := skillText(t, name)
 		required := []string{"Factory blocker: <id> expand approved scope to <path>", "--status blocked", "receipt or lock release"}
 		if name != "factory-review" {

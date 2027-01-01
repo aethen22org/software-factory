@@ -137,7 +137,7 @@ func (p *plan) needsClone(other peer, repo string) bool {
 	}
 	_, handoff := other.entry["handoff"]
 	relevant := other.field == "work" || other.field == "spawned" || handoff || len(pids(other.entry)) > 0
-	return relevant && (strings.HasPrefix(strings.ToLower(other.key), strings.ToLower(repo)+"#") || strings.EqualFold(str(other.entry["repo"]), repo))
+	return relevant && (strings.EqualFold(delivery(other.key, other.entry), repo) || strings.EqualFold(str(other.entry["repo"]), repo))
 }
 func (p *plan) shared(it item, entry row) bool {
 	for _, field := range []string{"run_out", "collected_out", tree} {
@@ -164,7 +164,7 @@ func (p *plan) exclusive(key string, it item) error {
 		if p.needsClone(other, it.repo) {
 			return keep("pending item needs clone")
 		}
-		if it.branch != "" && other.entry["branch"] == it.branch && strings.HasPrefix(strings.ToLower(other.key), strings.ToLower(it.repo)+"#") {
+		if it.branch != "" && other.entry["branch"] == it.branch && strings.EqualFold(delivery(other.key, other.entry), it.repo) {
 			return keep("branch ownership ambiguous")
 		}
 		if p.shared(it, other.entry) {

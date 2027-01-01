@@ -144,6 +144,25 @@ func (p *plan) watched(repo string) bool {
 	}
 	return false
 }
+
+// Keep issue closure checks on the origin. Branch, PR and clone ownership
+// follow the scanner's verified delivery repository.
+func delivery(key string, entry row) string {
+	if repo, present := entry["pr_repo"]; present {
+		return str(repo)
+	}
+	repo, _, _ := strings.Cut(key, "#")
+	return repo
+}
+
+func (p *plan) deliveryRoot(key string, entry row) (string, string, error) {
+	m := issueKey.FindStringSubmatch(delivery(key, entry) + "#1")
+	if m == nil || !filepath.IsLocal(m[2]) || m[2] == "." || !p.watched(m[1]) {
+		return "", "", keep("invalid or unwatched delivery repo")
+	}
+	return m[1], filepath.Join(p.cfg.Paths["local_root"], m[2]), nil
+}
+
 func (p *plan) target(key string, entry row) (item, bool, error) {
 	m := issueKey.FindStringSubmatch(key)
 	if m == nil {
@@ -152,11 +171,15 @@ func (p *plan) target(key string, entry row) (item, bool, error) {
 	if !filepath.IsLocal(m[2]) || m[2] == "." || !p.watched(m[1]) {
 		return item{}, false, keep("invalid or unwatched repo")
 	}
-	it := item{repo: m[1], num: m[3], root: filepath.Join(p.cfg.Paths["local_root"], m[2]), branch: "factory-" + m[2] + "-" + m[3]}
+	it := item{repo: m[1], num: m[3], branch: "factory-" + m[2] + "-" + m[3]}
 	if set(entry["branch"]) && entry["branch"] != it.branch {
 		return item{}, false, keep("branch ownership ambiguous")
 	}
 	done, err := p.done(it, entry)
+	if err != nil {
+		return item{}, false, err
+	}
+	it.repo, it.root, err = p.deliveryRoot(key, entry)
 	if err != nil {
 		return item{}, false, err
 	}

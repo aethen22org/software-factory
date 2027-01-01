@@ -175,7 +175,7 @@ func (p *plan) dispose() error {
 func (p *plan) group(repo string, finished map[string]bool) []string {
 	var group []string
 	for _, key := range keys(p.ledger) {
-		if strings.HasPrefix(strings.ToLower(key), strings.ToLower(repo)+"#") {
+		if strings.EqualFold(delivery(key, obj(p.ledger[key])), repo) {
 			if !finished[key] {
 				return nil
 			}

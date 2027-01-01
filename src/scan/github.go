@@ -119,7 +119,9 @@ func (e *engine) operator(login string) bool {
 
 type issue struct {
 	*engine
+	ciPin                                     *string
 	key, repo, author, phase, action, display string
+	target                                    string
 	num                                       int
 	raw, entry, approved, meta, operatorMeta  row
 	labels, prune, threads                    []string
@@ -282,6 +284,9 @@ func (i *issue) approvals() error {
 		return err
 	}
 	i.commandApproval(last)
+	if stage := str(i.entry["stage"]); i.approved[abortAction] != true && (stage == "coding" || reviewStage(stage) || i.entry["pr_repo"] != nil) {
+		return i.bindDelivery()
+	}
 	return nil
 }
 

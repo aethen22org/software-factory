@@ -20,6 +20,10 @@ const (
 )
 
 func TestRepairBoundaries(t *testing.T) {
+	routed, err := parse([]string{"start", "owner/product", repo + "#7", "9"})
+	if err != nil || routed.Repo != "owner/product" || routed.Branch != branch {
+		t.Fatal(routed, err)
+	}
 	for _, args := range [][]string{nil, {"repair", repo, "7", "9"}, {"start", "--bad/owner", "7", "9"}, {"continue", repo, "7", "0"}, {"abort", repo, "x", "9"}} {
 		if Run(config.Config{}, args) == nil {
 			t.Fatal(args)

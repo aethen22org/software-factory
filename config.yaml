@@ -152,7 +152,7 @@ handoff_lock_wait_seconds: 10
 retention_days: 1
 cleanup_mode: apply
 
-# Only installed, enabled Hermes jobs may provision these missing host tools.
+# Installed, enabled Hermes jobs provision these commands and reviewed version floors.
 # The Linux runner image provides the compilers and scanners separately.
 host_packages:
   # Hermes itself is a prerequisite. It cannot bootstrap its own scheduler.
@@ -181,8 +181,32 @@ host_packages:
     winget: Docker.DockerDesktop
     choco: docker-desktop
     apt-get: docker-compose-plugin
+  terraform:
+    minimum: "1.10.0"
+    winget: Hashicorp.Terraform
+    scoop: terraform
+    choco: terraform
+    apt-get: terraform
+  sops:
+    minimum: "3.9.0"
+    winget: SecretsOPerationS.SOPS
+    scoop: sops
+    choco: sops
+    apt-get: sops
+  age:
+    minimum: "1.0.0"
+    winget: FiloSottile.age
+    apt-get: age
+  aws:
+    minimum: "2.0.0"
+    winget: Amazon.AWSCLI
+    scoop: aws
+    choco: awscli
+    apt-get: awscli
 
-# SHA256 of .github/workflows/quality.yml as stored in Git. Enroll one validated repo at a time.
+# New repositories use exactly the caller generated from this reviewed release.
+# Explicit SHA256 pins take precedence, including the scheduled factory caller.
+new_repo_ci_release: "bfc70169ded5181705c99febf0630aaf9127e15c"
 ci_repositories:
   aethen22org/software-factory: "aeab1b4c6dbcde021f75b8b8b1b61bef9edf615ae6d63c0dbe34fa4d679eee0a"
 

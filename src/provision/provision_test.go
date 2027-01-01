@@ -15,6 +15,10 @@ import (
 // The temporary WinGet executable points to this test binary. It accepts
 // only the exact expected requests and never starts a package manager.
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "--version" {
+		fakeVersion()
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "install" {
 		const want = "install --id Vendor.Future --exact --source winget --silent --disable-interactivity"
 		if os.Getenv("GH_PROJECTS_TOKEN") != "" {

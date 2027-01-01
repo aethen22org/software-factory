@@ -1,4 +1,4 @@
-// Package provision installs missing host prerequisites from reviewed package IDs.
+// Package provision maintains host prerequisites from reviewed package IDs.
 // Issue text, PRs and workflow inputs are never package sources.
 package provision
 
@@ -16,8 +16,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"software-factory/config"
+	"software-factory/progress"
 	"software-factory/runner"
 	"software-factory/spawn"
 )
@@ -49,6 +51,44 @@ func request(manager, id string) []string {
 	}
 	return nil
 }
+
+func packageRequest(manager, id, name, path string) []string {
+	args := request(manager, id)
+	if args == nil {
+		return nil
+	}
+	if path != "" {
+		switch manager {
+		case "winget", "choco":
+			args[0] = "upgrade"
+		case "scoop":
+			args[0] = "update"
+		case apt:
+			return append([]string{"--only-upgrade"}, args...)
+		}
+	}
+	if manager == "winget" && id == userTools[name] {
+		args = append(args, "--scope", "user")
+	}
+	return args
+}
+
+// Keep upgrades on the same manager as the existing shim.
+func sourcesFor(platform, path string) []string {
+	if platform == "windows" && path != "" {
+		base := strings.ToLower(strings.ReplaceAll(path, "\\", "/"))
+		switch {
+		case strings.Contains(base, "/chocolatey/bin/"):
+			return []string{"choco"}
+		case strings.Contains(base, "/scoop/shims/"):
+			return []string{"scoop"}
+		default:
+			return []string{"winget"}
+		}
+	}
+	return managers(platform)
+}
+
 func managers(platform string) []string {
 	switch platform {
 	case "windows":
@@ -75,7 +115,7 @@ func host(c config.Config) system {
 		case desktopCompose:
 			return compose(executable("docker"))
 		}
-		return executable(name)
+		return toolPath(name)
 	}, func(manager string, args []string) error {
 		// Only the installed job reads the reviewed, synced package list.
 		if c.Installed && manager == "winget" {
@@ -175,30 +215,44 @@ func (s system) ensure(name string, sources map[string]any, allow bool) error {
 	if !packageID.MatchString(name) {
 		return errors.New("invalid host command name")
 	}
-	if s.find(name) != "" {
-		return nil
+	minimum, _ := sources["minimum"].(string)
+	if _, ok := sources["minimum"]; ok && (userTools[name] == "" || !version.IsValid("go"+minimum)) {
+		return fmt.Errorf("invalid minimum version for %s", name)
 	}
-	if !allow {
-		return fmt.Errorf("missing or incompatible %s", name)
+	path, problem := s.inspect(name, minimum)
+	if problem == nil || !allow {
+		return problem
 	}
 	if len(sources) == 0 {
 		return fmt.Errorf("%s must already be on PATH", name)
 	}
-	for _, manager := range managers(s.platform) {
+	// The Go and Compose probes return empty for both missing and
+	// incompatible installations. Use an upgrade when a provider exists.
+	if name == "go" {
+		path = executable("go")
+	} else if name == desktopCompose && s.platform == "windows" {
+		path = s.find("docker")
+	}
+	return s.repair(name, minimum, path, sources, problem)
+}
+
+func (s system) repair(name, minimum, path string, sources map[string]any, problem error) error {
+	for _, manager := range sourcesFor(s.platform, path) {
 		id, _ := sources[manager].(string)
-		args := request(manager, id)
+		args := packageRequest(manager, id, name, path)
 		if args == nil || s.find(manager) == "" {
 			continue
 		}
 		err := s.install(manager, args)
-		if s.find(name) != "" {
+		_, problem = s.inspect(name, minimum)
+		if problem == nil {
 			return nil
 		}
 		if err == nil {
-			return fmt.Errorf("%s installed %s but the tool check still fails, verify its version and refresh the Hermes PATH", manager, name)
+			return fmt.Errorf("%w after %s, verify the version and refresh the Hermes PATH", problem, manager)
 		}
 	}
-	return fmt.Errorf("cannot provision %s with available package managers and current permissions", name)
+	return fmt.Errorf("%w, cannot provision with available package managers and current permissions", problem)
 }
 func (s system) check(c config.Config, allow bool) error {
 	packages, ok := c.Raw["host_packages"].(map[string]any)
@@ -228,9 +282,29 @@ func trusted() bool {
 }
 func prepare(c config.Config) error {
 	return config.WithLock(filepath.Join(c.State, "provision.lock"), 0, func() error {
-		return host(c).check(c, true)
+		return maintain(c, host(c))
 	})
 }
+
+// Keep checking every run, but avoid starting a broken installer every minute.
+// Manual operator requests bypass the cooldown.
+func maintain(c config.Config, s system) error {
+	failed := filepath.Join(c.State, "provision.failed")
+	info, err := os.Stat(failed)
+	allow := !c.Installed || err != nil || time.Since(info.ModTime()) >= time.Hour
+	if check := s.check(c, allow); check != nil {
+		if !allow {
+			return check
+		}
+		event := map[string]any{"kind": "provision", "status": "fail", "error": check.Error()}
+		return errors.Join(check, progress.Append(c, event), config.WriteFile(failed, nil))
+	}
+	if err == nil && info.Mode().IsRegular() && !config.Redirected(failed) {
+		return os.Remove(failed)
+	}
+	return nil
+}
+
 func ForJob(c config.Config, script string) error {
 	if !trusted() || !runner.ActiveJob(c, script) {
 		return errDenied
