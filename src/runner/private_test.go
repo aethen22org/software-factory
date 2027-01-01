@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWatchEnrolledPrivateOnly(t *testing.T) {
@@ -63,6 +64,14 @@ func TestWatchEnrolledPrivateOnly(t *testing.T) {
 		t.Fatal("all hosted repositories should exit idle", err)
 	}
 	private = true
+	work := page[running]
+	page[running] = emptyQueue
+	idle, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	if err := m.start(idle); err != nil || registered {
+		t.Fatal("idle installed watcher should exit between ticks", err)
+	}
+	page[running] = work
 	if err := m.start(ctx); !errors.Is(err, context.Canceled) || !registered || !retired {
 		t.Fatal("missing verified private runner", registered, retired, err)
 	}

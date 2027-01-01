@@ -2,3 +2,5 @@ self-hosted-runner:
   labels:
     - factory-ci
     - factory-sonar
+    # Existing deployment workflows use ARC. This label is for linting only.
+    - arc-runner-set

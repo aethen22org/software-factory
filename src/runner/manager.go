@@ -290,15 +290,22 @@ func serve(ctx context.Context, targets []manager) error {
 	// One lock covers all repositories. Serve at most one job per target per
 	// pass, and leave no watcher running when all consumers are hosted.
 	for len(targets) > 0 && targets[0].active() {
-		delay := 30 * time.Second
+		busy := false
 		for _, m := range targets {
 			ran, err := m.poll(ctx)
 			if err != nil || m.mode == "once" || !m.active() {
 				return err
 			}
-			if ran {
-				delay = 2 * time.Second
-			}
+			busy = busy || ran
+		}
+		// Release the installed Windows executable between idle ticks so
+		// runtime upgrades can replace it. Manual --watch stays resident.
+		if !busy && targets[0].mode == "factory" {
+			return nil
+		}
+		delay := 30 * time.Second
+		if busy {
+			delay = 2 * time.Second
 		}
 		select {
 		case <-ctx.Done():

@@ -35,7 +35,9 @@ scheduled run remains authoritative. Keep `--daily` on factory caller
 updates and checks. Other repositories use the PR trigger only.
 
 The first enabled, installed factory job starts the watcher. Subsequent
-ticks renew its 150-second lease and retry failed startup. Once the job is
+ticks renew its 150-second lease and retry failed startup. The installed
+watcher exits on an empty queue so Windows can update the binary between
+ticks. Manual `--watch` keeps polling. Once the job is
 paused or the lease expires, the watcher stops registering new runners.
 An active job can finish and clean up. No Windows sign-in task is needed.
 Keep the tick enabled for recovery. Public CI runs on GitHub independently
