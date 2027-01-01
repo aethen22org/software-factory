@@ -130,6 +130,9 @@ func TestTransfer(t *testing.T) {
 			t.Fatal(bad)
 		}
 	}
+	if err := copyReports(root, root, []string{"coverage.out"}, nil); err != nil {
+		t.Fatal(err)
+	}
 	if err := copyReports(root, dst, []string{"coverage.out"}, nil); err != nil {
 		t.Fatal(err)
 	}

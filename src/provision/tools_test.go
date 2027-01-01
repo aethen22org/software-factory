@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -39,9 +40,20 @@ func fakeVersion() {
 func TestMinimumAndUpgrade(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("GH_PROJECTS_TOKEN", "test-only")
-	path, err := os.Executable()
+	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("PATH", bin)
+	for name := range userTools {
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		if err := os.Link(exe, filepath.Join(bin, name)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	write := func(v string) {
 		t.Helper()
@@ -51,7 +63,15 @@ func TestMinimumAndUpgrade(t *testing.T) {
 	}
 	write("1.9.8")
 	calls := 0
-	s := system{"windows", func(string) string { return path }, func(manager string, args []string) error {
+	if detected(exe, "terraform") != "" || detected(executable("aws"), "terraform") != "" {
+		t.Fatal("accepted a different executable for the version check")
+	}
+	s := system{"windows", func(name string) string {
+		if name == "winget" {
+			return exe
+		}
+		return executable(name)
+	}, func(manager string, args []string) error {
 		calls++
 		if manager != "winget" || args[0] != "upgrade" || !slices.Contains(args, "user") || !slices.Contains(args, "Hashicorp.Terraform") {
 			t.Fatal(manager, args)

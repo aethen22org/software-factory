@@ -336,15 +336,16 @@ func (r *report) coverage(c config.Config, repo, root, clean string, files []str
 		if value < float64(q["coverage_min"].(int)) {
 			r.Failures = append(r.Failures, lang+" coverage below threshold")
 		}
-		if work != clean {
-			if err = copyReports(root, clean, paths, files); err != nil {
-				return err
-			}
+		if err = copyReports(work, clean, paths, files); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 func copyReports(root, clean string, paths, files []string) error {
+	if root == clean {
+		return nil
+	}
 	src, err := os.OpenRoot(root)
 	if err != nil {
 		return err

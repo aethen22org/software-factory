@@ -62,16 +62,35 @@ func workerPath(platform, base, path string) string {
 
 var toolVersion = regexp.MustCompile(`^(?:Terraform |sops |aws-cli/)?v?([0-9]+\.[0-9]+\.[0-9]+)(?:\s|$)`)
 
+func toolPath(name string) string {
+	if runtime.GOOS == "windows" {
+		if file := userTool(os.Getenv("LOCALAPPDATA"), name); file != "" {
+			return file
+		}
+	}
+	return executable(name)
+}
+
 func detected(path, name string) string {
-	if !filepath.IsAbs(path) || userTools[name] == "" {
+	// Resolve a fixed command independently of the caller's candidate path.
+	var cmd exec.Cmd
+	switch name {
+	case "terraform":
+		cmd.Path, cmd.Args = toolPath("terraform"), []string{"terraform", "--version"}
+	case "sops":
+		cmd.Path, cmd.Args = toolPath("sops"), []string{"sops", "--version", "--disable-version-check"}
+	case "age":
+		cmd.Path, cmd.Args = toolPath("age"), []string{"age", "--version"}
+	case "aws":
+		cmd.Path, cmd.Args = toolPath("aws"), []string{"aws", "--version"}
+	default:
 		return ""
 	}
-	cmd := spawn.NoConsole(&exec.Cmd{Path: path, Args: []string{name, "--version"}})
-	if name == "sops" {
-		cmd.Args = append(cmd.Args, "--disable-version-check")
+	if cmd.Path == "" || cmd.Path != path {
+		return ""
 	}
 	cmd.Env = append(packageEnv(), "CHECKPOINT_DISABLE=1", "SOPS_DISABLE_VERSION_CHECK=true")
-	out, err := cmd.CombinedOutput()
+	out, err := spawn.NoConsole(&cmd).CombinedOutput()
 	match := toolVersion.FindSubmatch(out)
 	if err != nil || match == nil {
 		return ""

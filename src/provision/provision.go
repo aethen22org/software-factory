@@ -115,12 +115,7 @@ func host(c config.Config) system {
 		case desktopCompose:
 			return compose(executable("docker"))
 		}
-		if runtime.GOOS == "windows" {
-			if file := userTool(os.Getenv("LOCALAPPDATA"), name); file != "" {
-				return file
-			}
-		}
-		return executable(name)
+		return toolPath(name)
 	}, func(manager string, args []string) error {
 		// Only the installed job reads the reviewed, synced package list.
 		if c.Installed && manager == "winget" {

@@ -298,47 +298,17 @@ issue intake open and restrict pull request creation to collaborators.
 - repo `state/ledger.json`, `state/pending.json`, `logs/daily-report.json`, `runs/` — gitignored
 - repo `logs/progress.jsonl` — local evidence; never push directly to the default branch
 
-## Working-label bootstrap (`gh label create`, #28)
+## Working-label bootstrap (#28, #92)
 
-Six locks must exist in every watched repo before any stage can take one — the values of
-`config.yaml working_labels`: `factory:working-triage`,
-`factory:working-spec`, `factory:working-coding`, `factory:working-review`,
-`factory:working-adversary`, `factory:working-review-recheck`. The scanner stops when it cannot apply a required lock. Bootstrap is a **setup step for the orchestrator/human, never a worker's porcelain**:
-a detached worker cannot create labels (`gh label create` is not approved worker porcelain, and raw
-`gh api` POST/PUT/DELETE is refused in cron approval mode). `gh label create` errors when the label
-already exists — treat that as a no-op (`|| true`), or restyle with `gh label edit`. A repo created
-later (`triage` -> `new_repo`, approved, created under `aethen22org`) inherits no labels, so
-bootstrap must be re-run for it.
+Run `bin/factory sync-runtime` as the orchestrator when adding a watched
+repository. It creates any missing `factory:working-*` labels from the six
+stages in `config.yaml` and preserves existing labels. Repeat sync after
+correcting any permission or repository discovery errors. Stage workers
+must never create labels.
 
-One `gh label create` per lock, per watched repo (`<repo>` = a `nameWithOwner` from `owners:` in
-`config.yaml`, resolved by `gh repo list aethen22 --json nameWithOwner` and
-`gh api orgs/aethen22org/repos` using pagination):
-
-- `gh label create factory:working-triage --repo "$repo" --color "#0e7a6f" || true`
-- `gh label create factory:working-spec --repo "$repo" --color "#0e7a6f" || true`
-- `gh label create factory:working-coding --repo "$repo" --color "#0e7a6f" || true`
-- `gh label create factory:working-review --repo "$repo" --color "#0e7a6f" || true`
-- `gh label create factory:working-adversary --repo "$repo" --color "#0e7a6f" || true`
-- `gh label create factory:working-review-recheck --repo "$repo" --color "#0e7a6f" || true`
-
-```bash
-for repo in $(gh repo list aethen22 --json nameWithOwner --jq '[.[].nameWithOwner]') \
-            $(gh api orgs/aethen22org/repos --jq '[.[].full_name]'); do
-  for lock in factory:working-triage factory:working-spec factory:working-coding \
-              factory:working-review factory:working-adversary factory:working-review-recheck; do
-    gh label create "$lock" --repo "$repo" --color "#0e7a6f" \
-      --description "stage in flight: $lock" || true   # already exists is a no-op
-  done
-done
-```
-
-The gap diagnostic lives on the **daily** path only: `bin/factory daily-review` reads
-`gh api --paginate --slurp repos/<repo>/labels` for each watched repo and prints
-`label_bootstrap repos=<n> gaps=<total> unknown=<k>`, one sorted `label-bootstrap missing <repo>
-<label>` line per gap, `label-bootstrap unknown <repo> <short error>` for a repo whose read failed,
-and `label-bootstrap gaps none` when clean. It is never added to `bin/factory factory-scan` or the
-tick: the monitor digest must stay byte-stable (#23 C6) and bootstrap checks are independent of PR reads. Fail-closed — an unparsable or non-zero read marks that repo `unknown`, never
-"0 missing", and one repo's failure never suppresses the others.
+The daily review reports `label_bootstrap repos=<n> gaps=<total> unknown=<k>`
+with missing labels and unreadable repositories listed separately. It never
+writes labels. The tick checks individual locks only when it needs them.
 
 ## File hygiene (#45)
 
