@@ -210,7 +210,7 @@ func (c component) counts() (counts, error) {
 }
 
 func sourceLanguage(name string) string {
-	if strings.HasSuffix(name, "_test.go") || (strings.HasPrefix(name, "tests/") && strings.HasSuffix(name, ".py")) {
+	if strings.HasSuffix(name, "_test.go") || (strings.HasPrefix(name, "tests/") && (strings.HasSuffix(name, ".py") || policy.Language(name) == "javascript")) {
 		return ""
 	}
 	return policy.Language(name)

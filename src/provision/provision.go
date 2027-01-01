@@ -57,7 +57,9 @@ func packageRequest(manager, id, name, path string) []string {
 	if args == nil {
 		return nil
 	}
-	if path != "" {
+	// Each major Node release has a different WinGet package ID. A stale
+	// machine installation may not be registered under the requested ID.
+	if path != "" && (manager != "winget" || name != "node") {
 		switch manager {
 		case "winget", "choco":
 			args[0] = "upgrade"
@@ -216,7 +218,7 @@ func (s system) ensure(name string, sources map[string]any, allow bool) error {
 		return errors.New("invalid host command name")
 	}
 	minimum, _ := sources["minimum"].(string)
-	if _, ok := sources["minimum"]; ok && (userTools[name] == "" || !version.IsValid("go"+minimum)) {
+	if _, ok := sources["minimum"]; ok && (!versioned(name) || !version.IsValid("go"+minimum)) {
 		return fmt.Errorf("invalid minimum version for %s", name)
 	}
 	path, problem := s.inspect(name, minimum)
@@ -265,7 +267,10 @@ func (s system) check(c config.Config, allow bool) error {
 			problems = append(problems, errors.New("docker compose requires Docker on PATH"))
 			continue
 		}
-		ids, _ := packages[name].(map[string]any)
+		ids, ok := packages[name].(map[string]any)
+		if !ok {
+			return fmt.Errorf("invalid package sources for %s", name)
+		}
 		if err := s.ensure(name, ids, allow); err != nil {
 			problems = append(problems, err)
 		}
@@ -280,16 +285,20 @@ func trusted() bool {
 	}
 	return true
 }
-func prepare(c config.Config) error {
+func prepare(c config.Config, repo string) error {
 	return config.WithLock(filepath.Join(c.State, "provision.lock"), 0, func() error {
-		return maintain(c, host(c))
+		return maintain(c, host(c), repo)
 	})
 }
 
 // Keep checking every run, but avoid starting a broken installer every minute.
 // Manual operator requests bypass the cooldown.
-func maintain(c config.Config, s system) error {
-	failed := filepath.Join(c.State, "provision.failed")
+func maintain(c config.Config, s system, repo string) error {
+	file := "provision.failed"
+	if repo != "" {
+		file = "provision-" + strings.ReplaceAll(strings.ToLower(repo), "/", "-") + ".failed"
+	}
+	failed := filepath.Join(c.State, file)
 	info, err := os.Stat(failed)
 	allow := !c.Installed || err != nil || time.Since(info.ModTime()) >= time.Hour
 	if check := s.check(c, allow); check != nil {
@@ -309,11 +318,19 @@ func ForJob(c config.Config, script string) error {
 	if !trusted() || !runner.ActiveJob(c, script) {
 		return errDenied
 	}
-	return prepare(c)
+	return prepare(c, "")
 }
 func Run(c config.Config, args []string) error {
+	if len(args) == 3 && args[1] == "--repo" {
+		var err error
+		c, err = scopedCLI(c, args[2])
+		if err != nil {
+			return err
+		}
+		args = args[:1]
+	}
 	if len(args) != 1 {
-		return errors.New("expected --check or --install")
+		return errors.New("expected --check or --install, optionally followed by --repo owner/name")
 	}
 	switch args[0] {
 	case "--check":
@@ -326,7 +343,7 @@ func Run(c config.Config, args []string) error {
 		if stat, err := os.Stat(filepath.Join(root, ".git")); err != nil || !stat.IsDir() {
 			return errDenied
 		}
-		return prepare(c)
+		return prepare(c, "")
 	default:
 		return errors.New("expected --check or --install")
 	}

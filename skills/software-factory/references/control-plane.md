@@ -298,13 +298,35 @@ issue intake open and restrict pull request creation to collaborators.
 - repo `state/ledger.json`, `state/pending.json`, `logs/daily-report.json`, `runs/` — gitignored
 - repo `logs/progress.jsonl` — local evidence; never push directly to the default branch
 
-## Working-label bootstrap (#28, #92)
+## Repository setup and label bootstrap (#28, #92)
 
-Run `bin/factory sync-runtime` as the orchestrator when adding a watched
-repository. It creates any missing `factory:working-*` labels from the six
-stages in `config.yaml` and preserves existing labels. Repeat sync after
-correcting any permission or repository discovery errors. Stage workers
-must never create labels.
+After an approved public organization repository has an initial `main`
+branch, the orchestrator runs the following from the verified factory
+checkout before the first delivery. Use the approved repository name.
+
+```sh
+bin/factory sync-runtime --setup-repo <org/repo> --dry-run
+bin/factory sync-runtime --setup-repo <org/repo>
+```
+
+This single-repository operation adds missing labels, restricts PR creation
+to collaborators, requires approval of external workflows, enables secret
+scanning and push protection, and requires PRs on `main` with no force
+pushes or deletions. It preserves existing rules and open issue intake.
+It refuses forks, archived projects, personal repositories and private
+repositories. It does not update Hermes.
+
+After the quality workflow passes, repeat both commands with
+`--quality-ref <full-commit-sha>` to require `quality / factory-quality`
+from GitHub Actions. The caller at that commit must match the repository's
+reviewed SHA256 pin or, for a repository without a pin, the exact caller
+generated from `new_repo_ci_release`. Verify a final preview reports no
+changes before provisioning credentials.
+
+Ordinary `bin/factory sync-runtime` creates missing labels from
+`repository_labels` and `working_labels` on all watched repositories.
+Both operations preserve existing labels. Stage workers must never run
+setup, create labels or change repository settings.
 
 The daily review reports `label_bootstrap repos=<n> gaps=<total> unknown=<k>`
 with missing labels and unreadable repositories listed separately. It never

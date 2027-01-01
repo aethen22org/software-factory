@@ -19,6 +19,10 @@ import (
 // A hard link back to this test binary implements the scanner's file protocol.
 // A real scanner and server are tested separately by TestDisposableSonar.
 func TestMain(m *testing.M) {
+	if strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "npm" {
+		fakeNPM()
+		return
+	}
 	if strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") != "sonar-scanner" {
 		os.Exit(m.Run())
 	}

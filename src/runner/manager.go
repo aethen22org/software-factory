@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -91,9 +93,13 @@ func Run(cfg config.Config, args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	m := manager{options: o, cfg: cfg, pin: pin, cmd: host.Command}
+	return newManager(ctx, cfg, o, pin, host.Command).start(ctx)
+}
+
+func newManager(ctx context.Context, cfg config.Config, o options, pin string, cmd command) manager {
+	m := manager{options: o, cfg: cfg, pin: pin, cmd: cmd}
 	m.request = func(method, path string, in, out any) error { return m.github(ctx, method, path, in, out) }
-	return m.start(ctx)
+	return m
 }
 
 func (m manager) start(ctx context.Context) error {
@@ -108,10 +114,10 @@ func (m manager) start(ctx context.Context) error {
 		if !m.active() {
 			return nil
 		}
+		if m.mode == "factory" {
+			return m.watchPrivate(ctx)
+		}
 		if err := m.ready(ctx); err != nil {
-			if m.mode == "factory" && errors.Is(err, errHosted) {
-				return nil
-			}
 			return err
 		}
 		if m.mode == "smoke" {
@@ -236,26 +242,70 @@ func (m manager) ready(ctx context.Context) error {
 	return nil
 }
 
+// Only reviewed organization pins can start a private listener. Resolve the
+// repository again on each startup and before every registration.
+func (m manager) watchPrivate(ctx context.Context) error {
+	var targets []manager
+	for _, name := range slices.Sorted(maps.Keys(m.cfg.CIRepositories)) {
+		repo := strings.ToLower(name)
+		if !repoName.MatchString(repo) {
+			continue
+		}
+		pin, err := workflow.Pin(m.cfg, repo)
+		if err != nil {
+			return err
+		}
+		target := newManager(ctx, m.cfg, options{mode: m.mode, repo: repo}, pin, m.cmd)
+		if err = target.ready(ctx); err == nil {
+			targets = append(targets, target)
+		} else if !errors.Is(err, errHosted) {
+			return err
+		}
+	}
+	return serve(ctx, targets)
+}
+
 func (m manager) serve(ctx context.Context) error {
-	for m.active() {
-		if err := m.requirePrivate(); err != nil {
-			return err
+	return serve(ctx, []manager{m})
+}
+
+func (m manager) poll(ctx context.Context) (bool, error) {
+	if err := m.requirePrivate(); err != nil {
+		return false, err
+	}
+	lane, err := m.queuedLane(m.lane)
+	if err != nil || !m.active() {
+		return false, err
+	}
+	if lane == "" {
+		if m.mode == "once" {
+			return false, fmt.Errorf("no verified %s job queued", m.lane)
 		}
-		lane, err := m.queuedLane(m.lane)
-		if err != nil || !m.active() {
-			return err
-		}
-		delay := 30 * time.Second
-		if lane != "" {
-			if err = m.launch(ctx, lane); err != nil {
+		return false, nil
+	}
+	return true, m.launch(ctx, lane)
+}
+
+func serve(ctx context.Context, targets []manager) error {
+	// One lock covers all repositories. Serve at most one job per target per
+	// pass, and leave no watcher running when all consumers are hosted.
+	for len(targets) > 0 && targets[0].active() {
+		busy := false
+		for _, m := range targets {
+			ran, err := m.poll(ctx)
+			if err != nil || m.mode == "once" || !m.active() {
 				return err
 			}
-			if m.mode == "once" {
-				return nil
-			}
+			busy = busy || ran
+		}
+		// Release the installed Windows executable between idle ticks so
+		// runtime upgrades can replace it. Manual --watch stays resident.
+		if !busy && targets[0].mode == "factory" {
+			return nil
+		}
+		delay := 30 * time.Second
+		if busy {
 			delay = 2 * time.Second
-		} else if m.mode == "once" {
-			return fmt.Errorf("no verified %s job queued", m.lane)
 		}
 		select {
 		case <-ctx.Done():

@@ -32,7 +32,16 @@ func (e *engine) closedAbort(key string) {
 		e.problem(key + " unable to verify closure")
 		return
 	}
-	if i.raw["state"] != "closed" || i.raw["state_reason"] != notPlanned {
+	if i.raw["state"] != "closed" {
+		return
+	}
+	if i.raw["state_reason"] == "completed" && finalLabels(i.labels) {
+		if err := i.reconcile("terminal"); err != nil {
+			e.problem(key + " completion summary unavailable")
+		}
+		return
+	}
+	if i.raw["state_reason"] != notPlanned {
 		return
 	}
 	i.phase = phase(i.labels)

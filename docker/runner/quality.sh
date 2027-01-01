@@ -14,7 +14,7 @@ fi
 docker build -t software-factory-ci:local -f factory/docker/runner/Dockerfile factory
 compose=(docker compose -f factory/runtime/runner-compose.yml)
 service=factory-ci
-env_args=(-e GITHUB_ACTIONS -e FACTORY_ROOT -e FACTORY_EXPECTED_HEAD -e FACTORY_REPORTS=/home/runner/reports)
+env_args=(-e GITHUB_ACTIONS -e FACTORY_ROOT -e FACTORY_EXPECTED_HEAD -e FACTORY_BUILD_NPM -e FACTORY_REPORTS=/home/runner/reports)
 if [[ ${2:-} == sonar ]]; then
   service=factory-sonar
   # Elasticsearch runs only in this job's disposable Sonar service.

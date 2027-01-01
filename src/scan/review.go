@@ -214,8 +214,18 @@ func (i *issue) review(readOnly bool) error {
 	if err := i.evidence(); err != nil {
 		return err
 	}
+	return i.afterReview(readOnly)
+}
+
+func (i *issue) afterReview(readOnly bool) error {
+	p := i.pr
 	if len(p.current.blockers) > 0 {
 		return nil
+	}
+	if !readOnly && reviewStage(str(i.entry["stage"])) {
+		if err := i.reconcile(i.phase); err != nil {
+			return err
+		}
 	}
 	if i.fixedHead() {
 		i.action = refreshCoding
@@ -223,8 +233,8 @@ func (i *issue) review(readOnly bool) error {
 	}
 	if next := i.nextReview(); next != "" {
 		i.action = next
-		if !readOnly && next == toReview {
-			return i.reconcileCoding()
+		if !readOnly && next == toReview && i.entry["stage"] == "coding" {
+			return i.reconcile(i.phase)
 		}
 		return nil
 	}

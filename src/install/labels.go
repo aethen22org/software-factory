@@ -94,7 +94,7 @@ func watched(cfg config.Config, gh labelAPI, errs map[string]string) []string {
 
 func missingLabels(gh labelAPI, repo string, wanted []string) ([]string, string) {
 	if len(wanted) == 0 {
-		return nil, "config.yaml declares no working_labels"
+		return nil, "missing or invalid label inventory"
 	}
 	const unreadable = "unreadable label page"
 	var pages [][]struct{ Name string }
@@ -122,20 +122,39 @@ func missingLabels(gh labelAPI, repo string, wanted []string) ([]string, string)
 	return missing, ""
 }
 
+var labelName = regexp.MustCompile(`^[a-z0-9][a-z0-9:-]{0,49}$`)
+
+func desiredLabels(cfg config.Config) []string {
+	locks, _ := cfg.Raw["working_labels"].(object)
+	if len(locks) == 0 {
+		return nil
+	}
+	wanted := map[string]bool{}
+	labels, ok := cfg.Raw["repository_labels"].([]any)
+	if !ok && cfg.Raw["repository_labels"] != nil {
+		return nil
+	}
+	for _, v := range locks {
+		labels = append(labels, v)
+	}
+	for _, v := range labels {
+		name, _ := v.(string)
+		if !labelName.MatchString(name) || wanted[name] {
+			return nil
+		}
+		wanted[name] = true
+	}
+	return keys(wanted)
+}
+
 // LabelGaps is the same read-only inventory for daily reporting and setup.
 func LabelGaps(cfg config.Config, gh labelAPI) LabelReport {
-	locks, _ := cfg.Raw["working_labels"].(object)
-	wanted := map[string]bool{}
-	for _, v := range locks {
-		if name, ok := v.(string); ok && name != "" {
-			wanted[name] = true
-		}
-	}
+	wanted := desiredLabels(cfg)
 	result := LabelReport{Gaps: map[string][]string{}, Errors: map[string]string{}}
 	repos := watched(cfg, gh, result.Errors)
 	result.Repos = len(repos)
 	for _, repo := range repos {
-		missing, problem := missingLabels(gh, repo, keys(wanted))
+		missing, problem := missingLabels(gh, repo, wanted)
 		if problem != "" {
 			result.Errors[repo] = problem
 		} else if len(missing) > 0 {
@@ -146,13 +165,7 @@ func LabelGaps(cfg config.Config, gh labelAPI) LabelReport {
 	return result
 }
 
-func bootstrapLabels(cfg config.Config, gh labelAPI, w io.Writer) error {
-	if authority(cfg) != "orchestrator" {
-		return errors.New("label bootstrap requires orchestrator authority")
-	}
-	if cfg.Raw["owners"] == nil {
-		return nil
-	}
+func validateLabels(cfg config.Config) error {
 	locks, _ := cfg.Raw["working_labels"].(object)
 	stages := strings.Fields("triage spec coding review adversary review-recheck")
 	if len(locks) != len(stages) {
@@ -163,6 +176,22 @@ func bootstrapLabels(cfg config.Config, gh labelAPI, w io.Writer) error {
 			return fmt.Errorf("invalid lock label for %s", stage)
 		}
 	}
+	if len(desiredLabels(cfg)) == 0 {
+		return errors.New("invalid or duplicate factory label")
+	}
+	return nil
+}
+
+func bootstrapLabels(cfg config.Config, gh labelAPI, w io.Writer) error {
+	if authority(cfg) != "orchestrator" {
+		return errors.New("label bootstrap requires orchestrator authority")
+	}
+	if cfg.Raw["owners"] == nil {
+		return nil
+	}
+	if err := validateLabels(cfg); err != nil {
+		return err
+	}
 	report := LabelGaps(cfg, gh)
 	var problems []error
 	for _, repo := range report.Unknown {
@@ -170,7 +199,7 @@ func bootstrapLabels(cfg config.Config, gh labelAPI, w io.Writer) error {
 	}
 	for _, repo := range keys(report.Gaps) {
 		for _, name := range report.Gaps[repo] {
-			if err := createLock(gh, repo, name, w); err != nil {
+			if err := createLabel(gh, repo, name, w); err != nil {
 				problems = append(problems, err)
 			}
 		}
@@ -178,13 +207,13 @@ func bootstrapLabels(cfg config.Config, gh labelAPI, w io.Writer) error {
 	return errors.Join(problems...)
 }
 
-func createLock(gh labelAPI, repo, name string, w io.Writer) error {
+func createLabel(gh labelAPI, repo, name string, w io.Writer) error {
 	var created struct{ Name string }
-	if readJSON(gh, &created, "api", "--method", "POST", "repos/"+repo+"/labels", "-f", "name="+name, "-f", "color=0e7a6f", "-f", "description=stage in flight: "+name) && created.Name == name {
+	if readJSON(gh, &created, "api", "--method", "POST", "repos/"+repo+"/labels", "-f", "name="+name, "-f", "color=0e7a6f", "-f", "description=Software Factory "+name) && created.Name == name {
 		fmt.Fprintln(w, "label-bootstrap created", repo, name)
 		return nil
 	}
-	// A concurrent setup can have created this exact lock. Never overwrite it.
+	// A concurrent setup may have created this label. Never overwrite it.
 	if remain, problem := missingLabels(gh, repo, []string{name}); len(remain) > 0 || problem != "" {
 		return fmt.Errorf("label-bootstrap failed %s %s", repo, name)
 	}

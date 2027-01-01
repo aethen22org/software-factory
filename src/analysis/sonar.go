@@ -150,11 +150,12 @@ func analyze(cfg config.Config, root, head string, files []string, reports map[s
 }
 
 func scannerOptions(root string, reports map[string][]string) []string {
-	var options []string
+	options := []string{"-Dsonar.docker.file.patterns=**/Dockerfile,**/dockerfile"}
 	if _, err := os.Stat(filepath.Join(root, "sonar-project.properties")); errors.Is(err, os.ErrNotExist) {
-		options = append(options, "-Dsonar.sources=.", "-Dsonar.exclusions=tests/**/*.py,**/*_test.go")
+		const tests = "tests/**/*.py,tests/**/*.js,tests/**/*.jsx,tests/**/*.mjs,tests/**/*.cjs,tests/**/*.ts,tests/**/*.tsx,tests/**/*.mts,tests/**/*.cts"
+		options = append(options, "-Dsonar.sources=.", "-Dsonar.exclusions="+tests+",**/*_test.go")
 		if info, err := os.Stat(filepath.Join(root, "tests")); err == nil && info.IsDir() {
-			options = append(options, "-Dsonar.tests=tests", "-Dsonar.test.inclusions=tests/**/*.py,tests/**/*_test.go")
+			options = append(options, "-Dsonar.tests=tests", "-Dsonar.test.inclusions="+tests+",tests/**/*_test.go")
 		}
 	}
 	for _, pair := range [][2]string{{"python", "python.coverage"}, {"go", "go.coverage"}, {"javascript", "javascript.lcov"}, {"kotlin", "coverage.jacoco.xml"}} {

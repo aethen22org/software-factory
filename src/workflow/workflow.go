@@ -59,6 +59,15 @@ func Verify(c Content, pin string) error {
 
 func digest(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
 
+// GeneratedPin identifies the exact reviewed pull request caller for a release.
+func GeneratedPin(release string) string {
+	data, err := Render(release, "main", false)
+	if err != nil {
+		return ""
+	}
+	return digest(data)
+}
+
 const oldHeader = "# Managed by software-factory/scripts/quality_workflow.py"
 const newHeader = "# Managed by software-factory/bin/factory quality-workflow"
 const caller = newHeader + `
@@ -76,9 +85,11 @@ jobs:
 const prGuard = "github.event.pull_request.head.repo.full_name == github.repository"
 const dailyGuard = `>-
       (github.event_name == 'pull_request' && ` + prGuard + `) ||
-      (github.event_name == 'schedule' && github.repository == 'aethen22org/software-factory' &&
+      ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+       github.repository == 'aethen22org/software-factory' &&
        github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main')`
-const schedule = `  schedule:
+const schedule = `  workflow_dispatch:
+  schedule:
     - cron: '0 8 * * *'
       timezone: Europe/Madrid
 `
@@ -147,11 +158,25 @@ func (o options) install(expected []byte) error {
 		}
 		// Exact pre-migration callers are also upgradeable without accepting drift.
 		normalized := bytes.Replace(current, []byte(oldHeader+"\n"), []byte(newHeader+"\n"), 1)
+		if o.daily {
+			// Recognize the exact schedule-only caller from 1.9.
+			normalized = upgradeSchedule(normalized)
+		}
 		if bytes.Equal(normalized, old) || bytes.Equal(normalized, pr) {
 			return config.WriteFile(path, expected)
 		}
 	}
 	return errors.New("workflow drift, refusing to overwrite the existing file")
+}
+
+func upgradeSchedule(raw []byte) []byte {
+	before := "      (github.event_name == 'schedule' && github.repository == 'aethen22org/software-factory' &&"
+	after := "      ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&\n       github.repository == 'aethen22org/software-factory' &&"
+	if !bytes.Contains(raw, []byte(before)) || bytes.Contains(raw, []byte("workflow_dispatch")) {
+		return raw
+	}
+	raw = bytes.Replace(raw, []byte(before), []byte(after), 1)
+	return bytes.Replace(raw, []byte("  schedule:\n"), []byte("  workflow_dispatch:\n  schedule:\n"), 1)
 }
 
 func Run(_ config.Config, args []string) error { return run(args, os.Stdout, os.Stderr) }

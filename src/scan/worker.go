@@ -20,6 +20,7 @@ import (
 	"software-factory/install"
 	"software-factory/provision"
 	"software-factory/spawn"
+	"software-factory/workflow"
 )
 
 const localProvider = "strata-local"
@@ -48,7 +49,7 @@ func startWorker(w worker) (int, error) {
 	cmd := spawn.Detached(exec.Command("hermes"))
 	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = w.worktree
-	cmd.Env = append(os.Environ(), "FACTORY_STAGE_WORKER=1", "HERMES_HOME="+w.cfg.Home, "FACTORY_REPO="+w.cfg.Root, "FACTORY_PROGRESS="+w.cfg.Progress, "PATH="+w.cfg.Bin+string(os.PathListSeparator)+provision.WorkerPath())
+	cmd.Env = append(os.Environ(), "FACTORY_STAGE_WORKER=1", "HERMES_HOME="+w.cfg.Home, "FACTORY_REPO="+w.cfg.Root, "FACTORY_PROGRESS="+w.cfg.Progress, "PATH="+w.cfg.Bin+string(os.PathListSeparator)+provision.WorkerPath(w.cfg.Root))
 	cmd.Stdout, cmd.Stderr = out, out
 	if err = cmd.Start(); err != nil {
 		return 0, err
@@ -192,6 +193,19 @@ func (i *issue) failedHead(job row) string {
 	return ""
 }
 
+func (i *issue) deliveryContext(ctx row) {
+	ctx["branch"], ctx["ci_quality"] = i.branch(), i.enrolled()
+	target := i.deliveryRepo()
+	if target == i.repo {
+		return
+	}
+	ctx[prRepo] = target
+	release := str(i.cfg.Raw["new_repo_ci_release"])
+	if pin, err := workflow.Pin(i.cfg, target); err != nil || pin == workflow.GeneratedPin(release) {
+		ctx["ci_release"] = release
+	}
+}
+
 func (i *issue) context(job row, w worker, stage string) row {
 	ctx := row{}
 	for _, key := range []string{"project", "card", "title", "pr", "head", "approved_scope", "artifacts", "repair", "thread_ids"} {
@@ -206,11 +220,7 @@ func (i *issue) context(job row, w worker, stage string) row {
 	if i.repo == "" {
 		return ctx
 	}
-	ctx["branch"], ctx["ci_quality"] = i.branch(), i.enrolled()
-	if target := i.deliveryRepo(); target != i.repo {
-		ctx[prRepo] = target
-		ctx["ci_release"] = i.cfg.Raw["new_repo_ci_release"]
-	}
+	i.deliveryContext(ctx)
 	if failed := i.failedHead(job); stage == "coding" && failed != "" {
 		ctx["ci_failed_head"] = failed
 	}
@@ -299,6 +309,15 @@ func (i *issue) launchTarget(stage string) (string, error) {
 	return head, err
 }
 
+// A manual handoff verifies packages but cannot install them. Have the
+// enabled tick prepare them before offering the handoff to the orchestrator.
+func (i *issue) prepareHandoff() error {
+	if !i.cfg.Installed || !handoff(i.action) || !i.free(i.entry) {
+		return nil
+	}
+	return i.checkWorkerTools(stageFor(i.action))
+}
+
 func (e *engine) launch(job row) error {
 	key, a := str(job["key"]), str(job["action"])
 	stage := stageFor(a)
@@ -330,7 +349,17 @@ func (e *engine) launch(job row) error {
 	if !e.free(i.entry) {
 		return errors.New("worker still active")
 	}
+	if err := i.checkWorkerTools(stage); err != nil {
+		return err
+	}
 	return i.start(job, worker{cfg: e.cfg, skills: skills, provider: provider, model: model}, template, name)
+}
+
+func (i *issue) checkWorkerTools(stage string) error {
+	if stage == "coding" || reviewStage(stage) {
+		return provision.ForRepository(i.cfg, i.deliveryRepo())
+	}
+	return nil
 }
 
 func (i *issue) start(job row, w worker, template, name string) error {

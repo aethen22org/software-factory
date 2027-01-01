@@ -99,7 +99,7 @@ func TestBootstrapRefusesUnknown(t *testing.T) {
 	}
 }
 
-func TestCreateLockChecksRemoteAfterFailure(t *testing.T) {
+func TestCreateLabelChecksRemoteAfterFailure(t *testing.T) {
 	for body, wantOK := range map[string]bool{`[[{"name":"factory:working-spec"}]]`: true, "[[]]": false, "[null]": false, "[[{}]]": false, "[]": false} {
 		gh := func(args ...string) ([]byte, error) {
 			if args[1] == "--method" {
@@ -107,7 +107,7 @@ func TestCreateLockChecksRemoteAfterFailure(t *testing.T) {
 			}
 			return []byte(body), nil
 		}
-		if err := createLock(gh, "group/new", "factory:working-spec", io.Discard); (err == nil) != wantOK {
+		if err := createLabel(gh, "group/new", "factory:working-spec", io.Discard); (err == nil) != wantOK {
 			t.Fatal(body, err)
 		}
 	}

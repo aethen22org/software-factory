@@ -27,19 +27,23 @@ approved factory release, dependency pins, rules or Dockerfile change.
 ## Daily checks on main
 
 GitHub schedules the factory workflow at 08:00 Europe/Madrid on the
-default branch, one hour before the 09:00 Hermes review. GitHub may delay
-a scheduled run. The job checks out its exact event SHA and has a separate
-concurrency group from PRs. Keep `--daily` on factory caller updates and
-checks. Other repositories use the PR trigger only.
+default branch, one hour before the 09:00 Hermes review. From 08:15 the
+first enabled tick checks for a missing or stale scan. It verifies the
+caller on main before dispatching a replacement and records the date in
+`state/main-ci.date`. A failed request can retry. A pending or failed
+scheduled run remains authoritative. Keep `--daily` on factory caller
+updates and checks. Other repositories use the PR trigger only.
 
 The first enabled, installed factory job starts the watcher. Subsequent
-ticks renew its 150-second lease and retry failed startup. Once the job is
+ticks renew its 150-second lease and retry failed startup. The installed
+watcher exits on an empty queue so Windows can update the binary between
+ticks. Manual `--watch` keeps polling. Once the job is
 paused or the lease expires, the watcher stops registering new runners.
 An active job can finish and clean up. No Windows sign-in task is needed.
-Leave the host awake with Docker Desktop running and the tick enabled
-before 08:00. Pausing Hermes leaves the GitHub schedule active.
+Keep the tick enabled for recovery. Public CI runs on GitHub independently
+of Docker Desktop. Private jobs need the host and Docker Desktop online.
 
-The review checks today's latest scheduled run against the current
+The review checks today's scheduled run or a verified fallback against the current
 `main` SHA and approved caller. Only a successful latest attempt with all
 six checks green counts as `passed`. The `main_ci` section of
 `logs/daily-report.json` distinguishes failed, pending, missing, stale
@@ -86,13 +90,16 @@ to overwrite unrelated workflow changes.
 Factory jobs build and verify the CLI from the candidate sources. Product
 jobs use `/opt/factory/bin/factory` from the reviewed image against the
 caller's checkout. Rebuild the image before switching consumers. No token
-for the factory repository is needed. Native LCOV or JaCoCo/Kover builds
-require a trusted build step and the shared workflow's `native-coverage`
-artifact input.
+for the factory repository is needed. Locked npm projects with a supported
+coverage script produce LCOV automatically. For custom builds or JaCoCo/Kover,
+use a trusted build step and the shared workflow's `native-coverage` input.
 
-For an enrolled private organization repository, run
-`.\bin\factory.exe runner-manager --repo aethen22org/repo --watch` on
-its trusted operator host. Stop this manual watcher when finished.
+The installed watcher checks explicit `ci_repositories` pins and polls
+only private organization repositories. It verifies the PR head, caller,
+repository and runner labels before registering a disposable runner.
+Use `bin/factory runner-manager --repo aethen22org/repo --check` to
+verify readiness. Leave deployment workflows on their own runners.
+See [quality checks](QUALITY-GATES.md) for automatic npm coverage.
 Changing the enrollment config alone supplies no runner.
 
 ## Operation

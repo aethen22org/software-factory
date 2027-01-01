@@ -26,6 +26,7 @@ var (
 
 type ciReport struct {
 	Status   string              `json:"status"`
+	Event    string              `json:"event,omitempty"`
 	Head     string              `json:"head,omitempty"`
 	URL      string              `json:"url,omitempty"`
 	Failed   []string            `json:"failed_jobs"`
@@ -47,30 +48,48 @@ type scheduledRun struct {
 	Source                          repository `json:"head_repository"`
 }
 
-func (r scheduledRun) valid() bool {
-	return r.ID > 0 && r.Attempt > 0 && r.Event == "schedule" && r.Branch == "main" &&
+func (r scheduledRun) valid(event string) bool {
+	return r.ID > 0 && r.Attempt > 0 && r.Event == event && r.Branch == "main" &&
 		r.Path == workflow.Path && commit.MatchString(r.SHA) && strings.EqualFold(r.Repository.Name, factoryRepo) &&
 		strings.EqualFold(r.Source.Name, factoryRepo)
 }
 
-// A stale head, old day, wrong workflow or PR can never stand in for today's scheduled scan.
+// A manual run can fill a gap, never conceal a pending or failed schedule.
 func mainCI(cfg config.Config, gh command, now time.Time) ciReport {
+	now = now.In(madrid)
+	report := eventCI(cfg, gh, now, "schedule")
+	if !report.missing() {
+		return report
+	}
+	fallback := eventCI(cfg, gh, now, "workflow_dispatch")
+	if fallback.missing() {
+		return report
+	}
+	return fallback
+}
+
+func (r ciReport) missing() bool { return r.Status == "missing" || r.Status == "stale" }
+
+const qualityAPI = repoAPI + "actions/workflows/quality.yml"
+
+func eventCI(cfg config.Config, gh command, now time.Time, event string) ciReport {
 	result := ciReport{Status: "unavailable", Failed: []string{}, Findings: []map[string]string{}}
 	var runs struct {
 		Count *int           `json:"total_count"`
 		Runs  []scheduledRun `json:"workflow_runs"`
 	}
-	if !readJSON(gh, &runs, "api", repoAPI+"actions/workflows/quality.yml/runs?branch=main&event=schedule&per_page=1") {
+	if !readJSON(gh, &runs, "api", qualityAPI+"/runs?branch=main&event="+event+"&per_page=1") {
 		return result
 	}
 	if runs.Count != nil && *runs.Count == 0 && runs.Runs != nil && len(runs.Runs) == 0 {
 		result.Status = "missing"
 		return result
 	}
-	if len(runs.Runs) != 1 || !runs.Runs[0].valid() {
+	if len(runs.Runs) != 1 || !runs.Runs[0].valid(event) {
 		return result
 	}
 	run := runs.Runs[0]
+	result.Event = event
 	result.Head = run.SHA
 	result.URL = fmt.Sprintf("https://github.com/%s/actions/runs/%d", factoryRepo, run.ID)
 	if run.Created.IsZero() || run.Created.After(now) {
@@ -80,17 +99,15 @@ func mainCI(cfg config.Config, gh command, now time.Time) ciReport {
 		result.Status = "stale"
 		return result
 	}
-	var ref struct{ Object struct{ SHA string } }
-	if !readJSON(gh, &ref, "api", repoAPI+"git/ref/heads/main") || !commit.MatchString(ref.Object.SHA) {
+	sha := mainHead(gh)
+	if sha == "" {
 		return result
 	}
-	if ref.Object.SHA != run.SHA {
+	if sha != run.SHA {
 		result.Status = "stale"
 		return result
 	}
-	var caller workflow.Content
-	pin, err := workflow.Pin(cfg, factoryRepo)
-	if err != nil || !readJSON(gh, &caller, "api", repoAPI+"contents/"+workflow.Path+"?ref="+run.SHA) || workflow.Verify(caller, pin) != nil {
+	if !trustedMain(cfg, gh, sha) {
 		return result
 	}
 	if run.Status != "completed" {
@@ -99,6 +116,20 @@ func mainCI(cfg config.Config, gh command, now time.Time) ciReport {
 	}
 	result.complete(gh, run)
 	return result
+}
+
+func mainHead(gh command) string {
+	var ref struct{ Object struct{ SHA string } }
+	if !readJSON(gh, &ref, "api", repoAPI+"git/ref/heads/main") || !commit.MatchString(ref.Object.SHA) {
+		return ""
+	}
+	return ref.Object.SHA
+}
+
+func trustedMain(cfg config.Config, gh command, sha string) bool {
+	var caller workflow.Content
+	pin, err := workflow.Pin(cfg, factoryRepo)
+	return sha != "" && err == nil && readJSON(gh, &caller, "api", repoAPI+"contents/"+workflow.Path+"?ref="+sha) && workflow.Verify(caller, pin) == nil
 }
 
 func jobResults(gh command, run scheduledRun) map[string]string {

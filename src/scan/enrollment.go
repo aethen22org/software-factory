@@ -1,9 +1,7 @@
 package scan
 
 import (
-	"crypto/sha256"
 	"encoding/json"
-	"fmt"
 	"maps"
 	"strings"
 
@@ -16,11 +14,10 @@ import (
 // trusted digest from a worker, a PR, or an issue.
 func (i *issue) templatePin() string {
 	release := str(i.cfg.Raw["new_repo_ci_release"])
-	expected, err := workflow.Render(release, "main", false)
-	if err != nil {
+	pin := workflow.GeneratedPin(release)
+	if pin == "" {
 		return ""
 	}
-	pin := fmt.Sprintf("%x", sha256.Sum256(expected))
 	if i.target != "" && i.target != i.repo {
 		return pin
 	}
