@@ -218,11 +218,11 @@ repository_packages:
 
 # New repositories use exactly the caller generated from this reviewed release.
 # Explicit SHA256 pins take precedence, including the scheduled factory caller.
-new_repo_ci_release: "e6c620bafe6962de00cfa1da536411b23347ba28"
+new_repo_ci_release: "0c443c19418067285418be7c4a5430f79d9f475a"
 ci_repositories:
-  aethen22org/software-factory: "9acefa996f6f46891c460eee1493f4421d4aaa0d5f49d5affb547d1e5459eaf4"
+  aethen22org/software-factory: "04287214920d37cf1781f9c108ee8a97b94942b61e7d8578eed631c31275e036"
   # Private runner registration requires an explicit reviewed caller.
-  aethen22org/Infra: "0d44d8dd8ce83758c88a05371b4781fba83d5eb136ee51dd7b9f425e81494f74"
+  aethen22org/Infra: "7c140f03e1c91e76cce0823c0b6f83341efb188d8ad4950c3dbf68d4c7aff3be"
   # Keep the approved delivery in Infra #1 on its original immutable workflow.
   aethen22org/backend-infrastructure: "e46ffaa377204b85c90a5e297e6fb57a47329adb7dd3b1c0dc8f5db556666448"
 

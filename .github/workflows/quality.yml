@@ -16,4 +16,4 @@ jobs:
       ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
        github.repository == 'aethen22org/software-factory' &&
        github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main')
-    uses: aethen22org/software-factory/.github/workflows/shared-quality.yml@e6c620bafe6962de00cfa1da536411b23347ba28
+    uses: aethen22org/software-factory/.github/workflows/shared-quality.yml@0c443c19418067285418be7c4a5430f79d9f475a
