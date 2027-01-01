@@ -113,6 +113,22 @@ func TestLeaseExpiryAndPinUpdate(t *testing.T) {
 	}
 }
 
+func TestRetireCanceledQueue(t *testing.T) {
+	m, page := runnerFixture(t)
+	page[runnerPath(37)] = `{"busy":false}`
+	if m.idle(37) {
+		t.Fatal("job waiting")
+	}
+	page[running] = emptyQueue
+	if !m.idle(37) {
+		t.Fatal("canceled job still holds the listener")
+	}
+	page[runnerPath(37)] = `{"busy":true}`
+	if m.idle(37) {
+		t.Fatal("job running")
+	}
+}
+
 func TestOnlyRetireConfirmedIdle(t *testing.T) {
 	m, _ := runnerFixture(t)
 	m.mode = "factory"

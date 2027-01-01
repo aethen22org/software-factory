@@ -86,6 +86,7 @@ func (m manager) listen(ctx context.Context, compose []string, lane string, jit 
 		ticker.Reset(2 * time.Second)
 	}
 	defer ticker.Stop()
+	m.lane = lane
 	err = m.wait(jit.Runner.ID, done, ticker.C)
 	// A smoke check or expired idle listener stops before the process exits.
 	_ = cmd.Process.Kill()
@@ -94,7 +95,7 @@ func (m manager) listen(ctx context.Context, compose []string, lane string, jit 
 }
 
 // Only a smoke registration has a readiness deadline. For real jobs, retain
-// the listener until completion unless GitHub confirms it is idle after pause.
+// the listener until completion or confirmed idle after a pause or cancellation.
 func (m manager) wait(id int64, done <-chan error, ticks <-chan time.Time) error {
 	for attempts := 1; ; attempts++ {
 		select {
@@ -104,9 +105,6 @@ func (m manager) wait(id int64, done <-chan error, ticks <-chan time.Time) error
 			}
 			return err
 		case <-ticks:
-			if m.mode != "smoke" && m.active() {
-				continue
-			}
 			if stop, err := m.retire(id, attempts); stop {
 				return err
 			}
@@ -115,14 +113,13 @@ func (m manager) wait(id int64, done <-chan error, ticks <-chan time.Time) error
 }
 
 func (m manager) retire(id int64, attempts int) (bool, error) {
+	if m.mode != "smoke" {
+		return m.idle(id), nil
+	}
 	var state struct {
 		Status string
-		Busy   *bool
 	}
 	err := m.get(runnerPath(id), &state)
-	if m.mode != "smoke" {
-		return err == nil && state.Busy != nil && !*state.Busy, nil
-	}
 	if err != nil {
 		return true, err
 	}
@@ -134,4 +131,21 @@ func (m manager) retire(id int64, attempts int) (bool, error) {
 		return true, errors.New("smoke runner did not come online")
 	}
 	return false, nil
+}
+
+func (m manager) idle(id int64) bool {
+	confirmed := func() bool {
+		var state struct{ Busy *bool }
+		return m.get(runnerPath(id), &state) == nil && state.Busy != nil && !*state.Busy
+	}
+	if !confirmed() {
+		return false
+	}
+	if !m.active() {
+		return true
+	}
+	// A run may have been canceled during registration. Recheck the runner
+	// after reading the queue in case it picked up work in the meantime.
+	lane, err := m.queuedLane(m.lane)
+	return err == nil && lane == "" && confirmed()
 }
