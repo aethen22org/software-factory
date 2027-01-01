@@ -76,18 +76,22 @@ func detected(path, name string) string {
 	var cmd exec.Cmd
 	switch name {
 	case "terraform":
-		cmd.Path, cmd.Args = toolPath("terraform"), []string{"terraform", "--version"}
+		cmd.Path = toolPath("terraform")
 	case "sops":
-		cmd.Path, cmd.Args = toolPath("sops"), []string{"sops", "--version", "--disable-version-check"}
+		cmd.Path = toolPath("sops")
 	case "age":
-		cmd.Path, cmd.Args = toolPath("age"), []string{"age", "--version"}
+		cmd.Path = toolPath("age")
 	case "aws":
-		cmd.Path, cmd.Args = toolPath("aws"), []string{"aws", "--version"}
+		cmd.Path = toolPath("aws")
 	default:
 		return ""
 	}
 	if cmd.Path == "" || cmd.Path != path {
 		return ""
+	}
+	cmd.Args = []string{name, "--version"}
+	if name == "sops" {
+		cmd.Args = append(cmd.Args, "--disable-version-check")
 	}
 	cmd.Env = append(packageEnv(), "CHECKPOINT_DISABLE=1", "SOPS_DISABLE_VERSION_CHECK=true")
 	out, err := spawn.NoConsole(&cmd).CombinedOutput()
