@@ -265,6 +265,7 @@ func (e *engine) dispatch() ([]row, []row) {
 		switch {
 		case a == abortAction:
 			e.result(work, abortAction, e.abort(work))
+		case work["wait"] == waitWorkerExit: // Replan after the previous worker exits.
 		case handoff(a): // Revalidate after persisting the complete pending queue.
 		case a == mergeAction || a == "resume-landing":
 			merges = append(merges, e.result(work, "merge", e.merge(work)))

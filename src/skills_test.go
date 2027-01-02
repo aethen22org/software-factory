@@ -51,3 +51,23 @@ func TestSpecChecksScopeBeforeDelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerExitInstructions(t *testing.T) {
+	for _, stage := range []string{"triage", "spec"} {
+		body := skillText(t, "factory-"+stage)
+		for _, rule := range []string{"--verify-" + stage, "before posting", "Post the verified file once", "exit immediately without another tool call", "The scanner verifies"} {
+			_, rest, found := strings.Cut(body, rule)
+			if !found {
+				t.Fatalf("%s missing or out of order %q", stage, rule)
+			}
+			body = rest
+		}
+	}
+	query := skillText(t, "software-factory")
+	for _, rule := range []string{"Leave readback, labels, lock release and success logging to the scanner",
+		"before logging success", "Except for successful issue triage and spec, log once as your final tool call"} {
+		if !strings.Contains(query, rule) {
+			t.Errorf("worker query missing %q", rule)
+		}
+	}
+}

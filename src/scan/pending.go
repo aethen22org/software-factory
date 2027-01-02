@@ -34,7 +34,15 @@ func (e *engine) pending(key, action string) error {
 	if n <= 0 || n != attempt(e.ledger[key], stageFor(action))+1 {
 		return errChanged
 	}
+	// A wait describes the last scan only. Recheck capacity and authorization
+	// under the lock before allowing any pending request to launch.
+	delete(job, "wait")
 	if err = e.launch(job); err != nil {
+		if errors.Is(err, errLocalBusy) {
+			if writeErr := config.WriteJSON(e.pendingPath(), state); writeErr != nil {
+				return writeErr
+			}
+		}
 		return err
 	}
 	delete(job, "handoff")

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -181,7 +182,12 @@ func triage(body string, num int) row {
 	if !heading.MatchString(title) || len(blocks) != 1 || decode([]byte(blocks[0][1]), &data) != nil {
 		return nil
 	}
-	for _, key := range []string{"type", "complexity", "repo_action", "target_repo", "scope"} {
+	// Only these classifications may become GitHub labels.
+	if !slices.Contains([]string{"enhancement", "bugfix"}, str(data["type"])) ||
+		!slices.Contains([]string{"low", "medium", "high"}, str(data["complexity"])) {
+		return nil
+	}
+	for _, key := range []string{"repo_action", "target_repo", "scope"} {
 		if strings.TrimSpace(str(data[key])) == "" {
 			return nil
 		}
@@ -195,10 +201,16 @@ func triage(body string, num int) row {
 	return nil
 }
 func (i *issue) proposalID(after, before time.Time, signalID int) int {
-	id := 0
+	id, _ := i.proposalData(after, before, signalID)
+	return id
+}
+
+func (i *issue) proposalData(after, before time.Time, signalID int) (int, row) {
+	var id int
+	var data row
 	for _, c := range i.comments {
 		if signalID > 0 && number(c["id"]) == signalID {
-			return id
+			return id, data
 		}
 		at := timeOf(c["created_at"])
 		if !before.IsZero() && at.After(before) {
@@ -207,16 +219,16 @@ func (i *issue) proposalID(after, before time.Time, signalID int) int {
 		if !i.workerReport(c, "triage") {
 			continue
 		}
-		id = 0
+		id, data = 0, nil
 		if edited(c) || at.IsZero() || at.Before(after) || at.After(time.Now()) || at.Equal(before) {
 			continue
 		}
-		if proposal(str(c["body"]), i.num) {
+		if data = triage(str(c["body"]), i.num); data != nil {
 			id = number(c["id"])
 		}
 	}
 	if signalID > 0 {
-		return 0
+		return 0, nil
 	}
-	return id
+	return id, data
 }

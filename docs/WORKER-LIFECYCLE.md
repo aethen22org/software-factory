@@ -47,10 +47,14 @@ Only this one-shot command waits for the scan lock (`handoff_lock_wait_seconds`,
 maximum 120 seconds). Under that lock it rechecks the request, attempt and process tree before
 launching. A cached `ready` never authorizes a launch. Periodic scans do not wait.
 
-`worker.local_parallelism` controls how many Strata triage and spec workers can
-share the local model. A full pool defers the launch until another scan, with no
-lock acquisition or attempt spent. Existing workers finish normally. An absent
+The factory runs one Strata triage or spec worker at a time
+(`worker.local_parallelism: 1`). Existing workers finish normally. An absent
 or zero value leaves concurrency unrestricted. Astra stages run independently.
+
+`bin/factory status` reads the last scan without acquiring a worker lock.
+An approved stage waits for `worker-exit` while the previous process finishes
+or `local-capacity` when the local model is occupied. These waits spend no attempt.
+Each new scan rechecks the operator decision before starting the next stage.
 
 Use `factory factory-scan --verify-triage <number> < proposal.md` for issue
 proposals. Keep the first line exactly `## Triage proposal` even on revisions.
@@ -95,10 +99,13 @@ A worker's own ledger record describes its current assignment. Only the scanner
 uses it to suppress competing launches. The scanner accepts a complete Hermes
 summary at the end of the output. Quoted strings such as `Session:` do not count.
 
-- Triage must leave the approval label. A scoped revision or rerun receives the previous
+- The issue worker cleans up temporary probes, validates the report locally,
+  posts once and exits. Go verifies the report after exit, sets the approval
+  request labels, releases the working lock and records success.
+- A scoped triage revision or rerun receives the previous
   verified proposal comment when available. Start the replacement with `## Triage proposal`
   and include the complete JSON object. The scanner can then recognize the revision
-  even when the approval label was already present.
+  even when an approval request label was already present.
 - A spec requires a complete, unedited worker comment matching the local draft.
   Coding receives the approved comment reference.
 - Coding must open the expected branch's PR. Review handoffs must match the

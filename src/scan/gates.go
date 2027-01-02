@@ -35,6 +35,9 @@ const (
 	toRecheck      = "adversary-delivered->recheck-review"
 	newRepo        = "triage-new-repo"
 	repairRequired = "repair-required"
+
+	waitWorkerExit    = "worker-exit"
+	waitLocalCapacity = "local-capacity"
 )
 
 func phase(labels []string) string {
@@ -400,9 +403,14 @@ func (i *issue) enqueue() {
 }
 func (e *engine) queue(job, entry row) {
 	key, action := str(job["key"]), str(job["action"])
+	process := e.workerState(entry)
+	if stage := stageFor(action); stage != "" && process == alive {
+		job["wait"] = waitWorkerExit
+		e.lines = append(e.lines, key+" "+stage+" waiting-worker-exit")
+	}
 	if handoff(action) {
 		state := "ready"
-		if !e.free(entry) {
+		if process != dead {
 			state = "hold"
 		}
 		if entry["handoff_state"] != state {

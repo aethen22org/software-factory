@@ -44,12 +44,26 @@ func pids(entry row) []int {
 	return slices.Sorted(maps.Keys(ids))
 }
 func (e *engine) free(entry row) bool {
+	return e.workerState(entry) == dead
+}
+
+// Only known live processes justify waiting quietly. An unverifiable PID
+// must still block a launch and surface the original error.
+func (e *engine) workerState(entry row) string {
+	state := dead
 	for _, pid := range pids(entry) {
-		if pid <= 0 || e.probe(pid) != dead {
-			return false
+		if pid <= 0 {
+			return unknown
+		}
+		switch e.probe(pid) {
+		case dead:
+		case alive:
+			state = alive
+		default:
+			return unknown
 		}
 	}
-	return true
+	return state
 }
 func (i *issue) liveness(stage string) string {
 	ids := pids(i.entry)
@@ -224,12 +238,18 @@ func (i *issue) finish(stage string, ciCoding bool) error {
 			return err
 		}
 	}
-	if err := i.drop(working + stage); err != nil {
+	if err := i.finishLabels(stage); err != nil {
 		return err
 	}
+	// A stale GitHub read can repeat the label repair after we released it.
+	held := i.entry["lock"] == working+stage
 	i.entry["phase"], i.entry["lock"] = phase(i.labels), nil
 	i.action = "collect-" + stage
 	i.rememberProof(stage)
+	if held && (stage == "triage" || stage == "spec") {
+		return i.log(row{"kind": "stage", "item": i.key, "stage": stage, "status": "ok",
+			"worker": i.entry["worker"], "attempt": attempt(i.entry, stage)})
+	}
 	return nil
 }
 

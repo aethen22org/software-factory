@@ -347,6 +347,7 @@ func (e *engine) launch(job row) error {
 		return errors.New("unknown stage or surviving process")
 	}
 	if e.localBusy(stage) {
+		job["wait"] = waitLocalCapacity
 		e.lines = append(e.lines, key+" "+stage+" waiting-local")
 		return errLocalBusy
 	}
