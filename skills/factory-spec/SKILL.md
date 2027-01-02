@@ -9,7 +9,8 @@ For GitHub reads, use gh --jq or --template, or read a saved file with file tool
 For local JSON in the worktree use `read_file` or `search_files`. Leave the ledger
 and pending queue to the scanner. The assignment already identifies your attempt.
 Unattended runs block inline Python flags, pipes to Python and temporary parsing
-scripts. Keep redirected output in a worktree-relative path.
+scripts. Replace `<scratch>` with the worktree-relative `scratch` path from
+run data. Keep temporary files there. Leave cleanup to the scanner.
 
 Drafts and revisions use Strata only. An operator may separately request a
 read-only Astra critique with `--critique-spec <n>` before coding. Suggestions
@@ -47,9 +48,10 @@ and log the missing evidence.
 4. Paste the WHOLE spec into one bot-marked issue comment whose first non-empty line
    is `Spec #<n> delivered` (or `Spec #<n> revised`). That comment is the delivery proof and
    the handoff to coding, so there is no spec commit and no spec push. Check the complete
-   comment with `factory factory-scan --verify-spec <n> < comment.tmp`.
-   Fix any rejected draft locally. Clean up your temporary probes and responses before posting.
-   Keep the local spec for verification. Post the verified file once.
+   comment with `factory factory-scan --verify-spec <n> < "<scratch>/comment.tmp"`.
+   Fix any rejected draft locally and verify it again before posting.
+   Keep the local spec for verification. Post the verified file once with
+   `gh issue comment <n> --repo <repo> --body-file "<scratch>/comment.tmp"`.
    On success exit immediately without another tool call. The scanner verifies the
    posted comment against the complete local draft, sets `factory:spec-approval`,
    releases the working lock and logs success.

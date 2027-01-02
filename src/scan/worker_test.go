@@ -67,6 +67,9 @@ func TestWorkerTransition(t *testing.T) {
 		if err != nil || !strings.Contains(string(data), "coding org/demo#1 1") || !strings.Contains(string(data), "factory-demo-1") {
 			t.Fatal(string(data), err)
 		}
+		if !strings.HasPrefix(w.scratch, ".factory-tmp-coding-1-") || !strings.Contains(string(data), `"scratch":"`+w.scratch+`"`) {
+			t.Fatal("missing assigned scratch", string(data))
+		}
 		return 32, nil
 	}
 	spawned, merged := f.dispatch()
@@ -80,6 +83,9 @@ func TestWorkerTransition(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := f.ledger[key]
+	if id, err := scratchIdentity(filepath.Join(str(e["worktree"]), str(e["scratch"]))); err != nil || id != e["scratch_id"] {
+		t.Fatal("missing scratch identity", e, err)
+	}
 	if !slices.Equal(stringList(e["run_actions"]), []string{"gate:approve-spec", "gate:4", "label-add:" + working + "coding"}) {
 		t.Fatal(e["run_actions"])
 	}
@@ -105,6 +111,10 @@ func TestRefusedWorkerAndSkillDrift(t *testing.T) {
 	f.spawn = func(worker) (int, error) { return 0, errors.New("missing binary") }
 	if f.launch(job) == nil || !f.called("--remove-label "+working+"coding") || f.called("--remove-label "+specApproval) {
 		t.Fatal(f.calls)
+	}
+	files, err := filepath.Glob(filepath.Join(f.cfg.Runs, "wt-*", ".factory-tmp-*"))
+	if err != nil || len(files) != 0 {
+		t.Fatal("failed launch left scratch", files, err)
 	}
 	put(t, filepath.Join(f.cfg.Home, "skills", "factory-coding", "SKILL.md"), "unreviewed")
 	if _, _, err := f.skills("coding"); err == nil {

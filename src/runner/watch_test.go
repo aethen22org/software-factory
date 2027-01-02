@@ -15,7 +15,7 @@ import (
 
 const tick = "factory-scan.sh"
 const daily = "daily-review-job.sh"
-const tickRow = `{"name":"software-factory-tick","monitor_script":"factory-scan.sh","enabled":true}`
+const tickRow = `{"name":"software-factory-tick","script":"factory-scan.sh","no_agent":true,"enabled":true}`
 const dailyRow = `{"name":"software-factory-daily-review","script":"daily-review-job.sh","enabled":true}`
 
 func put(t *testing.T, path, data string) {
@@ -79,6 +79,9 @@ func TestInstalledLauncher(t *testing.T) {
 	}
 	t.Setenv("GITHUB_ACTIONS", "")
 	for _, doc := range []string{"unreadable", `{"jobs":[` + dailyRow + `]}`, `{"jobs":[` + tickRow + "," + tickRow + `]}`,
+		`{"jobs":[` + strings.Replace(tickRow, `"no_agent":true`, `"no_agent":false`, 1) + `]}`,
+		`{"jobs":[` + strings.Replace(tickRow, `"script"`, `"monitor_script"`, 1) + `]}`,
+		`{"jobs":[` + strings.Replace(tickRow, `"script"`, `"monitor_script":"old.sh","script"`, 1) + `]}`,
 		`{"jobs":[` + strings.Replace(tickRow, "true", `true,"state":"paused"`, 1) + `]}`} {
 		put(t, jobs, doc)
 		if leaseValid(cfg) {

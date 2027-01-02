@@ -16,12 +16,17 @@ const (
 type CronJob struct {
 	ID, Name, State, Script string
 	Monitor                 string `json:"monitor_script"`
+	NoAgent                 bool   `json:"no_agent"`
 	Enabled                 bool
 	PausedAt                string `json:"paused_at"`
 }
 
 func (j CronJob) Active() bool {
 	return j.Enabled && j.State != "paused" && j.PausedAt == ""
+}
+
+func (j CronJob) ScriptTick() bool {
+	return j.Name == TickName && j.NoAgent && j.Script == "factory-scan.sh" && j.Monitor == ""
 }
 
 func FactoryJobs(home string) (map[string]CronJob, error) {

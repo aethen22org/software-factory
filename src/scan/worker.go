@@ -29,6 +29,7 @@ const localModel = "gyro-gyro-s"
 type worker struct {
 	cfg                                       config.Config
 	worktree, prompt, output, provider, model string
+	scratch, scratchID                        string
 	skills                                    []string
 }
 
@@ -157,6 +158,10 @@ func (e *engine) worktree(path string) error {
 	} else if err != nil {
 		return err
 	}
+	return e.registeredWorktree(path)
+}
+
+func (e *engine) registeredWorktree(path string) error {
 	raw, err := e.rootGit("worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return errors.New("cannot verify worktree registration")
@@ -219,6 +224,9 @@ func (i *issue) context(job row, w worker, stage string) row {
 	}
 	if i.repo == "" {
 		return ctx
+	}
+	if w.scratch != "" {
+		ctx["scratch"] = w.scratch
 	}
 	i.deliveryContext(ctx)
 	if failed := i.failedHead(job); stage == "coding" && failed != "" {
@@ -408,6 +416,17 @@ func (i *issue) start(job row, w worker, template, name string) error {
 	if err != nil {
 		return err
 	}
+	var pid int
+	if i.repo != "" {
+		if err = w.prepareScratch(stage, n); err != nil {
+			return err
+		}
+		defer func() {
+			if pid == 0 {
+				_ = removeEmptyScratch(filepath.Join(w.worktree, w.scratch), w.scratchID)
+			}
+		}()
+	}
 	if err = config.WriteFile(w.prompt, []byte(i.prompt(template, job, w, stage, n))); err != nil {
 		return err
 	}
@@ -418,7 +437,7 @@ func (i *issue) start(job row, w worker, template, name string) error {
 		}
 	}
 	started := now()
-	pid, err := i.spawn(w)
+	pid, err = i.spawn(w)
 	if err != nil {
 		if fresh && i.free(i.entry) {
 			_ = i.drop(working + stage)
@@ -466,6 +485,7 @@ func (i *issue) record(job row, w worker, name string, n, pid int, started, head
 	entry["run_actions"] = i.spawnActions(stage)
 	if i.repo != "" {
 		entry["branch"], entry["lock"] = i.branch(), working+stage
+		entry["scratch"], entry["scratch_id"] = w.scratch, w.scratchID
 	}
 	if stage == "review-recheck" {
 		for _, id := range stringList(job["thread_ids"]) {

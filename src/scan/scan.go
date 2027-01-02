@@ -209,7 +209,9 @@ func (e *engine) tick() error {
 		}
 		digest = line
 	}
-	fmt.Println(digest)
+	if digest != "" {
+		fmt.Println(digest)
+	}
 	return nil
 }
 

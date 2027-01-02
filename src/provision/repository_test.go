@@ -73,7 +73,7 @@ func TestInstalledRepositoryCooldown(t *testing.T) {
 			strings.Repeat("a", 64) + "\nrepository_packages:\n  owner/repo:\n    missing: {}\n",
 		"scripts/factory-scan.sh":                     "",
 		"runtime/software-factory/runner-compose.yml": "",
-		"cron/jobs.json":                              `{"jobs":[{"name":"software-factory-tick","monitor_script":"factory-scan.sh","enabled":true}]}`,
+		"cron/jobs.json":                              `{"jobs":[{"name":"software-factory-tick","script":"factory-scan.sh","no_agent":true,"enabled":true}]}`,
 	} {
 		if err := config.WriteFile(filepath.Join(home, file), []byte(data)); err != nil {
 			t.Fatal(err)

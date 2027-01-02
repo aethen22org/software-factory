@@ -10,21 +10,25 @@ import (
 	"software-factory/config"
 )
 
-func TestMonitorOnlyWakesForOperatorWork(t *testing.T) {
+func TestScriptTickOutput(t *testing.T) {
 	f := setup(t)
 	for _, line := range []string{"REPOS 1", "PROJECTS none", key + " handoff revise-triage hold", key + " await-triage-approval none", key + " triage waiting-local", key + " spec-in-flight collect-spec"} {
 		f.lines = append(f.lines, line)
-		if got, err := f.monitorResult(nil); err != nil || got != "TICK: nothing actionable." {
+		if got, err := f.monitorResult(nil); err != nil || got != "" {
 			t.Fatal(got, err)
 		}
 	}
-	f.problem("personal repositories unavailable")
-	if got, err := f.monitorResult([]row{{"ok": false}}); got != "" || err == nil || !strings.Contains(err.Error(), "SCAN-ERROR") {
-		t.Fatal(got, err)
-	}
 	f.lines = append(f.lines, key+" triage blocked", key+" review "+repairRequired)
 	got, err := f.monitorResult([]row{{"key": key, "ok": true}})
-	if err != nil || !strings.Contains(got, "merged") || !strings.Contains(got, "blocked") || !strings.Contains(got, repairRequired) || !strings.Contains(got, "SCAN-ERROR") || strings.Contains(got, "waiting-local") {
+	if err != nil || !strings.Contains(got, "merged") || !strings.Contains(got, "blocked") || !strings.Contains(got, repairRequired) || strings.Contains(got, "waiting-local") {
+		t.Fatal(got, err)
+	}
+	f.problem("personal repositories unavailable")
+	if got, err := f.monitorResult(nil); got != "" || err == nil || !strings.Contains(err.Error(), "blocked") || !strings.Contains(err.Error(), "SCAN-ERROR") {
+		t.Fatal(got, err)
+	}
+	f.lines = f.lines[len(f.lines)-1:]
+	if got, err := f.monitorResult([]row{{"ok": false}}); got != "" || err == nil || !strings.Contains(err.Error(), "SCAN-ERROR") {
 		t.Fatal(got, err)
 	}
 }

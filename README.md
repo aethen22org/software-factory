@@ -12,7 +12,7 @@ both scopes. An issue from anyone else waits for an operator's acceptance.
 
 | Step | Runtime | Required before advancing |
 |---|---|---|
-| Poll every minute | Go monitor and local Strata | A verified action and no competing worker |
+| Poll every minute | Go script scheduled by Hermes | A verified action and no competing worker |
 | Triage | Local Strata | Operator approves the proposal |
 | Specification | Local Strata | Operator approves the full text posted to the issue |
 | Coding | GPT-6 Astra | An open pull request and a receipt for its head |
