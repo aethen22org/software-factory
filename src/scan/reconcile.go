@@ -2,11 +2,39 @@ package scan
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
 	"software-factory/progress"
 )
+
+// Publish the verified delivery before releasing the lock. A failed edit
+// leaves the lock in place so the next scan can retry without a new worker.
+func (i *issue) finishLabels(stage string) error {
+	remove := []string{working + stage}
+	switch stage {
+	case "triage":
+		id, data := i.proposalData(timeOf(i.entry["run_started_at"]), time.Time{}, 0)
+		if id <= 0 {
+			return errors.New("unverified triage proposal")
+		}
+		add := []string{awaiting, str(data["type"]), "complexity-" + str(data["complexity"])}
+		if err := i.edit(addLabel, add...); err != nil {
+			return err
+		}
+		for _, label := range []string{"enhancement", "bugfix", "complexity-low", "complexity-medium", "complexity-high"} {
+			if !slices.Contains(add, label) {
+				remove = append(remove, label)
+			}
+		}
+	case "spec":
+		if err := i.add(specApproval); err != nil {
+			return err
+		}
+	}
+	return i.drop(remove...)
+}
 
 // A recognizable heading is enough to flag a missing signature for review.
 // Only the full stage parser may accept the delivery.

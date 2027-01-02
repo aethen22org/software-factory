@@ -447,6 +447,8 @@ run_started_at`. The scanner binds a fresh report to the exact issue number. A n
 exists and supplies the verified comment when available. Collection, revision, rerun and direct approval bind the newest
 fresh, item-bound report by the configured pipeline author. Local reports require the exact
 numbered heading, `## Scope` and `## Acceptance criteria` sections, and the complete draft.
-Verify the posted body with `factory factory-scan --verify-spec <n>` before releasing the spec lock.
+The worker checks the local comment with `factory factory-scan --verify-spec <n>`
+before posting. After the worker exits, the scanner verifies the posted body,
+sets the approval request label, releases the spec lock and logs success.
 Order the approval and artifact on the same snapshot. Retain the verified comment ID with
 the rerun signal, stage and attempt so a downstream clock cannot spend the request twice.

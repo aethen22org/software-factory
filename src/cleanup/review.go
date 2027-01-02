@@ -6,18 +6,20 @@ import (
 	"strings"
 
 	"software-factory/config"
+	"software-factory/scan"
 )
 
 // Evidence contains measurements only. The reviewer never needs raw worker
 // text, local paths, file contents or untrusted Git output.
 type Evidence struct {
-	Attempts    []Attempt `json:"attempts,omitempty"`
-	Worktree    bool      `json:"worktree,omitempty"`
-	Clone       bool      `json:"separate_clone,omitempty"`
-	SpecBytes   int64     `json:"spec_bytes,omitempty"`
-	Build       bool      `json:"factory_build,omitempty"`
-	Coverage    bool      `json:"coverage_profile,omitempty"`
-	BranchFiles int       `json:"branch_only_files,omitempty"`
+	Waiting     *scan.Wait `json:"waiting,omitempty"`
+	Attempts    []Attempt  `json:"attempts,omitempty"`
+	Worktree    bool       `json:"worktree,omitempty"`
+	Clone       bool       `json:"separate_clone,omitempty"`
+	SpecBytes   int64      `json:"spec_bytes,omitempty"`
+	Build       bool       `json:"factory_build,omitempty"`
+	Coverage    bool       `json:"coverage_profile,omitempty"`
+	BranchFiles int        `json:"branch_only_files,omitempty"`
 }
 
 // Review publishes the evidence from the exact plan that will be rechecked
@@ -45,6 +47,12 @@ func (p *plan) review(mode string, w io.Writer, publish func(map[string]Evidence
 		if len(summary.Attempts) > 0 || summary.Worktree || summary.Clone {
 			evidence[key] = summary
 		}
+	}
+	// A queued job may have no attempt yet or still own a live checkout.
+	for key, wait := range scan.Waiting(p.pending) {
+		summary := evidence[key]
+		summary.Waiting = &wait
+		evidence[key] = summary
 	}
 	if err := publish(evidence); err != nil {
 		return err

@@ -31,7 +31,7 @@ const dailyJob = "daily-review-job"
 type action func(config.Config, []string) error
 
 var commands = map[string]action{
-	"cleanup":      cleanup.Run,
+	"cleanup": cleanup.Run, "status": scan.Status,
 	"factory-scan": scan.Run, "factory-log": progress.Run, "daily-review": review.Run, dailyJob: review.Run,
 	"sync-runtime": install.Run, "tool-setup": provision.Run, "repair-pr": repair.Run,
 	"quality-workflow": workflow.Run, "quality-build": analysis.Build, "quality-sonar": analysis.Sonar,
@@ -71,7 +71,7 @@ func cron(c config.Config, name string) error {
 
 func run(exe string, args []string) error {
 	if len(args) == 0 || args[0] == "--help" {
-		fmt.Println("factory version [--check] | factory-scan | factory-log | daily-review | cleanup | sync-runtime | tool-setup | runner-manager | quality-build | quality-gate | quality-sonar | quality-workflow | hermes-pilot | repair-pr | strata")
+		fmt.Println("factory version [--check] | status | factory-scan | factory-log | daily-review | cleanup | sync-runtime | tool-setup | runner-manager | quality-build | quality-gate | quality-sonar | quality-workflow | hermes-pilot | repair-pr | strata")
 		return nil
 	}
 	name, args := args[0], args[1:]

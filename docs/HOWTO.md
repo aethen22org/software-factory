@@ -52,7 +52,7 @@ software-factory/
 
 Scope is derived each tick (`gh repo list aethen22` + `gh api orgs/aethen22org/repos`), so a new repo is watched automatically — no hand-maintained allowlist. Nothing outside those owners is touched, and every clone/new repo lands in `C:\github` only.
 
-Every stage run must log itself (`bin/factory factory-log --item … --stage … --status … --duration … --worker …`). When enabled, the 9am daily job uses that log to file up to three improvement issues in this repo with the evidence quoted.
+The scanner logs successful issue triage and spec deliveries. For other outcomes the worker calls `bin/factory factory-log` once before exit. The daily job uses this evidence to propose up to three improvements.
 
 Config discovery accepts only a factory config — one that declares `owners` or `gate_owner` — so a runtime copy can never read Hermes' own `config.yaml`. `bin/factory sync-runtime` **generates** `$HERMES_HOME/scripts/factory-config.yaml` from the merged `config.yaml`; never hand-edit that marker, edit the repo's `config.yaml` instead. The local CLI honors `FACTORY_REPO` and `FACTORY_CONFIG`. Installed jobs take the checkout and host packages from their synced marker even if the profile exports those overrides. The command `bin/factory sync-runtime --check` reports `MARKER-DRIFT` / `MARKER-MISSING` for the marker without refusing. The marker is generated, never committed, so the repo tracks `config.yaml` and nothing else under that name. Guidance is the same rule: anything the runtime `SKILL.md` carries that `main` does not is reverted by the next sync, so orchestrator rules belong in the tracked blob (#27 attempt 2).
 
@@ -137,8 +137,9 @@ and approve the new spec before coding continues.
 
 ## 5. From a draft to a merge
 
-Triage and specification run on Strata. The spec worker posts the entire local
-draft to the issue and verifies it before requesting approval. To ask Astra
+Triage and specification run on Strata. The spec worker validates and posts
+the entire local draft. After it exits the scanner verifies the posted body
+against the draft and requests approval. To ask Astra
 for suggestions before coding, run `bin/factory factory-scan --critique-spec <number>`
 inside the draft's worktree. Request any edits through the spec revision command.
 Each revision needs fresh approval.
@@ -150,8 +151,10 @@ for the scan lock (default 10 seconds, maximum 120; 0 tries once). On expiry it
 prints `HANDOFF-FAILED` to stderr and exits 1 without starting a worker or
 changing labels or pending work. Retry the pair only if it is still outstanding.
 Never launch a second process by hand.
-No deadline or retry count blocks a worker. For a stuck item inspect
-`state/pending.json`, `state/ledger.json` and the latest local transcript.
+Run `bin/factory status` to see the last scan without launching jobs.
+`worker-exit` means the previous process still holds the checkout.
+`local-capacity` means another job occupies the local model.
+Both waits preserve the approval and attempt count. There is no job deadline or retry limit.
 
 Coding, review, rechecks and adversarial review request Astra. For a conflict
 follow the [repair procedure](../skills/software-factory/references/repair.md).
@@ -166,7 +169,8 @@ The [local CI guide](LOCAL-CI.md) describes the runner lifecycle and how to
 interpret a missing or delayed run. Both Hermes jobs stay under operator control.
 
 Run `bin/factory daily-review --cleanup dry` for a read-only preview.
-The `issue_work` section pairs prompts and outputs for each issue attempt.
+The `issue_work` section shows the pending stage and reason in `waiting`
+and pairs prompts and outputs for each eligible issue attempt.
 It records assignment type, timing, command counts and checkout details
 without exposing raw prompts, transcripts or source. Unfinished issues keep
 their files. Review the same evidence in the preview before manual cleanup.

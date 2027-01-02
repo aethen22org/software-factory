@@ -70,3 +70,21 @@ func TestReviewRetainsUnfinishedIssue(t *testing.T) {
 		t.Fatal("unprivileged cleanup")
 	}
 }
+
+func TestReviewIncludesQueueWithoutInspectingLiveWork(t *testing.T) {
+	p := planForTest(t)
+	next := repo + "#8"
+	must(t, config.WriteJSON(p.cfg.Ledger, row{key: row{"pid": 42, "lock": "factory:working-triage"}}))
+	must(t, config.WriteJSON(p.pendingPath, row{"work": []row{
+		{"key": key, "action": "approve-triage->spec", "wait": "worker-exit"},
+		{"key": next, "action": "start-triage", "wait": "local-capacity"},
+	}}))
+	must(t, p.review("off", io.Discard, func(data map[string]Evidence) error {
+		a, b := data[key], data[next]
+		if a.Waiting == nil || a.Waiting.Stage != "spec" || a.Waiting.Reason != "worker-exit" || len(a.Attempts) != 0 ||
+			b.Waiting == nil || b.Waiting.Stage != "triage" || b.Waiting.Reason != "local-capacity" {
+			t.Fatal(data)
+		}
+		return nil
+	}))
+}

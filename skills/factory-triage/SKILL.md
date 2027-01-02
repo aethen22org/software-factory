@@ -22,7 +22,7 @@ only the requested additions and facts the changes could invalidate. Enumerate
 watched repositories at most once if needed and probe only newly relevant tools.
 If the baseline is missing or unverifiable, inspect the target directly.
 
-1. Classify as enhancement or bugfix and low, medium or high complexity. Choose
+1. Use `enhancement` or `bugfix` for type and `low`, `medium` or `high` for complexity. Choose
    `modify_existing` or `new_repo`. For a new repository propose an org name and
    stack, not a creation action. Identify the risks, affected files and concrete tests.
 2. Use exactly `## Triage proposal` as the first line, including on revisions.
@@ -33,13 +33,16 @@ If the baseline is missing or unverifiable, inspect the target directly.
    risks and a nonempty test plan. On revision or rerun,
    replace the proposal in full. State what carried forward and how the notes
    changed the proposal. Ask for operator review.
-3. Before posting on an issue, run `factory factory-scan --verify-triage <number> < proposal.md`
+3. For an issue, run `factory factory-scan --verify-triage <number> < proposal.tmp`
    on the complete comment including the final bot marker. Fix any rejected
-   draft locally. Post that file once and check the returned comment with the
-   same command. Set the type, `complexity-<level>` and `factory:awaiting-approval`,
-   then release only your working lock. For a draft use the board's Work type,
-   Complexity, Target repo and Triage status instead of labels; preserve its text
-   and attach the proposal to the draft. Verify and report the resulting link/state.
+   draft locally. Clean up your temporary probes and responses before posting.
+   Post the verified file once. On success exit immediately without another tool call.
+   The scanner verifies the comment, applies type, complexity and
+   `factory:awaiting-approval`, releases the working lock and logs success.
+
+For a board-only draft, preserve its text and attach the proposal. Set Work type,
+Complexity, Target repo and Triage status on the board. Verify the resulting
+link and fields, clean up your scratch files, log once and exit.
 
 If evidence, permissions or a target are missing, report the specific question and
 log blocked. Never represent a draft or an unverified write as an approved triage.

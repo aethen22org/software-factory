@@ -44,19 +44,15 @@ and log the missing evidence.
    excluded edit, explicitly list the extra path in scope or narrow the criterion.
    Explain the choice and stay within the approved proposal. If the conflict remains,
    keep the draft and lock, log failure and stop before posting or setting `factory:spec-approval`.
-4. Paste the WHOLE spec into one bot-marked issue/card comment whose first non-empty line
+4. Paste the WHOLE spec into one bot-marked issue comment whose first non-empty line
    is `Spec #<n> delivered` (or `Spec #<n> revised`). That comment is the delivery proof and
    the handoff to coding, so there is no spec commit and no spec push. Check the complete
-   comment with `factory factory-scan --verify-spec <n> < comment.md` before posting
-   that file. Fix any rejected draft locally. If the comment write
-   fails, keep the local file, log failure and do NOT set `factory:spec-approval`.
-5. Before setting any phase label or releasing the lock, fetch the exact posted comment
-   by ID. Verify its item, author, timestamp and marker. Save the returned body in a worktree-relative file. Redirect that file into `factory factory-scan --verify-spec <n>`:
-   `gh api repos/<repo>/issues/comments/<id> --jq .body` supplies the issue body; for a card
-   use the corresponding GraphQL readback. Require both commands to succeed. The verifier
-   compares the entire pasted text against the local draft, including every section.
-   On mismatch or unreadable evidence, keep the draft and lock, log failure and stop.
-   Only on success set `factory:spec-approval`, release your working lock and verify state.
+   comment with `factory factory-scan --verify-spec <n> < comment.tmp`.
+   Fix any rejected draft locally. Clean up your temporary probes and responses before posting.
+   Keep the local spec for verification. Post the verified file once.
+   On success exit immediately without another tool call. The scanner verifies the
+   posted comment against the complete local draft, sets `factory:spec-approval`,
+   releases the working lock and logs success.
 
-If a check, push or report fails, preserve work, identify the failed step and log
+If a check or write fails, preserve the draft and lock, identify the failed step and log
 failure or blockage. Do not advance to coding.
