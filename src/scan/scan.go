@@ -39,17 +39,26 @@ type engine struct {
 	ledger     map[string]row
 	watched    []string
 	incomplete bool
+	monitor    bool
 	lines      []string
 	work       []row
 	errs       int
 }
 
 func Run(cfg config.Config, args []string) error {
+	if len(args) == 2 && args[0] == "--verify-triage" {
+		return verifyTriage(args[1], os.Stdin)
+	}
 	if len(args) == 2 && (args[0] == "--verify-spec" || args[0] == "--critique-spec") {
 		return specCommand(cfg, args)
 	}
+	e := &engine{cfg: cfg, gh: ghCommand, git: gitCommand, probe: probePID, spawn: startWorker, members: map[string]bool{}}
+	if cfg.Installed && slices.Equal(args, []string{"--monitor"}) {
+		e.monitor = true
+		args = nil
+	}
 	if len(args) != 0 && (len(args) != 3 || args[0] != "--launch-pending") {
-		return errors.New("expected --launch-pending KEY ACTION")
+		return errors.New("expected installed --monitor or --launch-pending KEY ACTION")
 	}
 	if os.Getenv("FACTORY_STAGE_WORKER") != "" || os.Getenv("GITHUB_ACTIONS") != "" {
 		return errors.New("only the control plane may run the monitor")
@@ -57,12 +66,15 @@ func Run(cfg config.Config, args []string) error {
 	if err := os.MkdirAll(cfg.State, 0700); err != nil {
 		return err
 	}
+	return e.runLocked(args)
+}
+
+func (e *engine) runLocked(args []string) error {
 	var wait time.Duration
 	if len(args) > 0 {
-		wait = handoffWait(cfg.Raw["handoff_lock_wait_seconds"])
+		wait = handoffWait(e.cfg.Raw["handoff_lock_wait_seconds"])
 	}
-	e := &engine{cfg: cfg, gh: ghCommand, git: gitCommand, probe: probePID, spawn: startWorker, members: map[string]bool{}}
-	err := config.WithLock(filepath.Join(cfg.State, "scan.lock"), wait, func() error {
+	err := config.WithLock(filepath.Join(e.cfg.State, "scan.lock"), wait, func() error {
 		if err := e.load(); err != nil {
 			return err
 		}
@@ -169,7 +181,7 @@ func (e *engine) tick() error {
 	}
 	spawned, merges := e.dispatch()
 	// Read labels after dispatch, including fresh worker locks and closures.
-	// Drafts are handed off separately through pending.json.
+	// This also queues draft cards for the same verified handoff as issues.
 	if err := e.projects(true); err != nil {
 		e.problem("projects " + err.Error())
 	}
@@ -182,10 +194,23 @@ func (e *engine) tick() error {
 	if err := config.WriteJSON(e.pendingPath(), state); err != nil {
 		return err
 	}
+	if e.monitor {
+		e.launchReady()
+	}
 	slices.Sort(e.lines)
 	digest := strings.Join(e.lines, "\n")
+	if err := e.log(row{"kind": "tick", "repos": len(repos), "actionable": len(e.work), "errors": e.errs, "digest_sha": fmt.Sprintf("%x", sha256.Sum256([]byte(digest)))[:12]}); err != nil {
+		return err
+	}
+	if e.monitor {
+		line, err := e.monitorResult(merges)
+		if err != nil {
+			return err
+		}
+		digest = line
+	}
 	fmt.Println(digest)
-	return e.log(row{"kind": "tick", "repos": len(repos), "actionable": len(e.work), "errors": e.errs, "digest_sha": fmt.Sprintf("%x", sha256.Sum256([]byte(digest)))[:12]})
+	return nil
 }
 
 func (e *engine) scanRepo(repo string) {
@@ -240,11 +265,13 @@ func (e *engine) dispatch() ([]row, []row) {
 		switch {
 		case a == abortAction:
 			e.result(work, abortAction, e.abort(work))
-		case handoff(a): // The agent must ask for this exact handoff separately.
+		case handoff(a): // Revalidate after persisting the complete pending queue.
 		case a == mergeAction || a == "resume-landing":
 			merges = append(merges, e.result(work, "merge", e.merge(work)))
 		case stageFor(a) != "" && !strings.HasPrefix(a, "collect-"):
-			spawned = append(spawned, e.result(work, "spawn", e.launch(work)))
+			if err := e.launch(work); !errors.Is(err, errLocalBusy) {
+				spawned = append(spawned, e.result(work, "spawn", err))
+			}
 		}
 	}
 	return spawned, merges

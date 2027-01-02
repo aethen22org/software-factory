@@ -155,16 +155,30 @@ func proposal(body string, num int) bool {
 	return triage(body, num) != nil
 }
 
+func verifyTriage(issue string, input io.Reader) error {
+	num, err := strconv.Atoi(issue)
+	if err != nil || !positiveNumber.MatchString(issue) {
+		return errors.New("invalid issue number")
+	}
+	body, err := io.ReadAll(input)
+	if err != nil || !proposal(string(body), num) {
+		return errors.New("expected ## Triage proposal, complete proposal JSON and final factory-bot marker")
+	}
+	return nil
+}
+
 func triage(body string, num int) row {
-	lines := reportLines(body)
+	// A backtick-quoted example in the explanation is not a second signature.
+	lines := reportLines(strings.ReplaceAll(body, "`"+bot+"`", ""))
 	if len(lines) < 2 {
 		return nil
 	}
 	title := strings.ToLower(strings.TrimLeft(lines[0], "# *_"))
-	heading := regexp.MustCompile(fmt.Sprintf(`^triage proposal(?: \(revision \d+\))?(?: (?:[-–—] )?#%d\b.*)?$`, num))
-	block := jsonFence.FindStringSubmatch(cleanBody(body))
+	// Older revisions put the attempt in the title instead of the body.
+	heading := regexp.MustCompile(fmt.Sprintf(`^triage proposal(?: \((?:revision \d+(?: — replaces comment \d+)?|revised, attempt \d+)\))?(?: (?:[-–—] )?#%d\b.*)?$`, num))
+	blocks := jsonFence.FindAllStringSubmatch(cleanBody(body), 2)
 	var data row
-	if !heading.MatchString(title) || block == nil || decode([]byte(block[1]), &data) != nil {
+	if !heading.MatchString(title) || len(blocks) != 1 || decode([]byte(blocks[0][1]), &data) != nil {
 		return nil
 	}
 	for _, key := range []string{"type", "complexity", "repo_action", "target_repo", "scope"} {
@@ -190,14 +204,14 @@ func (i *issue) proposalID(after, before time.Time, signalID int) int {
 		if !before.IsZero() && at.After(before) {
 			continue
 		}
-		body := str(c["body"])
-		if strings.Contains(body, bot) {
-			id = 0
-		}
-		if !authored(c, workerLogin(i.cfg)) || edited(c) || at.IsZero() || at.Before(after) || at.After(time.Now()) || at.Equal(before) {
+		if !i.workerReport(c, "triage") {
 			continue
 		}
-		if proposal(body, i.num) {
+		id = 0
+		if edited(c) || at.IsZero() || at.Before(after) || at.After(time.Now()) || at.Equal(before) {
+			continue
+		}
+		if proposal(str(c["body"]), i.num) {
 			id = number(c["id"])
 		}
 	}

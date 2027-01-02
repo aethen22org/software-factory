@@ -46,7 +46,9 @@ and log the missing evidence.
    keep the draft and lock, log failure and stop before posting or setting `factory:spec-approval`.
 4. Paste the WHOLE spec into one bot-marked issue/card comment whose first non-empty line
    is `Spec #<n> delivered` (or `Spec #<n> revised`). That comment is the delivery proof and
-   the handoff to coding, so there is no spec commit and no spec push. If the comment write
+   the handoff to coding, so there is no spec commit and no spec push. Check the complete
+   comment with `factory factory-scan --verify-spec <n> < comment.md` before posting
+   that file. Fix any rejected draft locally. If the comment write
    fails, keep the local file, log failure and do NOT set `factory:spec-approval`.
 5. Before setting any phase label or releasing the lock, fetch the exact posted comment
    by ID. Verify its item, author, timestamp and marker. Save the returned body in a worktree-relative file. Redirect that file into `factory factory-scan --verify-spec <n>`:

@@ -2,9 +2,61 @@ package scan
 
 import (
 	"errors"
+	"strings"
+	"time"
 
 	"software-factory/progress"
 )
+
+// A recognizable heading is enough to flag a missing signature for review.
+// Only the full stage parser may accept the delivery.
+func (i *issue) workerReport(c row, stage string) bool {
+	if !authored(c, workerLogin(i.cfg)) {
+		return false
+	}
+	body := str(c["body"])
+	if strings.Contains(body, bot) {
+		return true
+	}
+	line, _, _ := strings.Cut(strings.TrimSpace(body), "\n")
+	title := strings.ToLower(strings.TrimLeft(line, "# *_"))
+	if stage == "spec" {
+		return strings.HasPrefix(title, "spec #")
+	}
+	return strings.HasPrefix(title, "triage proposal")
+}
+
+func (i *issue) postedReport(stage string, start time.Time) bool {
+	for _, c := range i.comments {
+		if !timestamp(c).Before(start) && i.workerReport(c, stage) {
+			return true
+		}
+	}
+	return false
+}
+
+// Workers can release their GitHub lock between scans. In either state, a
+// completed but unreadable delivery needs correction, not the same assignment.
+func (i *issue) unverifiedReport() bool {
+	stage := str(i.entry["stage"])
+	if stage != "triage" && stage != "spec" {
+		return false
+	}
+	if i.phase != stage+inFlight && i.phase != "await-"+stage+"-approval" {
+		return false
+	}
+	start := timeOf(i.entry["run_started_at"])
+	if start.IsZero() || number(i.entry["pid"]) < 1 || !i.free(i.entry) || !i.postedReport(stage, start) {
+		return false
+	}
+	if !progress.Finished(i.safeOutput(i.entry)) || len(i.forged()) != 0 {
+		return false
+	}
+	if stage == "spec" {
+		return !i.bindSpec(time.Time{})
+	}
+	return i.proposalID(start, time.Time{}, 0) == 0
+}
 
 func (i *issue) reconcileApproval() error {
 	if i.phase == awaitTriage && i.entry["stage"] == "triage" || i.phase == awaitSpec && i.entry["stage"] == "spec" {

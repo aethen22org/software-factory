@@ -263,7 +263,7 @@ func (i *issue) blocker(stage string, blockers map[string]string) error {
 		maps.Copy(i.entry, row{"blocker_stage": stage, "blocker_attempt": n, "blocker_ids": ids, "blocker_repeat": repeated})
 	}
 	repeat := i.entry["blocker_repeat"] == true && slices.Equal(stringList(i.entry["blocker_ids"]), ids)
-	if stage != "coding" && !repeat && !needsScopeApproval(blockers) {
+	if reviewStage(stage) && !repeat && !needsScopeApproval(blockers) {
 		i.action = "empty-" + stage + "->respawn"
 		return i.qualify()
 	}

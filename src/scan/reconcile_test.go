@@ -69,12 +69,12 @@ func TestPreserveUnconfirmedCodingHandoff(t *testing.T) {
 }
 
 func TestReconcileReleasedApprovalLocks(t *testing.T) {
-	for _, tt := range []struct{ stage, label, phase string }{
-		{"triage", awaiting, awaitTriage}, {"spec", specApproval, awaitSpec},
+	for _, tt := range []struct{ stage, label, phase, body string }{
+		{"triage", awaiting, awaitTriage, triageBody}, {"spec", specApproval, awaitSpec, spec},
 	} {
 		f := codingHandoff(t)
 		f.labels(tt.label)
-		f.comments = []row{post(author, 3, spec)}
+		f.comments = []row{post(author, 3, tt.body)}
 		r := f.ledger[key]
 		r["stage"], r["phase"], r["lock"] = tt.stage, tt.stage+inFlight, working+tt.stage
 		f.plan(none)

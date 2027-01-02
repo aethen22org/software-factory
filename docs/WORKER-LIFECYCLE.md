@@ -12,6 +12,7 @@ attempt count or review round count ends a job.
 | Uncertain process state and no live processes | Require a complete terminal footer and positive stage evidence to report collection. Keep the checkout and prohibit a replacement while liveness is uncertain. |
 | All processes exited, no footer | Retry the orphaned stage |
 | All exited, complete footer | Check delivery. Retry missing work and avoid duplicating a report when evidence is unavailable. |
+| Fresh triage or spec report fails validation after exit | Escalate for correction. Keep the report and approval gate. Use a fresh `factory: rerun triage: <correction>` or `factory: rerun spec: <correction>` after review. |
 | Two distinct surviving attempts | Escalate for investigation and suppress another launch |
 
 A retry rechecks all known process IDs, including Windows children. On success
@@ -35,14 +36,26 @@ one `sync_surface` prefix and its own `paths` destination. Never install the who
 The scan handles transitions, rechecks, forced reruns and orphan/empty retries. It reports
 each outstanding handoff in the digest as `<key> handoff <action> hold` while any recorded
 process is alive or its state is unknown. The line ends in `ready` when all have exited or
-no PID was recorded. The last process exiting changes `hold` to `ready`, waking the
-orchestrator even when GitHub is unchanged. Repeated scans keep the same line.
+no PID was recorded. The installed `factory-scan --monitor` launches ready handoffs
+under the scan lock after saving the pending queue. Routine changes leave Hermes
+monitor output stable. Script errors trigger a direct alert. A merge, repair or
+escalation still reaches the orchestrator. Run the plain CLI for the full digest.
 
-For a handoff in `state/pending.json` not already in `spawned`, the orchestrator calls
+For manual recovery of a handoff in `state/pending.json` absent from `spawned`, use
 `bin/factory factory-scan --launch-pending '<key>' '<action>'` with the exact pair.
 Only this one-shot command waits for the scan lock (`handoff_lock_wait_seconds`, default 10,
 maximum 120 seconds). Under that lock it rechecks the request, attempt and process tree before
 launching. A cached `ready` never authorizes a launch. Periodic scans do not wait.
+
+`worker.local_parallelism` controls how many Strata triage and spec workers can
+share the local model. A full pool defers the launch until another scan, with no
+lock acquisition or attempt spent. Existing workers finish normally. An absent
+or zero value leaves concurrency unrestricted. Astra stages run independently.
+
+Use `factory factory-scan --verify-triage <number> < proposal.md` for issue
+proposals. Keep the first line exactly `## Triage proposal` even on revisions.
+Place the revision details in the body. The scanner checks author, ordering and
+edits on GitHub separately before consuming the request.
 
 Never compose another prompt or start a second child. Every launch verifies installed
 bytes against the merged factory default, renders the shared `factory-worker` template

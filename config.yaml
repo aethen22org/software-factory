@@ -145,6 +145,8 @@ keep_labels: ["enhancement", "bugfix", "factory:done", "factory:blocked", "facto
 # review (including rechecks) and adversary request this Codex model.
 worker:
   astra_model: gpt-6.3-astra
+  # Triage and spec share one local model. Busy work waits for the next scan.
+  local_parallelism: 2
 
 # Bound only the one-shot --launch-pending wait for the scan lock.
 handoff_lock_wait_seconds: 10
