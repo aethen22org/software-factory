@@ -52,8 +52,9 @@ func Run(cfg config.Config, args []string) error {
 	if len(args) == 2 && (args[0] == "--verify-spec" || args[0] == "--critique-spec") {
 		return specCommand(cfg, args)
 	}
-	monitor := cfg.Installed && len(args) == 1 && args[0] == "--monitor"
-	if monitor {
+	e := &engine{cfg: cfg, gh: ghCommand, git: gitCommand, probe: probePID, spawn: startWorker, members: map[string]bool{}}
+	if cfg.Installed && slices.Equal(args, []string{"--monitor"}) {
+		e.monitor = true
 		args = nil
 	}
 	if len(args) != 0 && (len(args) != 3 || args[0] != "--launch-pending") {
@@ -65,12 +66,15 @@ func Run(cfg config.Config, args []string) error {
 	if err := os.MkdirAll(cfg.State, 0700); err != nil {
 		return err
 	}
+	return e.runLocked(args)
+}
+
+func (e *engine) runLocked(args []string) error {
 	var wait time.Duration
 	if len(args) > 0 {
-		wait = handoffWait(cfg.Raw["handoff_lock_wait_seconds"])
+		wait = handoffWait(e.cfg.Raw["handoff_lock_wait_seconds"])
 	}
-	e := &engine{cfg: cfg, monitor: monitor, gh: ghCommand, git: gitCommand, probe: probePID, spawn: startWorker, members: map[string]bool{}}
-	err := config.WithLock(filepath.Join(cfg.State, "scan.lock"), wait, func() error {
+	err := config.WithLock(filepath.Join(e.cfg.State, "scan.lock"), wait, func() error {
 		if err := e.load(); err != nil {
 			return err
 		}

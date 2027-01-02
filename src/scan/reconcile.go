@@ -10,7 +10,14 @@ import (
 
 // A recognizable heading is enough to flag a missing signature for review.
 // Only the full stage parser may accept the delivery.
-func reportHeading(body, stage string) bool {
+func (i *issue) workerReport(c row, stage string) bool {
+	if !authored(c, workerLogin(i.cfg)) {
+		return false
+	}
+	body := str(c["body"])
+	if strings.Contains(body, bot) {
+		return true
+	}
 	line, _, _ := strings.Cut(strings.TrimSpace(body), "\n")
 	title := strings.ToLower(strings.TrimLeft(line, "# *_"))
 	if stage == "spec" {
@@ -21,8 +28,7 @@ func reportHeading(body, stage string) bool {
 
 func (i *issue) postedReport(stage string, start time.Time) bool {
 	for _, c := range i.comments {
-		body := str(c["body"])
-		if authored(c, workerLogin(i.cfg)) && !timestamp(c).Before(start) && (strings.HasSuffix(strings.TrimSpace(body), bot) || reportHeading(body, stage)) {
+		if !timestamp(c).Before(start) && i.workerReport(c, stage) {
 			return true
 		}
 	}

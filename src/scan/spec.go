@@ -204,14 +204,14 @@ func (i *issue) proposalID(after, before time.Time, signalID int) int {
 		if !before.IsZero() && at.After(before) {
 			continue
 		}
-		body := str(c["body"])
-		if strings.Contains(body, bot) || authored(c, workerLogin(i.cfg)) && reportHeading(body, "triage") {
-			id = 0
-		}
-		if !authored(c, workerLogin(i.cfg)) || edited(c) || at.IsZero() || at.Before(after) || at.After(time.Now()) || at.Equal(before) {
+		if !i.workerReport(c, "triage") {
 			continue
 		}
-		if proposal(body, i.num) {
+		id = 0
+		if edited(c) || at.IsZero() || at.Before(after) || at.After(time.Now()) || at.Equal(before) {
+			continue
+		}
+		if proposal(str(c["body"]), i.num) {
 			id = number(c["id"])
 		}
 	}

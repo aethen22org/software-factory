@@ -187,16 +187,10 @@ func (i *issue) transition() {
 		}
 		i.prune = []string{queued, waiting}
 	case awaitTriage:
-		if i.approved["triage"] != true {
-			return
+		if i.triageApproved() {
+			i.action, i.operatorMeta = toSpec, obj(i.meta["triage"])
+			i.prune = []string{awaiting, "factory:triage", i.gates()["triage"]}
 		}
-		approval := obj(i.meta["triage"])
-		start := timeOf(i.entry["run_started_at"])
-		if !start.IsZero() && i.proposalID(start, timeOf(approval["ts"]), 0) == 0 {
-			return
-		}
-		i.action, i.operatorMeta = toSpec, approval
-		i.prune = []string{awaiting, "factory:triage", i.gates()["triage"]}
 	case awaitSpec:
 		approval := obj(i.meta["spec"])
 		if i.approved["spec"] != true {
@@ -214,6 +208,15 @@ func (i *issue) transition() {
 	case "untracked":
 		i.action = "label-queue"
 	}
+}
+
+func (i *issue) triageApproved() bool {
+	if i.approved["triage"] != true {
+		return false
+	}
+	start := timeOf(i.entry["run_started_at"])
+	approvedAt := timeOf(obj(i.meta["triage"])["ts"])
+	return start.IsZero() || i.proposalID(start, approvedAt, 0) > 0
 }
 
 func (i *issue) revision() {

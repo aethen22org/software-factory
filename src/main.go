@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"software-factory/analysis"
@@ -90,7 +91,8 @@ func run(exe string, args []string) error {
 	if err != nil {
 		return err
 	}
-	if name == dailyJob || name == "factory-scan" && c.Installed && (len(args) == 0 || args[0] == "--monitor") {
+	tick := name == "factory-scan" && c.Installed && (len(args) == 0 || slices.Equal(args, []string{"--monitor"}))
+	if name == dailyJob || tick {
 		if err = cron(c, name); err != nil {
 			return err
 		}
