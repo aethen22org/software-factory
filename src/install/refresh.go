@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"software-factory/config"
@@ -116,21 +117,37 @@ func buildAndSync(cfg config.Config, sha string) error {
 	}
 	env := append(os.Environ(), "PATH="+provision.WorkerPath(cfg.Root), "GOWORK=off", "GOFLAGS=",
 		"FACTORY_CONFIG=", "FACTORY_REPO=", "FACTORY_ORCHESTRATOR=", "FACTORY_MERGED_SHA="+sha)
-	run := func(exe string, args ...string) error {
-		cmd := spawn.NoConsole(&exec.Cmd{Path: exe, Args: append([]string{exe}, args...), Dir: cfg.Root, Env: env})
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("factory refresh %s %s failed: %w", filepath.Base(exe), strings.Join(args, " "), err)
+	run := func(cmd *exec.Cmd) error {
+		cmd.Dir, cmd.Env = cfg.Root, env
+		if err := spawn.NoConsole(cmd).Run(); err != nil {
+			return fmt.Errorf("factory refresh %s failed: %w", strings.Join(cmd.Args, " "), err)
 		}
 		return nil
 	}
-	if err := run(sdk, "-C", "src", "run", "-mod=readonly", "./cmd/build"); err != nil {
+	// GoSDK accepts only Go on PATH or the factory's own local installation.
+	args := []string{"-C", "src", "run", "-mod=readonly", "./cmd/build"}
+	build := exec.Command("go", args...)
+	if build.Path != sdk {
+		build = exec.Command("./state/tools/go/bin/go", args...)
+		if runtime.GOOS == "windows" {
+			build = exec.Command("./state/tools/go/bin/go.exe", args...)
+		}
+		if filepath.Join(cfg.Root, build.Path) != sdk {
+			return errors.New("unexpected compiler location")
+		}
+	}
+	if err := run(build); err != nil {
 		return err
 	}
-	if err := run(bin, "version", "--check"); err != nil {
+	verify, sync := exec.Command("./bin/factory", "version", "--check"), exec.Command("./bin/factory", "sync-runtime")
+	if runtime.GOOS == "windows" {
+		verify, sync = exec.Command("./bin/factory.exe", "version", "--check"), exec.Command("./bin/factory.exe", "sync-runtime")
+	}
+	if err := run(verify); err != nil {
 		return err
 	}
 	env = append(env, "FACTORY_ORCHESTRATOR=1")
-	return run(bin, "sync-runtime")
+	return run(sync)
 }
 
 // apply only succeeds after persisting the SHA in the sync receipt. Reuse

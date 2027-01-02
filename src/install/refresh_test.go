@@ -3,6 +3,7 @@ package install
 import (
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -127,6 +128,22 @@ func main() {
 	if got := contents(t, cfg.Root, "commands"); got != "version --check "+sha+"\nsync-runtime "+sha+"\n" {
 		t.Fatal(got)
 	}
+	t.Run("local SDK outside PATH", func(t *testing.T) {
+		out, err := exec.Command("go", "env", "GOROOT").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := strings.TrimSpace(string(out))
+		local := filepath.Join(cfg.Root, "state", "tools", "go", "bin")
+		if err := os.CopyFS(local, os.DirFS(filepath.Join(root, "bin"))); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOROOT", root)
+		t.Setenv("PATH", t.TempDir())
+		if err := buildAndSync(cfg, sha); err != nil {
+			t.Fatal(err)
+		}
+	})
 	write(t, cfg.Root, file, "invalid")
 	if err := buildAndSync(cfg, sha); err == nil {
 		t.Fatal("ignored build failure")

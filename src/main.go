@@ -92,19 +92,24 @@ func run(exe string, args []string) error {
 		return err
 	}
 	tick := name == "factory-scan" && c.Installed && (len(args) == 0 || slices.Equal(args, []string{"--monitor"}))
-	if tick && len(args) == 1 {
+	if name == dailyJob || tick {
+		return runJob(c, exe, name, args)
+	}
+	return fn(c, args)
+}
+
+func runJob(c config.Config, exe, name string, args []string) error {
+	if name == "factory-scan" && len(args) == 1 {
 		// Resume before the version check in case a previous refresh stopped
 		// after fast-forwarding main. Never extend the old runner's lease here.
 		if handled, refreshErr := install.ResumeRefresh(c, exe); handled {
 			return refreshErr
 		}
 	}
-	if name == dailyJob || tick {
-		if err = cron(c, name); err != nil {
-			return err
-		}
+	if err := cron(c, name); err != nil {
+		return err
 	}
-	return fn(c, args)
+	return commands[name](c, args)
 }
 
 func gateConfig(args []string) error {
