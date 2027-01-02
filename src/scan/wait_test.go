@@ -64,6 +64,37 @@ func TestApprovedSpecResumesAfterWorkerExit(t *testing.T) {
 	}
 }
 
+func TestReusedPIDAfterCollectedSpec(t *testing.T) {
+	f := approvalRun(t, "spec", false)
+	f.comments = []row{post(author, 4, spec)}
+	f.plan(none)
+	entry := f.ledger[key]
+	if entry["pid_state"] != dead || entry["lock"] != nil || entry["collected_out"] != entry["run_out"] {
+		t.Fatal(entry)
+	}
+	f.probe = func(int) string { return alive }
+	if !f.free(entry) {
+		t.Fatal("a reused PID blocked the next assignment")
+	}
+	entry["lock"] = working + "spec"
+	if f.free(entry) {
+		t.Fatal("active lock ignored")
+	}
+	entry["lock"], entry["pid_state"] = nil, unknown
+	if f.free(entry) {
+		t.Fatal("unconfirmed exit ignored")
+	}
+	entry["pid_state"], entry["collected_out"] = dead, "other.out"
+	if f.free(entry) {
+		t.Fatal("different attempt ignored")
+	}
+	entry["collected_out"] = entry["run_out"]
+	put(t, str(entry["run_out"]), "incomplete")
+	if f.free(entry) {
+		t.Fatal("missing terminal evidence ignored")
+	}
+}
+
 func TestUnknownWorkerDoesNotHideLaunchFailure(t *testing.T) {
 	f := setup(t, specApproval)
 	f.comments = []row{post(author, 4, "go")}

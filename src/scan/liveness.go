@@ -50,6 +50,12 @@ func (e *engine) free(entry row) bool {
 // Only known live processes justify waiting quietly. An unverifiable PID
 // must still block a launch and surface the original error.
 func (e *engine) workerState(entry row) string {
+	// A released, collected attempt already passed the process-tree check.
+	// The OS can reuse those PIDs. A new launch clears pid_state and sets run_out.
+	if entry["lock"] == nil && entry["pid_state"] == dead && str(entry["run_out"]) != "" &&
+		entry["collected_out"] == entry["run_out"] && progress.Finished(e.safeOutput(entry)) {
+		return dead
+	}
 	state := dead
 	for _, pid := range pids(entry) {
 		if pid <= 0 {

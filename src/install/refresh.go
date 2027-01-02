@@ -119,18 +119,19 @@ func buildAndSync(cfg config.Config, sha string) error {
 		"FACTORY_CONFIG=", "FACTORY_REPO=", "FACTORY_ORCHESTRATOR=", "FACTORY_MERGED_SHA="+sha)
 	run := func(cmd *exec.Cmd) error {
 		cmd.Dir, cmd.Env = cfg.Root, env
-		if err := spawn.NoConsole(cmd).Run(); err != nil {
+		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("factory refresh %s failed: %w", strings.Join(cmd.Args, " "), err)
 		}
 		return nil
 	}
 	// GoSDK accepts only Go on PATH or the factory's own local installation.
 	args := []string{"-C", "src", "run", "-mod=readonly", "./cmd/build"}
-	build := exec.Command("go", args...)
+	build := spawn.NoConsole(exec.Command("go", args...))
 	if build.Path != sdk {
-		build = exec.Command("./state/tools/go/bin/go", args...)
 		if runtime.GOOS == "windows" {
-			build = exec.Command("./state/tools/go/bin/go.exe", args...)
+			build = spawn.NoConsole(exec.Command("./state/tools/go/bin/go.exe", args...))
+		} else {
+			build = spawn.NoConsole(exec.Command("./state/tools/go/bin/go", args...))
 		}
 		if filepath.Join(cfg.Root, build.Path) != sdk {
 			return errors.New("unexpected compiler location")
@@ -139,9 +140,11 @@ func buildAndSync(cfg config.Config, sha string) error {
 	if err := run(build); err != nil {
 		return err
 	}
-	verify, sync := exec.Command("./bin/factory", "version", "--check"), exec.Command("./bin/factory", "sync-runtime")
+	verify := spawn.NoConsole(exec.Command("./bin/factory", "version", "--check"))
+	sync := spawn.NoConsole(exec.Command("./bin/factory", "sync-runtime"))
 	if runtime.GOOS == "windows" {
-		verify, sync = exec.Command("./bin/factory.exe", "version", "--check"), exec.Command("./bin/factory.exe", "sync-runtime")
+		verify = spawn.NoConsole(exec.Command("./bin/factory.exe", "version", "--check"))
+		sync = spawn.NoConsole(exec.Command("./bin/factory.exe", "sync-runtime"))
 	}
 	if err := run(verify); err != nil {
 		return err

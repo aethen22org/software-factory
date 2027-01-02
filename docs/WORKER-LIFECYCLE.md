@@ -17,7 +17,9 @@ attempt count or review round count ends a job.
 
 A retry rechecks all known process IDs, including Windows children. On success
 the launcher replaces the dead process list with the new PID. Counters stay per
-stage. A legacy `run_attempt` applies only to its recorded stage.
+stage. A legacy `run_attempt` applies only to its recorded stage. After a
+confirmed exit, lock release and collection of the same complete output, a
+later process reusing the old PID cannot block the next assignment.
 
 An operator's `factory:abort` blocks launches, handoffs and merges, even if a
 worker posts a later report. The scanner shows `abort-wait` while a process
