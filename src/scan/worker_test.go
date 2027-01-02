@@ -264,8 +264,8 @@ func TestProjectsAndGraph(t *testing.T) {
 }
 func TestReviewRerunProof(t *testing.T) {
 	f := setup(t, awaiting)
-	f.comments = []row{post(author, 2, "rerun triage")}
-	f.ledger[key] = row{"stage": "triage", "triage_attempt": 5, "rerun_stage": "triage", "rerun_signal_id": 2, "rerun_attempt": 5}
+	f.comments = []row{post(author, 2, "rerun triage"), post(author, 4, triageBody)}
+	f.ledger[key] = row{"stage": "triage", "triage_attempt": 5, "rerun_stage": "triage", "rerun_signal_id": 2, "rerun_attempt": 5, "run_started_at": at(3)}
 	f.plan(none)
 	if obj(f.ledger[key]["rerun_proof"])["stage"] != "triage" {
 		t.Fatal(f.ledger)

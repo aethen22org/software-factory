@@ -45,7 +45,9 @@ func (e *engine) pending(key, action string) error {
 	if err = config.WriteJSON(e.pendingPath(), state); err != nil {
 		return err
 	}
-	fmt.Printf("spawned %s attempt %d\n", stageFor(action), n)
+	if !e.monitor {
+		fmt.Printf("spawned %s attempt %d\n", stageFor(action), n)
+	}
 	return nil
 }
 func outstanding(state row, key, action string) (row, error) {
@@ -111,7 +113,7 @@ func (i *issue) retryPending(action string) bool {
 	if i.phase != stage+inFlight || i.entry["stage"] != stage || !i.free(i.entry) || i.approvals() != nil || i.approved["abort"] == true || len(i.forged()) != 0 {
 		return false
 	}
-	if !i.retryTarget(stage) {
+	if !i.retryTarget(stage) || i.unverifiedReport() {
 		return false
 	}
 	// A receipt or scope blocker may have arrived after the worker exited.

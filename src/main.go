@@ -90,7 +90,7 @@ func run(exe string, args []string) error {
 	if err != nil {
 		return err
 	}
-	if name == dailyJob || name == "factory-scan" && c.Installed && len(args) == 0 {
+	if name == dailyJob || name == "factory-scan" && c.Installed && (len(args) == 0 || args[0] == "--monitor") {
 		if err = cron(c, name); err != nil {
 			return err
 		}

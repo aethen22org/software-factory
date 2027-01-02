@@ -318,11 +318,37 @@ func (i *issue) prepareHandoff() error {
 	return i.checkWorkerTools(stageFor(i.action))
 }
 
+var errLocalBusy = errors.New("waiting for local model capacity")
+
+func (e *engine) localBusy(stage string) bool {
+	slots := number(obj(e.cfg.Raw["worker"])["local_parallelism"])
+	if slots <= 0 || stage != "triage" && stage != "spec" {
+		return false
+	}
+	for _, entry := range e.ledger {
+		// Once collected, this PID can belong to an unrelated process.
+		if entry["run_out"] != nil && entry["collected_out"] == entry["run_out"] {
+			continue
+		}
+		if entry["provider"] == localProvider && !e.free(entry) {
+			slots--
+			if slots == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *engine) launch(job row) error {
 	key, a := str(job["key"]), str(job["action"])
 	stage := stageFor(a)
 	if !validStage(stage) || !e.free(e.ledger[key]) {
 		return errors.New("unknown stage or surviving process")
+	}
+	if e.localBusy(stage) {
+		e.lines = append(e.lines, key+" "+stage+" waiting-local")
+		return errLocalBusy
 	}
 	clear(e.members)
 	i, err := e.revalidate(job)

@@ -119,7 +119,8 @@ func (i *issue) canFixCI() bool {
 func (i *issue) delivered(stage string) (bool, error) {
 	switch stage {
 	case "triage":
-		return slices.Contains(i.labels, awaiting), nil
+		start := timeOf(i.entry["run_started_at"])
+		return slices.Contains(i.labels, awaiting) && !start.IsZero() && i.proposalID(start, time.Time{}, 0) > 0, nil
 	case "spec":
 		return i.bindSpec(time.Time{}), nil
 	}

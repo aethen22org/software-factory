@@ -136,6 +136,12 @@ func (i *issue) plan(readOnly bool) error {
 	case i.approved[abortAction] == true:
 		i.planAbort()
 		return nil
+	case i.unverifiedReport():
+		if readOnly {
+			return errChanged
+		}
+		stage := str(i.entry["stage"])
+		return i.blocker(stage, map[string]string{"invalid-" + stage: "Worker report failed validation. Check the posted body and request factory: rerun " + stage + " with corrections."})
 	case strings.HasSuffix(i.phase, inFlight):
 		if readOnly {
 			return errors.New("worker already holds a lock")
@@ -181,10 +187,16 @@ func (i *issue) transition() {
 		}
 		i.prune = []string{queued, waiting}
 	case awaitTriage:
-		if i.approved["triage"] == true {
-			i.action, i.operatorMeta = toSpec, obj(i.meta["triage"])
-			i.prune = []string{awaiting, "factory:triage", i.gates()["triage"]}
+		if i.approved["triage"] != true {
+			return
 		}
+		approval := obj(i.meta["triage"])
+		start := timeOf(i.entry["run_started_at"])
+		if !start.IsZero() && i.proposalID(start, timeOf(approval["ts"]), 0) == 0 {
+			return
+		}
+		i.action, i.operatorMeta = toSpec, approval
+		i.prune = []string{awaiting, "factory:triage", i.gates()["triage"]}
 	case awaitSpec:
 		approval := obj(i.meta["spec"])
 		if i.approved["spec"] != true {

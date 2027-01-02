@@ -58,7 +58,11 @@ func TestCronLaunchers(t *testing.T) {
 		}
 		cmd.Dir = home
 		out, err := cmd.CombinedOutput()
-		if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 6 || strings.TrimSpace(string(out)) != name {
+		want := name
+		if name == "factory-scan" {
+			want += " --monitor"
+		}
+		if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 6 || strings.TrimSpace(string(out)) != want {
 			t.Fatalf("%s: %s (%v)", name, out, err)
 		}
 	}
