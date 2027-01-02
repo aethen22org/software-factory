@@ -26,13 +26,16 @@ import (
 	"software-factory/workflow"
 )
 
-const dailyJob = "daily-review-job"
+const (
+	dailyJob = "daily-review-job"
+	scanJob  = "factory-scan"
+)
 
 type action func(config.Config, []string) error
 
 var commands = map[string]action{
 	"cleanup": cleanup.Run, "status": scan.Status,
-	"factory-scan": scan.Run, "factory-log": progress.Run, "daily-review": review.Run, dailyJob: review.Run,
+	scanJob: scan.Run, "factory-log": progress.Run, "daily-review": review.Run, dailyJob: review.Run,
 	"sync-runtime": install.Run, "tool-setup": provision.Run, "repair-pr": repair.Run,
 	"quality-workflow": workflow.Run, "quality-build": analysis.Build, "quality-sonar": analysis.Sonar,
 	"quality-gate": gate.Run, "runner-manager": runner.Run, "hermes-pilot": pilot.Run, "strata": strata.Run,
@@ -91,7 +94,7 @@ func run(exe string, args []string) error {
 	if err != nil {
 		return err
 	}
-	tick := name == "factory-scan" && c.Installed && (len(args) == 0 || slices.Equal(args, []string{"--monitor"}))
+	tick := name == scanJob && c.Installed && (len(args) == 0 || slices.Equal(args, []string{"--monitor"}))
 	if name == dailyJob || tick {
 		return runJob(c, exe, name, args)
 	}
@@ -99,7 +102,7 @@ func run(exe string, args []string) error {
 }
 
 func runJob(c config.Config, exe, name string, args []string) error {
-	if name == "factory-scan" && len(args) == 1 {
+	if name == scanJob && len(args) == 1 {
 		// Resume before the version check in case a previous refresh stopped
 		// after fast-forwarding main. Never extend the old runner's lease here.
 		if handled, refreshErr := install.ResumeRefresh(c, exe); handled {
