@@ -41,6 +41,18 @@ func TestDriftDetail(t *testing.T) {
 	}
 }
 
+func TestScriptTickDrift(t *testing.T) {
+	want := object{"no_agent": true, "monitor_script": "", "script": "factory-scan.sh", "deliver": "local"}
+	live := object{"no_agent": true, "script": "factory-scan.sh", "deliver": "local"}
+	if diff := jobDifferences("tick", "", want, live); len(diff) != 0 {
+		t.Fatal(diff)
+	}
+	live["no_agent"] = false
+	if diff := jobDifferences("tick", "", want, live); len(diff) != 1 || !strings.Contains(diff[0], "no_agent") {
+		t.Fatal(diff)
+	}
+}
+
 func TestReadOnlyProfile(t *testing.T) {
 	root := t.TempDir()
 	cfg := config.Config{Root: filepath.Join(root, "factory"), Home: filepath.Join(root, "hermes"), Paths: map[string]string{}}

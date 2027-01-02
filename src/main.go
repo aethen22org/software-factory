@@ -92,6 +92,13 @@ func run(exe string, args []string) error {
 		return err
 	}
 	tick := name == "factory-scan" && c.Installed && (len(args) == 0 || slices.Equal(args, []string{"--monitor"}))
+	if tick && len(args) == 1 {
+		// Resume before the version check in case a previous refresh stopped
+		// after fast-forwarding main. Never extend the old runner's lease here.
+		if handled, refreshErr := install.ResumeRefresh(c, exe); handled {
+			return refreshErr
+		}
+	}
 	if name == dailyJob || tick {
 		if err = cron(c, name); err != nil {
 			return err
@@ -118,6 +125,9 @@ func main() {
 		err = run(exe, os.Args[1:])
 	}
 	if err != nil {
+		if errors.Is(err, install.ErrRefreshCopy) {
+			os.Exit(75)
+		}
 		fmt.Fprintln(os.Stderr, "factory:", err)
 		if errors.Is(err, gate.ErrBlocked) {
 			os.Exit(2)

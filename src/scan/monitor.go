@@ -20,9 +20,8 @@ func (e *engine) launchReady() {
 	}
 }
 
-// Hermes starts an exclusive model turn on every change in monitor stdout.
-// Send only work still requiring attention. Script errors already have an
-// independent alert path and must not start a troubleshooting conversation.
+// Hermes records nonempty script output. Keep routine scans silent and
+// report a failed scan even if it also delivered an operator notice.
 func (e *engine) monitorResult(merges []row) (string, error) {
 	var notices, failures []string
 	for _, line := range e.lines {
@@ -39,12 +38,9 @@ func (e *engine) monitorResult(merges []row) (string, error) {
 			notices = append(notices, str(merge["key"])+" merged")
 		}
 	}
-	if len(notices) > 0 {
-		slices.Sort(notices)
-		return strings.Join(append(notices, failures...), "\n"), nil
-	}
+	slices.Sort(notices)
 	if len(failures) > 0 {
-		return "", errors.New(strings.Join(failures, "\n"))
+		return "", errors.New(strings.Join(append(failures, notices...), "\n"))
 	}
-	return "TICK: nothing actionable.", nil
+	return strings.Join(notices, "\n"), nil
 }

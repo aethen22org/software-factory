@@ -115,6 +115,9 @@ func (i *issue) reconcile(next string) error {
 	}
 	if entry["collected_out"] == entry["run_out"] {
 		entry["phase"], entry["lock"], entry["pid_state"] = next, nil, dead
+		if next != "terminal" {
+			i.retireScratch(stage)
+		}
 	}
 	return nil
 }

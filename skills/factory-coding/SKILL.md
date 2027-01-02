@@ -7,7 +7,8 @@ description: Use when implementing an approved factory specification.
 
 For GitHub reads, use gh --jq or --template, or read a saved file with file tools.
 Unattended runs block inline Python flags, pipes to Python and temporary parsing
-scripts. Keep redirected output in a worktree-relative path.
+scripts. Place all temporary files in the worktree-relative `scratch`
+directory from run data. Leave cleanup to the scanner.
 
 Inputs: issue, approved triage and the spec comment on the issue/card (#45 S4: specs are
 local-only and never pushed, so read the whole spec from that comment;

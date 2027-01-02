@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,12 +11,17 @@ import (
 	"testing"
 
 	"software-factory/config"
+	"software-factory/install"
 	"software-factory/version"
 )
 
 // The temporary installed executable echoes exactly what Bash passed to it.
 func TestMain(m *testing.M) {
-	if filepath.Base(os.Args[0]) == version.Binary() {
+	name := filepath.Base(os.Args[0])
+	if name == version.Binary() && os.Getenv("FACTORY_TEST_HANDOFF") == "1" {
+		os.Exit(75)
+	}
+	if name == version.Binary() || strings.HasPrefix(name, ".factory-refresh-") {
 		fmt.Println(strings.Join(os.Args[1:], " "))
 		os.Exit(6)
 	}
@@ -65,6 +71,17 @@ func TestCronLaunchers(t *testing.T) {
 		if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 6 || strings.TrimSpace(string(out)) != want {
 			t.Fatalf("%s: %s (%v)", name, out, err)
 		}
+	}
+	t.Setenv("FACTORY_TEST_HANDOFF", "1")
+	cmd := exec.Command("bash", "--", "scripts/factory-scan.sh")
+	cmd.Dir = home
+	out, err := cmd.CombinedOutput()
+	if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 6 || strings.TrimSpace(string(out)) != "factory-scan --monitor" {
+		t.Fatalf("release handoff: %s (%v)", out, err)
+	}
+	files, err := os.ReadDir(bin)
+	if err != nil || len(files) != 1 || files[0].Name() != version.Binary() {
+		t.Fatalf("handoff left unexpected files: %v (%v)", files, err)
 	}
 }
 
@@ -128,5 +145,32 @@ func TestInstalledDailyEntry(t *testing.T) {
 	put(filepath.Join(root, "src", "edit.go"), "package main")
 	if run(exe, []string{dailyJob}) == nil || calls != 1 {
 		t.Fatal("ran stale cron")
+	}
+	// A pending self-merge can recover even when the checkout has advanced
+	// past the installed binary, but only on the enabled scanner's next tick.
+	args := []string{"factory-scan", "--monitor"}
+	put(filepath.Join(state, "runtime-refresh.sha"), strings.Repeat("a", 40))
+	put(filepath.Join(home, "scripts", "factory-scan.sh"), "")
+	if err := run(exe, args); err == nil || errors.Is(err, install.ErrRefreshCopy) {
+		t.Fatal("inactive tick attempted a release", err)
+	}
+	put(jobs, `{"jobs":[{"name":"software-factory-tick","script":"factory-scan.sh","no_agent":true,"enabled":true}]}`)
+	if err := run(exe, args); !errors.Is(err, install.ErrRefreshCopy) {
+		t.Fatal("stale tick could not request release handoff", err)
+	}
+	helper := filepath.Join(rt, "bin", ".factory-refresh-test.exe")
+	put(helper, "temporary copy")
+	for _, lock := range []string{"runner-manager.lock", "scan.lock"} {
+		err := config.WithLock(filepath.Join(state, lock), 0, func() error { return run(helper, args) })
+		if err != nil {
+			t.Fatal("refresh must wait for", lock, err)
+		}
+	}
+	if err := run(helper, args); err == nil || !strings.Contains(err.Error(), "factory origin") {
+		t.Fatal("refresh did not retry after lock release", err)
+	}
+	t.Setenv("FACTORY_STAGE_WORKER", "1")
+	if err := run(exe, args); err == nil || errors.Is(err, install.ErrRefreshCopy) {
+		t.Fatal("worker requested a release", err)
 	}
 }

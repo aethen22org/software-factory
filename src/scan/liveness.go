@@ -246,6 +246,9 @@ func (i *issue) finish(stage string, ciCoding bool) error {
 	i.entry["phase"], i.entry["lock"] = phase(i.labels), nil
 	i.action = "collect-" + stage
 	i.rememberProof(stage)
+	if held {
+		i.retireScratch(stage)
+	}
 	if held && (stage == "triage" || stage == "spec") {
 		return i.log(row{"kind": "stage", "item": i.key, "stage": stage, "status": "ok",
 			"worker": i.entry["worker"], "attempt": attempt(i.entry, stage)})

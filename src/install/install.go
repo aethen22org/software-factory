@@ -349,10 +349,17 @@ func run(cfg config.Config, args []string, w io.Writer, verify func(config.Confi
 		r.report(w, o.paths)
 		return nil
 	}
+	expected := os.Getenv("FACTORY_MERGED_SHA")
+	if expected != "" && r.sha != expected {
+		return errors.New("runtime release no longer matches the confirmed merge")
+	}
 	if err = r.apply(cfg, w); err != nil {
 		return err
 	}
-	return bootstrapLabels(cfg, github, w)
+	if err = bootstrapLabels(cfg, github, w); err != nil || expected == "" {
+		return err
+	}
+	return verifyRefresh(cfg, expected)
 }
 
 // Run executes sync-runtime. Only an authorized orchestrator installs releases.

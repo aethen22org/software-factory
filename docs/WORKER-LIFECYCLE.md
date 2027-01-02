@@ -37,9 +37,15 @@ The scan handles transitions, rechecks, forced reruns and orphan/empty retries. 
 each outstanding handoff in the digest as `<key> handoff <action> hold` while any recorded
 process is alive or its state is unknown. The line ends in `ready` when all have exited or
 no PID was recorded. The installed `factory-scan --monitor` launches ready handoffs
-under the scan lock after saving the pending queue. Routine changes leave Hermes
-monitor output stable. Script errors trigger a direct alert. A merge, repair or
-escalation still reaches the orchestrator. Run the plain CLI for the full digest.
+under the scan lock after saving the pending queue. The scheduled job runs the
+script directly, without a model turn. Routine scans write no stdout. Hermes
+keeps notices and failures in local job history. Run the plain CLI for the full digest.
+
+The scanner gives each issue attempt its own scratch directory in the checkout.
+Workers leave temporary files there and exit immediately after delivery. Once
+delivery and process exit are verified, Go removes only the recorded directory
+after checking its identity, contents and Git ownership. If any check fails,
+the files stay for inspection and the delivered stage can still advance.
 
 For manual recovery of a handoff in `state/pending.json` absent from `spawned`, use
 `bin/factory factory-scan --launch-pending '<key>' '<action>'` with the exact pair.

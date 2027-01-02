@@ -182,7 +182,7 @@ func jobValue(key string, v any, root string) any {
 		if v == nil {
 			return ""
 		}
-	case "enabled":
+	case "enabled", "no_agent":
 		if v != nil {
 			return strings.ToLower(fmt.Sprint(v))
 		}
@@ -230,7 +230,7 @@ func compareJob(name, root string, want, live object) []string {
 }
 func jobDifferences(name, root string, want, row object) []string {
 	var lines []string
-	for _, key := range []string{"schedule_kind", "schedule_minutes", "schedule_expr", "schedule_display", "skills", "model", "provider", "script", "monitor_script", "workdir", "deliver", "enabled", "prompt"} {
+	for _, key := range []string{"schedule_kind", "schedule_minutes", "schedule_expr", "schedule_display", "skills", "model", "provider", "script", "monitor_script", "no_agent", "workdir", "deliver", "enabled", "prompt"} {
 		expected, ok := want[key]
 		if !ok {
 			continue

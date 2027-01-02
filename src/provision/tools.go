@@ -43,11 +43,14 @@ func userTool(base, name string) string {
 	return path
 }
 
+// GoSDK resolves the same verified compiler used by the installed workers.
+func GoSDK(root string) string { return goSDK(root, executable("go")) }
+
 // WorkerPath makes fresh installs visible to descendants of a long-running
 // scheduler, even if a stale machine-wide tool is first on its inherited PATH.
 func WorkerPath(root string) string {
 	path := workerPath(runtime.GOOS, os.Getenv("LOCALAPPDATA"), os.Getenv("PATH"))
-	if sdk := goSDK(root, executable("go")); sdk != "" {
+	if sdk := GoSDK(root); sdk != "" {
 		path = filepath.Dir(sdk) + string(os.PathListSeparator) + path
 	}
 	return path

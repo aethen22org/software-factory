@@ -54,7 +54,7 @@ func installedFiles(cfg config.Config, script string) bool {
 	}
 	if script == "factory-scan.sh" {
 		j := factory[config.TickName]
-		return j.Active() && j.Monitor == script
+		return j.Active() && j.ScriptTick()
 	}
 	j := factory[config.DailyName]
 	return j.Active() && j.Script == script

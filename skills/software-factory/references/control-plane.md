@@ -27,14 +27,15 @@ Examples use checkout-relative paths. In a worker, use the installed `factory` o
 | `keep_labels` | labels a transition never prunes (#23 C3); `complexity-*` and a live `factory:working-*` lock label are kept by prefix too |
 | `sync_surface` | The merged config maps repository prefixes to destination keys under `paths`. It includes `src/cron` for Hermes entry files and scanner policies. |
 | `assert_surface` | merged definition -> read-only live target key. Optional, no comparisons by default. |
-| `worker.astra_model` | Model for coding, PR reviews, adversary and optional draft critique. Polling, triage and spec always use Strata. |
+| `worker.astra_model` | Model for coding, PR reviews, adversary and optional draft critique. Triage and spec use Strata. Go handles polling. |
 | `retention_days` / `cleanup_mode` | Daily retention window and cleanup policy |
 
 ## Sync surface, runtime ownership and the drift ping (#27, #35)
 
 **#35 routines and runtimes exception.** A software-factory issue or an owner-approved
-daily-review proposal must pass the same gates. Only the post-merge orchestrator
-installs a full release. Each enabled Go entry point first checks the declared
+daily-review proposal must pass the same gates. After a factory merge the Go
+monitor refreshes verified main, builds, installs and checks the runtime.
+Each enabled Go entry point first checks the declared
 skill files and restores missing or changed copies from verified merged `main`.
 This check uses the Git objects, even if the checkout contains local edits.
 It never changes user files, jobs, locks, scripts or binaries. A worker, an issue
@@ -86,9 +87,10 @@ reverts it. Sync generates `$HERMES_HOME/scripts/factory-config.yaml` from the m
 Five separate directories install `factory-triage`, `factory-spec`, `factory-coding`,
 `factory-review` (also recheck) and `factory-adversary`. For a specialty, add the tracked
 skill, a dedicated `paths` key, its own `sync_surface` entry and its name after `factory-coding`.
-The scanner verifies each skill against origin's merged default at launch. Only use
-`bin/factory factory-scan --launch-pending '<key>' '<action>'` for an outstanding handoff in
-`state/pending.json`; never relaunch `spawned` items or compose a prompt in cron.
+The scanner verifies each skill against origin's merged default at launch.
+Hermes runs `factory-scan.sh` with `no_agent`. The Go monitor revalidates
+pending handoffs and launches workers automatically. Never relaunch `spawned`
+items or compose a prompt in cron.
 
 `bin/factory daily-review` runs the same read-only audit in process, prints `declared_surface install=15 assert=3`
 and the diagnostics above. `daily-report.json` counts `drift.pending_user_decisions` once

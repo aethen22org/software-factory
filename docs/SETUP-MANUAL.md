@@ -28,8 +28,8 @@ and refuses an unsafe or unavailable route. Configure `openai-codex` access for
 coding, PR review, adversarial review and optional spec critique.
 
 Keep `agent.run_budget_seconds` unset. `HERMES_CRON_TIMEOUT=0` disables the Hermes
-cron agent idle deadline across the profile. Hermes separately limits the monitor
-and pre-run script processes. Detached workers run outside those processes.
+cron agent idle deadline across the profile. Hermes separately limits the script
+processes. Detached workers run outside those processes.
 Individual GitHub requests and Git probes have finite waits so failures can be
 reported and retried on a later scan.
 
@@ -46,8 +46,10 @@ foreach ($name in 'software-factory','factory-triage','factory-spec','factory-co
 }
 ```
 
-- [Tick](../runtime/cron-tick.yaml) runs every minute on `strata-local` while the
-  gateway is running. It never cleans worktrees or branches.
+- [Tick](../runtime/cron-tick.yaml) runs `factory-scan.sh` every minute while
+  the gateway is running. Set `no_agent: true`, clear the old monitor and use
+  local delivery. Hermes Inbox requires an agent session. Only the daily job
+  can retire finished worktrees and branches.
 - [Daily review](../runtime/cron-daily-review.yaml) is defined for 09:00 on
   `strata-local`. Both definitions expect enabled jobs. Preview `bin/factory daily-review --cleanup dry`
   from the control plane before enabling cleanup. Check the proposed items,

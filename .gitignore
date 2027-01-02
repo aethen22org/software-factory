@@ -1,6 +1,7 @@
 # Runtime state is rebuilt from GitHub labels; it is not history.
 state/
 runs/
+/.factory-tmp-*/
 /bin/
 # #45 S1/S4: the job log and the specs are local working data, never remote content.
 logs/

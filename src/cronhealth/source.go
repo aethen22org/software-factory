@@ -100,7 +100,7 @@ type source struct {
 func open(home string) (source, error) {
 	jobs, err := config.FactoryJobs(home)
 	tick, daily := jobs[config.TickName], jobs[config.DailyName]
-	if err != nil || tick.ID == "" || daily.ID == "" || tick.ID == daily.ID || tick.Monitor != "factory-scan.sh" || daily.Script != "daily-review-job.sh" {
+	if err != nil || tick.ID == "" || daily.ID == "" || tick.ID == daily.ID || !tick.ScriptTick() || daily.Script != "daily-review-job.sh" {
 		return source{}, errUnavailable
 	}
 	db, err := readOnly(filepath.Join(home, "cron", "executions.db"))

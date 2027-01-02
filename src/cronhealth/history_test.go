@@ -42,7 +42,7 @@ func profile(t *testing.T) (config.Config, *sql.DB) {
 	cfg := config.Config{Root: root, Home: filepath.Join(root, "profile with spaces"), Progress: filepath.Join(root, "logs", "progress.jsonl"), Installed: true, Runs: filepath.Join(root, "runs")}
 	dir := filepath.Join(cfg.Home, "cron")
 	if err := config.WriteFile(filepath.Join(dir, "jobs.json"), []byte(`{"jobs":[
- {"name":"software-factory-tick","id":"tick","monitor_script":"factory-scan.sh","enabled":true},
+ {"name":"software-factory-tick","id":"tick","script":"factory-scan.sh","no_agent":true,"enabled":true},
  {"name":"software-factory-daily-review","id":"daily","script":"daily-review-job.sh","enabled":true},
  {"name":"private","id":"other","enabled":true}]}`)); err != nil {
 		t.Fatal(err)

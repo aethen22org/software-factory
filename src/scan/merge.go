@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"software-factory/install"
 )
 
 func (e *engine) recoverLanding(key string) {
@@ -211,7 +213,16 @@ func (i *issue) confirm() error {
 	if err = i.drop(reviewLabel, ready, i.gates()["merge"]); err != nil {
 		return err
 	}
-	approval := obj(obj(obj(i.entry["landing"])["approval_meta"])["merge"])
+	landing := obj(i.entry["landing"])
+	approval := obj(obj(landing["approval_meta"])["merge"])
+	if i.cfg.Installed && i.repo == "aethen22org/software-factory" && i.deliveryRepo() == i.repo {
+		if landing["checks"] != "pass" || str(approval["actor"]) == "" || timeOf(approval["ts"]).IsZero() {
+			return errors.New("missing factory release approval or checks")
+		}
+		if err = install.QueueRefresh(i.cfg, sha); err != nil {
+			return err
+		}
+	}
 	delete(i.entry, "landing")
 	delete(i.entry, "repair")
 	maps.Copy(i.entry, row{"phase": "terminal", "lock": nil, "pr": i.pr.num, "merge_sha": sha, "thread_ids": []string{}})
